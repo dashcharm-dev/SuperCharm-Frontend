@@ -146,6 +146,11 @@ const welcomeProgress = ref(0);
 const welcomeErrorMessage = ref('');
 const background = ref<string>(BACKGROUND_OPTIONS[0].value);
 const songTitle = ref('');
+const fileInfoOpen = ref(false);
+const fileAuthor = ref('');
+const fileOrganization = ref('');
+const fileDescription = ref('');
+let projectDocument: Record<string, unknown> | null = null;
 const lyric = ref('');
 const language = ref('chinese');
 const editingLyric = ref(false);
@@ -164,6 +169,8 @@ const autoExpand = ref(true);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
 const converting = ref(false);
+const convertedRows = ref<Record<number, boolean>>({});
+const rowConverting = ref<number | null>(null);
 const copiedRow = ref<RowView | null>(null);
 const isPlaying = ref(false);
 const soloRowIndex = ref<number | null>(null);
@@ -493,10 +500,20 @@ const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; pe
 );
 
 function rowWaiting(row: RowView): boolean {
+  if (rowConverting.value === row.index) return true;
   return (busy.value || converting.value) && row.notes.length > 0;
 }
 
 const activeRowWaiting = computed(() => !!activeRow.value && rowWaiting(activeRow.value));
+const activeRowConverted = computed(
+  () => !!activeRow.value && !!convertedRows.value[activeRow.value.index],
+);
+const activeRowPlaying = computed(
+  () =>
+    !!activeRow.value &&
+    isPlaying.value &&
+    soloRowIndex.value === activeRow.value.index,
+);
 
 const karaokeRows = computed(() => {
   if (!isPlaying.value) return [];
@@ -679,6 +696,19 @@ function placeholderAction(titleKey: MessageKey) {
   openPanel(t(titleKey));
 }
 
+function openFileInfo() {
+  fileInfoOpen.value = true;
+}
+
+function closeFileInfo() {
+  fileInfoOpen.value = false;
+  if (projectDocument) {
+    projectDocument['作者'] = fileAuthor.value;
+    projectDocument['组织'] = fileOrganization.value;
+    projectDocument['说明'] = fileDescription.value;
+  }
+}
+
 function focusLyric() {
   lyricInput.value?.focus();
 }
@@ -777,6 +807,8 @@ function stopPlayback() {
 function clearExport() {
   cancelConvert();
   stopPlayback();
+  convertedRows.value = {};
+  rowConverting.value = null;
   decodedBuffer = null;
   if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
   exportUrl.value = null;
@@ -784,8 +816,18 @@ function clearExport() {
   synthInfo.value = '';
 }
 
+function markAllRowsConverted() {
+  const next: Record<number, boolean> = {};
+  for (const row of rows.value) next[row.index] = true;
+  convertedRows.value = next;
+}
+
+function markRowConverted(index: number) {
+  convertedRows.value = { ...convertedRows.value, [index]: true };
+}
+
 async function convertAll() {
-  if (converting.value) return;
+  if (converting.value || rowConverting.value !== null) return;
   if (!plan.value) {
     openPanel(t('toolbar.convertAll'), t('panel.playHint'));
     return;
@@ -796,6 +838,7 @@ async function convertAll() {
   try {
     await ensureSynthesized();
     if (run !== synthRun) return;
+    markAllRowsConverted();
     statusText.value = synthInfo.value;
   } catch (error) {
     if (run !== synthRun) return;
@@ -803,6 +846,29 @@ async function convertAll() {
     openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
   } finally {
     if (run === synthRun) converting.value = false;
+  }
+}
+
+async function convertRow(row: RowView) {
+  if (rowConverting.value !== null || converting.value || busy.value) return;
+  if (!plan.value) {
+    openPanel(t('editor.convertRow'), t('panel.playHint'));
+    return;
+  }
+  const run = ++synthRun;
+  rowConverting.value = row.index;
+  statusText.value = t('status.synthesizing');
+  try {
+    await ensureSynthesized();
+    if (run !== synthRun) return;
+    markRowConverted(row.index);
+    statusText.value = synthInfo.value;
+  } catch (error) {
+    if (run !== synthRun) return;
+    statusText.value = '';
+    openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
+  } finally {
+    if (run === synthRun) rowConverting.value = null;
   }
 }
 
@@ -816,6 +882,12 @@ function cancelConvert() {
 function cancelSynthesis() {
   if (converting.value) {
     cancelConvert();
+    return;
+  }
+  if (rowConverting.value !== null) {
+    synthRun++;
+    rowConverting.value = null;
+    statusText.value = '';
     return;
   }
   if (!busy.value) return;
@@ -832,6 +904,10 @@ async function onPickFile(event: Event) {
   try {
     statusText.value = `${t('status.parsing')} ${file.name} ...`;
     const project = parseDscText(await file.text());
+    projectDocument = project;
+    fileAuthor.value = typeof project['作者'] === 'string' ? project['作者'] : '';
+    fileOrganization.value = typeof project['组织'] === 'string' ? project['组织'] : '';
+    fileDescription.value = typeof project['说明'] === 'string' ? project['说明'] : '';
     const title = project['歌曲名称'];
     if (typeof title === 'string' && title.trim()) songTitle.value = title;
     const data = await loadPhonemizerData();
@@ -981,6 +1057,7 @@ async function playAll() {
   try {
     await ensureSynthesized();
     if (run !== synthRun) return;
+    markAllRowsConverted();
     if (!context) throw new Error('AudioContext is not available');
     if (context.state === 'suspended') await context.resume();
     if (!decodedBuffer && exportBlob.value) {
@@ -1021,7 +1098,7 @@ async function playRow(row: RowView) {
     openPanel(t('panel.play'), t('panel.playHint'));
     return;
   }
-  if (busy.value) return;
+  if (busy.value || rowConverting.value !== null) return;
   stopPlayback();
   const context = ensureAudioContext();
   const run = ++synthRun;
@@ -1030,6 +1107,7 @@ async function playRow(row: RowView) {
   try {
     await ensureSynthesized();
     if (run !== synthRun) return;
+    markRowConverted(row.index);
     if (!context) throw new Error('AudioContext is not available');
     if (context.state === 'suspended') await context.resume();
     if (!decodedBuffer && exportBlob.value) {
@@ -1069,6 +1147,15 @@ async function playRow(row: RowView) {
   } finally {
     if (run === synthRun) busy.value = false;
   }
+}
+
+function toggleActiveRowPlay() {
+  if (!activeRow.value) return;
+  if (activeRowPlaying.value) {
+    stopPlayback();
+    return;
+  }
+  void playRow(activeRow.value);
 }
 
 function downloadWav() {
@@ -1112,6 +1199,9 @@ async function checkBackend() {
 
 onMounted(() => {
   void runStartup();
+  window.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && fileInfoOpen.value) closeFileInfo();
+  });
 });
 </script>
 
@@ -1245,25 +1335,29 @@ onMounted(() => {
           <span>{{ t('toolbar.autoCompose') }}</span>
         </span>
 
-        <span
-          class="tool-item"
-          :title="t('toolbar.convertAllTitle')"
-          @click="convertAll"
-        >
-          <img src="/_310.png" alt="" /><br />
-          <span>{{ t('toolbar.convertAll') }}</span>
-        </span>
-        <span
-          class="tool-item"
-          :title="t('toolbar.cancelConvertTitle')"
-          @click="cancelConvert"
-        >
-          <img src="/_309.png" alt="" /><br />
-          <span>{{ t('toolbar.cancelConvert') }}</span>
-        </span>
-        <span class="tool-item auto-convert" :title="t('toolbar.autoConvertTitle')">
-          <span class="small-note">{{ t('toolbar.autoConvert') }}</span><br />
-          <input type="checkbox" checked />
+        <span class="convert-group">
+          <span
+            v-show="!converting"
+            class="convert-button"
+            :title="t('toolbar.convertAllTitle')"
+            @click="convertAll"
+          >
+            <img src="/_310.png" alt="" /><br />
+            <span>{{ t('toolbar.convertAll') }}</span>
+          </span>
+          <span
+            v-show="converting"
+            class="convert-button"
+            :title="t('toolbar.cancelConvertTitle')"
+            @click="cancelConvert"
+          >
+            <img src="/_309.png" alt="" /><br />
+            <span>{{ t('toolbar.cancelConvert') }}</span>
+          </span>
+          <span class="auto-convert" :title="t('toolbar.autoConvertTitle')">
+            <span class="small-note">{{ t('toolbar.autoConvert') }}</span><br />
+            <input type="checkbox" checked />
+          </span>
         </span>
 
         <span
@@ -1309,7 +1403,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.fileInfoTitle')"
-          @click="placeholderAction('toolbar.fileInfo')"
+          @click="openFileInfo"
         >
           <img src="/_585.png" alt="" /><br />
           <span>{{ t('toolbar.fileInfo') }}</span>
@@ -1691,17 +1785,27 @@ onMounted(() => {
 
         <div v-if="activeRow" class="row-params">
           <span class="row-params-col convert-col">
-            <span class="row-params-action" @click="convertAll">
-              <img src="/_488.png" alt="" /><br />
-              <span>{{ t('editor.convertRow') }}</span>
+            <span
+              v-if="activeRowConverted"
+              class="row-params-action"
+              :title="t('editor.playRow')"
+              @click="toggleActiveRowPlay"
+            >
+              <img :src="activeRowPlaying ? '/_298.png' : '/_480.png'" alt="" /><br />
+              <span>{{ activeRowPlaying ? t('toolbar.stop') : t('toolbar.play') }}</span>
             </span>
             <span
-              v-if="activeRowWaiting"
-              class="row-waiting"
+              v-else-if="activeRowWaiting"
+              class="row-params-action"
               :title="t('editor.waitingSynthesis')"
               @click.stop="cancelSynthesis"
             >
-              <img src="/_607.png" alt="" />
+              <img src="/_607.png" alt="" /><br />
+              <span>{{ t('editor.waitingConvert') }}</span>
+            </span>
+            <span v-else class="row-params-action" @click="convertRow(activeRow)">
+              <img src="/_488.png" alt="" /><br />
+              <span>{{ t('editor.convertRow') }}</span>
             </span>
           </span>
 
@@ -1931,6 +2035,34 @@ onMounted(() => {
       </div>
     </div>
 
+    <div v-if="fileInfoOpen" class="file-info-overlay">
+      <img class="file-info-bg" src="/_589.jpg" alt="" />
+      <div class="file-info-top">
+        <label class="file-info-back" :title="t('fileInfo.back')" @click="closeFileInfo">
+          <img src="/_735.png" alt="" /><br />
+          <span>{{ t('fileInfo.back') }}</span>
+        </label>
+      </div>
+      <div class="file-info-content">
+        <div class="file-info-title">{{ t('fileInfo.title') }}</div>
+        <br />
+        <div>{{ t('fileInfo.author') }}</div>
+        <input v-model="fileAuthor" type="text" :placeholder="t('fileInfo.authorPlaceholder')" />
+        <br />
+        <div>{{ t('fileInfo.organization') }}</div>
+        <input v-model="fileOrganization" type="text" :placeholder="t('fileInfo.orgPlaceholder')" />
+        <br />
+        <div>{{ t('fileInfo.description') }}</div>
+      </div>
+      <div class="file-info-textarea-wrap">
+        <textarea
+          v-model="fileDescription"
+          class="file-info-textarea"
+          :placeholder="t('fileInfo.descPlaceholder')"
+        ></textarea>
+      </div>
+    </div>
+
     <div v-if="!welcomeDismissed" class="welcome-overlay">
       <img
         class="welcome-bg"
@@ -2115,6 +2247,35 @@ onMounted(() => {
   width: 170px;
   margin-top: 2px;
   font-size: 16px;
+}
+
+.convert-group {
+  display: inline-block;
+  vertical-align: top;
+  width: 68px;
+  position: relative;
+  margin-right: 6px;
+  text-align: center;
+}
+
+.convert-button {
+  display: inline-block;
+  cursor: pointer;
+  text-align: center;
+}
+
+.convert-button img {
+  position: relative;
+  left: -5px;
+  width: 32px;
+  height: 32px;
+}
+
+.auto-convert {
+  position: absolute;
+  left: 52px;
+  top: -10px;
+  text-align: center;
 }
 
 .auto-convert input {
@@ -2866,6 +3027,99 @@ onMounted(() => {
   text-align: right;
   padding-right: 20px;
   box-sizing: border-box;
+}
+
+.file-info-overlay {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 10000006;
+  overflow: auto;
+}
+
+.file-info-bg {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+}
+
+.file-info-top {
+  width: 100%;
+  text-align: right;
+}
+
+.file-info-back {
+  display: inline-block;
+  cursor: pointer;
+  text-align: center;
+  position: fixed;
+  top: 0;
+  right: 48px;
+  z-index: 2;
+}
+
+.file-info-back img {
+  width: 32px;
+  height: 32px;
+}
+
+.file-info-content {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  width: 100%;
+}
+
+.file-info-title {
+  font-size: xx-large;
+  text-align: center;
+}
+
+.file-info-content input {
+  background-color: rgb(0 0 0 / 0);
+  border-style: inset;
+  border-width: 1px;
+  font-size: large;
+  width: 400px;
+}
+
+.file-info-content input::placeholder,
+.file-info-textarea::placeholder {
+  color: inherit;
+  opacity: 1;
+}
+
+.file-info-textarea-wrap {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border: 0 solid rgba(0, 0, 0, 0);
+  border-top-width: 201px;
+  z-index: 0;
+}
+
+.file-info-textarea {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  background-color: rgb(0 0 0 / 0);
+  border-style: inset;
+  border-width: 1px;
+  font-size: x-large;
+  resize: none;
+  z-index: 1000;
 }
 
 @media (max-width: 1200px) {

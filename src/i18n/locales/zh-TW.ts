@@ -128,5 +128,5 @@ export default {
   'welcome.offline': '未連接到後端服務',
   'welcome.confirm': '確定',
   'welcome.footer': 'SuperCharm · 超市唱',
-  'footer.tag': '修舊如舊',
+  'footer.tag': '修旧如旧',
 } as const;

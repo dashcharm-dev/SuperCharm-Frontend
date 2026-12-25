@@ -129,5 +129,5 @@ export default {
   'welcome.offline': 'Backend service is not connected',
   'welcome.confirm': 'OK',
   'welcome.footer': 'SuperCharm',
-  'footer.tag': 'Classic look, rebuilt',
+  'footer.tag': '修旧如旧',
 } as const;

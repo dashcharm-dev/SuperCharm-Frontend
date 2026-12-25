@@ -129,6 +129,8 @@ export default {
   'editor.notUse': '不使用',
   'editor.audition': '試聽',
   'editor.convertRow': '轉化',
+  'editor.waitingSynthesis': '等待合成，點擊可取消',
+  'editor.playRow': '播放本行',
   'editor.rowProgress': '進度：',
   'editor.cancelRow': '取消',
   'editor.copyRowTitle': '拷貝本行',

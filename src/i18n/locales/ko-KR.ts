@@ -129,6 +129,8 @@ export default {
   'editor.notUse': '사용 안 함',
   'editor.audition': '시청(試聽)',
   'editor.convertRow': '변환(變換)',
+  'editor.waitingSynthesis': '합성 대기 중, 클릭하여 취소',
+  'editor.playRow': '이 행 재생',
   'editor.rowProgress': '진행:',
   'editor.cancelRow': '취소',
   'editor.copyRowTitle': '이 행 복사',

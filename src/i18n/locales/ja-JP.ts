@@ -129,6 +129,8 @@ export default {
   'editor.notUse': '使用しない',
   'editor.audition': '試聴',
   'editor.convertRow': '変換',
+  'editor.waitingSynthesis': '合成待ち、クリックでキャンセル',
+  'editor.playRow': 'この行を再生',
   'editor.rowProgress': '進捗：',
   'editor.cancelRow': 'キャンセル',
   'editor.copyRowTitle': 'この行をコピー',

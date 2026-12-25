@@ -130,6 +130,8 @@ export default {
   'editor.notUse': 'None',
   'editor.audition': 'Audition',
   'editor.convertRow': 'Convert',
+  'editor.waitingSynthesis': 'Waiting for synthesis, click to cancel',
+  'editor.playRow': 'Play this row',
   'editor.rowProgress': 'Progress:',
   'editor.cancelRow': 'Cancel',
   'editor.copyRowTitle': 'Copy row',

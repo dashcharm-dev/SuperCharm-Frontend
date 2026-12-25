@@ -163,9 +163,9 @@ const autoExpand = ref(true);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
 const converting = ref(false);
-const convertProgress = ref<Record<number, number>>({});
 const copiedRow = ref<RowView | null>(null);
 const isPlaying = ref(false);
+const soloRowIndex = ref<number | null>(null);
 const currentTime = ref(0);
 const busy = ref(false);
 const statusText = ref('');
@@ -175,8 +175,7 @@ const exportName = ref('supercharm.wav');
 const synthInfo = ref('');
 
 let monitorHandle: number | null = null;
-let convertTimer: number | null = null;
-let convertCancelled = false;
+let synthRun = 0;
 let audioContext: AudioContext | null = null;
 let decodedBuffer: AudioBuffer | null = null;
 let sourceNode: AudioBufferSourceNode | null = null;
@@ -450,6 +449,10 @@ const playheadX = computed<number | null>(() => {
 const playingRowIndices = computed<Set<number>>(() => {
   const set = new Set<number>();
   if (!isPlaying.value) return set;
+  if (soloRowIndex.value !== null) {
+    set.add(soloRowIndex.value);
+    return set;
+  }
   const time = currentTime.value;
   for (const row of rows.value) {
     if (!row.pureMusic && time >= row.startSeconds && time < row.endSeconds) set.add(row.index);
@@ -462,6 +465,16 @@ const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; pe
     const out: Record<number, { kind: 'arrow' | 'underline'; percent: number }> = {};
     if (!isPlaying.value) return out;
     const time = currentTime.value;
+    if (soloRowIndex.value !== null) {
+      const row = rows.value.find((item) => item.index === soloRowIndex.value);
+      if (row && !row.pureMusic) {
+        out[row.index] = {
+          kind: 'arrow',
+          percent: row.summary ? karaokeProgress(row, time) * 100 : 0,
+        };
+      }
+      return out;
+    }
     const active = rows.value
       .filter(
         (row) => !row.pureMusic && row.summary && time >= row.startSeconds && time < row.endSeconds,
@@ -477,16 +490,20 @@ const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; pe
   },
 );
 
-const convertOverallPercent = computed(() => {
-  if (!converting.value) return 0;
-  const values = Object.values(convertProgress.value);
-  if (values.length === 0) return 0;
-  return Math.min(...values);
-});
+function rowWaiting(row: RowView): boolean {
+  return (busy.value || converting.value) && !row.pureMusic && row.notes.length > 0;
+}
+
+const activeRowWaiting = computed(() => !!activeRow.value && rowWaiting(activeRow.value));
 
 const karaokeRows = computed(() => {
   if (!isPlaying.value) return [];
   const time = currentTime.value;
+  if (soloRowIndex.value !== null) {
+    const row = rows.value.find((item) => item.index === soloRowIndex.value);
+    if (!row) return [];
+    return [{ row, progress: row.summary ? karaokeProgress(row, time) : 0 }];
+  }
   const active = rows.value
     .filter((row) => !row.pureMusic && row.summary && time >= row.startSeconds && time < row.endSeconds)
     .slice(0, 5);
@@ -719,7 +736,7 @@ function startMonitor() {
       const elapsed = audioContext.currentTime - playbackContextStart;
       const duration = plan.value?.totalSeconds ?? Number.POSITIVE_INFINITY;
       currentTime.value = Math.max(0, Math.min(duration, elapsed));
-      autoExpandIfNeeded(currentTime.value);
+      if (soloRowIndex.value === null) autoExpandIfNeeded(currentTime.value);
     }
     if (isPlaying.value) monitorHandle = requestAnimationFrame(step);
   };
@@ -743,6 +760,7 @@ function stopPlayback() {
   stopMonitor();
   stopSource();
   isPlaying.value = false;
+  soloRowIndex.value = null;
   currentTime.value = 0;
 }
 
@@ -756,69 +774,44 @@ function clearExport() {
   synthInfo.value = '';
 }
 
-function stopConvertTimer() {
-  if (convertTimer !== null) {
-    window.clearInterval(convertTimer);
-    convertTimer = null;
-  }
-}
-
 async function convertAll() {
   if (converting.value) return;
   if (!plan.value) {
     openPanel(t('toolbar.convertAll'), t('panel.playHint'));
     return;
   }
+  const run = ++synthRun;
   converting.value = true;
-  convertCancelled = false;
-  const targetIndices = new Set(
-    rows.value.filter((row) => !row.pureMusic && row.notes.length > 0).map((row) => row.index),
-  );
-  const initial: Record<number, number> = {};
-  for (const row of rows.value) {
-    initial[row.index] = targetIndices.has(row.index) ? 0 : 100;
-  }
-  convertProgress.value = initial;
-  convertTimer = window.setInterval(() => {
-    if (convertCancelled) return;
-    const next = { ...convertProgress.value };
-    for (const row of rows.value) {
-      if (!targetIndices.has(row.index)) {
-        next[row.index] = 100;
-        continue;
-      }
-      const current = next[row.index] ?? 0;
-      if (current < 95) next[row.index] = Math.min(95, current + 2);
-    }
-    convertProgress.value = next;
-  }, 80);
+  statusText.value = t('status.synthesizing');
   try {
     await ensureSynthesized();
-    if (convertCancelled) return;
-    const done: Record<number, number> = {};
-    for (const row of rows.value) done[row.index] = 100;
-    convertProgress.value = done;
-    await wait(450);
+    if (run !== synthRun) return;
+    statusText.value = synthInfo.value;
   } catch (error) {
-    if (!convertCancelled) {
-      statusText.value = '';
-      openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
-    }
+    if (run !== synthRun) return;
+    statusText.value = '';
+    openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
   } finally {
-    stopConvertTimer();
-    if (!convertCancelled) {
-      convertProgress.value = {};
-      converting.value = false;
-    }
+    if (run === synthRun) converting.value = false;
   }
 }
 
 function cancelConvert() {
   if (!converting.value) return;
-  convertCancelled = true;
-  stopConvertTimer();
-  convertProgress.value = {};
+  synthRun++;
   converting.value = false;
+  statusText.value = '';
+}
+
+function cancelSynthesis() {
+  if (converting.value) {
+    cancelConvert();
+    return;
+  }
+  if (!busy.value) return;
+  synthRun++;
+  busy.value = false;
+  statusText.value = '';
 }
 
 async function onPickFile(event: Event) {
@@ -878,10 +871,12 @@ async function playAll() {
   }
   if (busy.value) return;
   const context = ensureAudioContext();
+  const run = ++synthRun;
   busy.value = true;
   statusText.value = t('status.synthesizing');
   try {
     await ensureSynthesized();
+    if (run !== synthRun) return;
     if (!context) throw new Error('AudioContext is not available');
     if (context.state === 'suspended') await context.resume();
     if (!decodedBuffer && exportBlob.value) {
@@ -903,15 +898,72 @@ async function playAll() {
       if (sourceNode === node) stopPlayback();
     };
     playbackContextStart = context.currentTime;
+    soloRowIndex.value = null;
     currentTime.value = 0;
     isPlaying.value = true;
     node.start(0);
     startMonitor();
   } catch (error) {
+    if (run !== synthRun) return;
     statusText.value = '';
     openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
   } finally {
-    busy.value = false;
+    if (run === synthRun) busy.value = false;
+  }
+}
+
+async function playRow(row: RowView) {
+  if (!plan.value) {
+    openPanel(t('panel.play'), t('panel.playHint'));
+    return;
+  }
+  if (busy.value) return;
+  stopPlayback();
+  const context = ensureAudioContext();
+  const run = ++synthRun;
+  busy.value = true;
+  statusText.value = t('status.synthesizing');
+  try {
+    await ensureSynthesized();
+    if (run !== synthRun) return;
+    if (!context) throw new Error('AudioContext is not available');
+    if (context.state === 'suspended') await context.resume();
+    if (!decodedBuffer && exportBlob.value) {
+      const data = await exportBlob.value.arrayBuffer();
+      decodedBuffer = await context.decodeAudioData(data.slice(0));
+    }
+    if (!decodedBuffer) throw new Error(t('panel.emptyLanes'));
+    stopSource();
+    stopMonitor();
+    const total = decodedBuffer.duration;
+    let offset = row.startSeconds;
+    let duration = Math.max(0, row.endSeconds - row.startSeconds);
+    if (!(duration > 0) || offset >= total) {
+      offset = 0;
+      duration = total;
+    } else {
+      duration = Math.min(duration, total - offset);
+    }
+    const node = context.createBufferSource();
+    node.buffer = decodedBuffer;
+    node.connect(context.destination);
+    sourceNode = node;
+    node.onended = () => {
+      if (sourceNode === node) stopPlayback();
+    };
+    playbackContextStart = context.currentTime - offset;
+    soloRowIndex.value = row.index;
+    currentTime.value = offset;
+    isPlaying.value = true;
+    statusText.value = synthInfo.value;
+    node.start(0, offset, duration);
+    startMonitor();
+  } catch (error) {
+    if (run !== synthRun) return;
+    statusText.value = '';
+    openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
+  } finally {
+    if (run === synthRun) busy.value = false;
   }
 }
 
@@ -931,16 +983,19 @@ async function exportWav() {
     return;
   }
   if (busy.value) return;
+  const run = ++synthRun;
   busy.value = true;
   statusText.value = t('status.synthesizing');
   try {
     await ensureSynthesized();
+    if (run !== synthRun) return;
     downloadWav();
   } catch (error) {
+    if (run !== synthRun) return;
     statusText.value = '';
     openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
   } finally {
-    busy.value = false;
+    if (run === synthRun) busy.value = false;
   }
 }
 
@@ -957,7 +1012,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="legacy-shell">
+  <div class="legacy-shell" :class="`locale-${locale}`">
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
     <div class="toolbar-wrap">
@@ -1226,12 +1281,20 @@ onMounted(() => {
           </template>
         </span>
         <span
-          v-if="convertProgress[row.index] !== undefined"
-          class="row-progress"
-        ><span
-          class="row-progress-fill"
-          :style="{ width: `${convertProgress[row.index] ?? 0}%` }"
-        ></span></span>
+          v-if="rowWaiting(row)"
+          class="row-waiting"
+          :title="t('editor.waitingSynthesis')"
+          @click.stop="cancelSynthesis"
+        >
+          <img src="/_607.png" alt="" />
+        </span>
+        <img
+          src="/_480.png"
+          class="row-speaker"
+          :title="t('editor.playRow')"
+          alt=""
+          @click.stop="playRow(row)"
+        />
       </div>
     </div>
     <br />
@@ -1528,6 +1591,14 @@ onMounted(() => {
               <img src="/_488.png" alt="" /><br />
               <span>{{ t('editor.convertRow') }}</span>
             </span>
+            <span
+              v-if="activeRowWaiting"
+              class="row-waiting"
+              :title="t('editor.waitingSynthesis')"
+              @click.stop="cancelSynthesis"
+            >
+              <img src="/_607.png" alt="" />
+            </span>
           </span>
 
           <span class="row-params-col key-col">
@@ -1672,11 +1743,6 @@ onMounted(() => {
         </div>
 
         <div v-if="rows.length > 0" class="row-actions">
-          <span v-if="converting" class="convert-overall">
-            <span class="row-progress">
-              <span class="row-progress-fill" :style="{ width: `${convertOverallPercent}%` }"></span>
-            </span>
-          </span>
           <span class="row-action" :title="t('editor.copyRowTitle')" @click="copyRow">
             <img src="/_26.png" alt="" /><br />
             <span>{{ t('editor.copyRow') }}</span>
@@ -1731,23 +1797,31 @@ onMounted(() => {
           </template>
         </span>
         <span
-          v-if="convertProgress[row.index] !== undefined"
-          class="row-progress"
-        ><span
-          class="row-progress-fill"
-          :style="{ width: `${convertProgress[row.index] ?? 0}%` }"
-        ></span></span>
+          v-if="rowWaiting(row)"
+          class="row-waiting"
+          :title="t('editor.waitingSynthesis')"
+          @click.stop="cancelSynthesis"
+        >
+          <img src="/_607.png" alt="" />
+        </span>
+        <img
+          src="/_480.png"
+          class="row-speaker"
+          :title="t('editor.playRow')"
+          alt=""
+          @click.stop="playRow(row)"
+        />
       </div>
     </div>
 
     <div v-if="isPlaying" class="playback-bar">
       <div class="playback-lines">
         <div v-for="item in karaokeRows" :key="item.row.index" class="playback-line">
-          <span class="karaoke-base">{{ item.row.summary }}</span>
+          <span class="karaoke-base">{{ rowText(item.row) }}</span>
           <span
             class="karaoke-fill"
             :style="{ width: `${item.progress * 100}%`, color: rowPlaybackColor(item.row.index) }"
-          >{{ item.row.summary }}</span>
+          >{{ rowText(item.row) }}</span>
         </div>
         <div v-if="karaokeRows.length === 0" class="playback-line playback-empty">&nbsp;</div>
       </div>
@@ -2033,23 +2107,41 @@ onMounted(() => {
   z-index: 2;
 }
 
-.row-progress {
+.row-waiting {
   display: inline-block;
-  width: 100px;
-  height: 15px;
-  margin-left: 6px;
-  border: 2px inset #a8a8a8;
-  background-color: rgba(255, 255, 255, 0.35);
-  box-sizing: border-box;
+  margin-left: 4px;
   vertical-align: middle;
-  overflow: hidden;
+  cursor: pointer;
+  line-height: 1;
 }
 
-.row-progress-fill {
-  display: block;
-  height: 100%;
-  background: linear-gradient(rgb(255, 205, 90), rgb(230, 150, 20));
-  transition: width 0.08s linear;
+.row-waiting img {
+  width: 16px;
+  height: 16px;
+}
+
+.row-speaker {
+  width: 16px;
+  height: 16px;
+  margin-left: 4px;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.legacy-shell.locale-zh-TW .toolbar {
+  font-size: 15px;
+}
+
+.legacy-shell.locale-en-US .toolbar {
+  font-size: 12px;
+}
+
+.legacy-shell.locale-ja-JP .toolbar {
+  font-size: 13px;
+}
+
+.legacy-shell.locale-ko-KR .toolbar {
+  font-size: 13px;
 }
 
 .lyric-label {
@@ -2500,12 +2592,6 @@ onMounted(() => {
   text-align: right;
   padding-top: 5px;
   padding-bottom: 5px;
-}
-
-.convert-overall {
-  display: inline-flex;
-  align-items: center;
-  margin-right: 8px;
 }
 
 .row-action {

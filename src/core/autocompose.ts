@@ -36,6 +36,35 @@ interface PotentialCurveConfig {
   increase: boolean;
 }
 
+interface CurveObj {
+  start: number;
+  peakAt: number;
+  stop: number;
+  peak: number;
+  sharp: number;
+  increase: boolean;
+}
+
+interface TrillObj {
+  start: number;
+  peakAt: number;
+  stop: number;
+  peak: number;
+  sharp: number;
+  rate: number;
+  sineRatio: number;
+}
+
+interface EchoObj {
+  start: number;
+  peakAt: number;
+  stop: number;
+  peak: number;
+  sharp: number;
+  delay: number;
+  durationFactor: number;
+}
+
 interface InternalNote {
   source: Raw;
   phoneme: Raw;
@@ -48,6 +77,12 @@ interface InternalNote {
   rightFade: number;
   rightDictionAuto: boolean;
   rightDictionEarlyEnd: number;
+  amplitudeSingle?: CurveObj;
+  amplitudeList?: CurveObj[];
+  frequencySingle?: CurveObj;
+  frequencyList?: CurveObj[];
+  trill?: TrillObj;
+  echo?: EchoObj;
 }
 
 export interface AutoComposeResult {
@@ -420,7 +455,7 @@ function potentialSlope(curves: PotentialCurveConfig[], x: number): number {
           p.rightSharp *
           p.peak *
           Math.PI) /
-        (p.end - p.peakAt);
+        (p.peakAt - p.end);
     }
     total += p.increase ? value : -value;
   }
@@ -500,11 +535,847 @@ function timeAtIndex(
   if (timeline.length === 0) return 0;
   const integer = Math.floor(index);
   const frac = index - integer;
+  if (integer < 0) {
+    const first = timeline[0];
+    return first.start + first.duration * frac;
+  }
   if (integer < timeline.length) {
     return timeline[integer].start + timeline[integer].duration * frac;
   }
   const last = timeline[timeline.length - 1];
   return last.end + last.duration * frac;
+}
+
+function newCurve(): CurveObj {
+  return { start: 0.25, peakAt: 0.5, stop: 0.75, peak: 1, sharp: 1, increase: true };
+}
+
+function newTrill(): TrillObj {
+  return {
+    start: 0.25,
+    peakAt: 0.5,
+    stop: 0.75,
+    peak: 1,
+    sharp: 0.3,
+    rate: 0.75,
+    sineRatio: 0.88,
+  };
+}
+
+function newEcho(): EchoObj {
+  return {
+    start: 0.25,
+    peakAt: 0.5,
+    stop: 0.75,
+    peak: 0.4,
+    sharp: 1,
+    delay: 1 / 8,
+    durationFactor: 1,
+  };
+}
+
+function scaleNoteDuration(note: InternalNote, value: number) {
+  if (note.duration > 0 && value > 0) {
+    note.duration = value;
+  }
+}
+
+function ensureMinDuration(note: InternalNote, value: number) {
+  if (value > note.duration) scaleNoteDuration(note, value);
+}
+
+function truncateDiction(note: InternalNote, value: number) {
+  note.rightDictionAuto = false;
+  note.rightDictionEarlyEnd = value;
+}
+
+function clearRuleTechniques(note: InternalNote) {
+  note.amplitudeSingle = undefined;
+  note.amplitudeList = undefined;
+  note.frequencySingle = undefined;
+  note.frequencyList = undefined;
+  note.trill = undefined;
+  note.echo = undefined;
+}
+
+function beatGroups(notes: InternalNote[]): Array<[number, number]> {
+  const groups: Array<[number, number]> = [];
+  let start = 0;
+  for (let i = 0; i < notes.length; i += 1) {
+    if (notes[i].auto['节拍结束'] === true) {
+      groups.push([start, i]);
+      start = i + 1;
+    }
+  }
+  return groups;
+}
+
+function applyBeatRule(notes: InternalNote[]) {
+  for (const [startIndex, endIndex] of beatGroups(notes)) {
+    const first = notes[startIndex];
+    const last = notes[endIndex];
+    const mode = typeof last.auto['节拍方式'] === 'string' ? last.auto['节拍方式'] : '';
+    if (!mode) continue;
+    const count = endIndex - startIndex + 1;
+    let diff = Math.abs(first.pitch - last.pitch) / 4;
+    if (diff > 1) diff = 1;
+    switch (mode) {
+      case '前面的音节音高中间台阶上升到后面音节，后面的音节音量下降':
+        if (count !== 2) return;
+        first.frequencySingle = {
+          ...newCurve(),
+          start: 0.5,
+          peakAt: 0.55,
+          stop: 1,
+          peak: diff,
+          sharp: 0.1,
+          increase: true,
+        };
+        last.frequencySingle = {
+          ...newCurve(),
+          start: 0.5,
+          peakAt: 0.65,
+          stop: 0.8,
+          peak: diff / 2,
+          sharp: 3,
+          increase: false,
+        };
+        last.amplitudeSingle = {
+          ...newCurve(),
+          start: 0.56,
+          peakAt: 0.97,
+          stop: 1,
+          peak: 0.62,
+          sharp: 0.1,
+          increase: false,
+        };
+        break;
+      case '前面的音节音高略微上升，后面的音节音高下降、带颤音':
+        if (count !== 2) return;
+        first.frequencySingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.9,
+          stop: 1,
+          peak: diff * 0.28,
+          sharp: 1,
+          increase: true,
+        };
+        last.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.17,
+          stop: 1,
+          peak: 0.65,
+          sharp: 0.6,
+          increase: true,
+        };
+        last.amplitudeList = [
+          {
+            ...newCurve(),
+            start: 0.56,
+            peakAt: 0.97,
+            stop: 1,
+            peak: 0.62,
+            sharp: 1,
+            increase: false,
+          },
+        ];
+        last.frequencySingle = {
+          ...newCurve(),
+          start: 0.56,
+          peakAt: 0.78,
+          stop: 1,
+          peak: 0.5,
+          sharp: 0.1,
+          increase: false,
+        };
+        last.trill = {
+          ...newTrill(),
+          start: -0.05,
+          peakAt: 0.241,
+          stop: 1,
+          peak: 0.5333,
+          sharp: 0.1,
+          rate: 0.97,
+          sineRatio: 1,
+        };
+        break;
+      case '前面的音节音量大，后面的音节音量小':
+        last.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.5,
+          stop: 1,
+          peak: 0.5,
+          sharp: 0.1,
+          increase: false,
+        };
+        break;
+      case '前面的音节音量大，后面的音节音量小，静音结束':
+        last.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.5,
+          stop: 1,
+          peak: 0.5,
+          sharp: 0.1,
+          increase: false,
+        };
+        truncateDiction(last, 0.13);
+        break;
+      case '后面的音节时间变长，音量逐渐变小结束':
+        ensureMinDuration(last, 1);
+        last.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 1,
+          stop: 1.05,
+          peak: 0.8,
+          sharp: 1,
+          increase: false,
+        };
+        break;
+      case '后面的音节时间变长，音量突然消失结束':
+        ensureMinDuration(last, 1);
+        truncateDiction(last, 0.4);
+        break;
+      case '前面的音节台阶升高，后面的音音量小，静音结束，整体颤音':
+        first.frequencySingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.175,
+          stop: 0.35,
+          peak: diff,
+          sharp: 0.1,
+          increase: false,
+        };
+        last.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.5,
+          stop: 1,
+          peak: 0.5,
+          sharp: 0.1,
+          increase: false,
+        };
+        truncateDiction(last, 0.13);
+        last.trill = {
+          ...newTrill(),
+          start: -0.5,
+          peakAt: 0.75,
+          stop: 1,
+          peak: 0.5333,
+          sharp: 0.2,
+          rate: 0.7,
+          sineRatio: 1,
+        };
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+function applyMidFeatureRule(notes: InternalNote[], eye: EyeConfig, noteTimes: number[]) {
+  const peaks = eyeMaxIndices(eye, noteTimes);
+  for (const peakIndex of peaks) {
+    if (peakIndex === null) continue;
+    const note = notes[peakIndex];
+    if (!note) continue;
+    const prev = peakIndex - 1 >= 0 ? notes[peakIndex - 1] : null;
+    const next = peakIndex + 1 < notes.length ? notes[peakIndex + 1] : null;
+    const feature = typeof note.auto['句子中间特色'] === 'string' ? note.auto['句子中间特色'] : '';
+    if (!feature) continue;
+    switch (feature) {
+      case '当前音符时值1拍，颤音':
+        scaleNoteDuration(note, 1);
+        note.trill = {
+          ...newTrill(),
+          start: 0,
+          peakAt: 0.1,
+          stop: 1,
+          peak: 0.45,
+          sharp: 0.7,
+          rate: 0.75,
+          sineRatio: 1,
+        };
+        break;
+      case '当前音符时值1拍，台阶升高':
+        scaleNoteDuration(note, 1);
+        note.frequencySingle = {
+          ...newCurve(),
+          start: 0.5,
+          peakAt: 0.55,
+          stop: 1,
+          peak: 0.5,
+          sharp: 0.1,
+          increase: true,
+        };
+        break;
+      case '当前音符时值1拍，结尾升高':
+        scaleNoteDuration(note, 1);
+        note.frequencySingle = {
+          ...newCurve(),
+          start: 0.73,
+          peakAt: 0.78,
+          stop: 1,
+          peak: 0.5,
+          sharp: 0.1,
+          increase: true,
+        };
+        note.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.9,
+          stop: 1,
+          peak: 1,
+          sharp: 0.6,
+          increase: false,
+        };
+        break;
+      case '当前音符时值1拍，台阶升高，颤音':
+        scaleNoteDuration(note, 1);
+        note.frequencySingle = {
+          ...newCurve(),
+          start: 0.5,
+          peakAt: 0.55,
+          stop: 1,
+          peak: 0.5,
+          sharp: 0.1,
+          increase: true,
+        };
+        note.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.23,
+          stop: 1,
+          peak: 1,
+          sharp: 0.3,
+          increase: true,
+        };
+        note.trill = {
+          ...newTrill(),
+          start: 0,
+          peakAt: 0.8,
+          stop: 1,
+          peak: 0.55,
+          sharp: 0.1,
+          rate: 0.4,
+          sineRatio: 1,
+        };
+        break;
+      case '当前音符时值1拍，高出1个全音':
+        if (prev) note.pitch = prev.pitch;
+        scaleNoteDuration(note, 1);
+        note.frequencySingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.54,
+          stop: 1,
+          peak: 0.48,
+          sharp: 0.1,
+          increase: true,
+        };
+        note.frequencyList = [
+          {
+            ...newCurve(),
+            start: 0,
+            peakAt: 0.09,
+            stop: 0.128,
+            peak: 0.215,
+            sharp: 1,
+            increase: true,
+          },
+          {
+            ...newCurve(),
+            start: 0.111,
+            peakAt: 0.181,
+            stop: 0.278,
+            peak: 0.221,
+            sharp: 1,
+            increase: true,
+          },
+        ];
+        break;
+      case '当前音符时值2拍，高出2个全音、颤音':
+        if (prev) note.pitch = prev.pitch;
+        scaleNoteDuration(note, 2);
+        note.frequencySingle = {
+          ...newCurve(),
+          start: 0.08,
+          peakAt: 0.23,
+          stop: 1,
+          peak: 1,
+          sharp: 0.25,
+          increase: true,
+        };
+        note.trill = {
+          ...newTrill(),
+          start: 0.4,
+          peakAt: 0.9,
+          stop: 1,
+          peak: 0.55,
+          sharp: 0.8,
+          rate: 0.4,
+          sineRatio: 1,
+        };
+        note.amplitudeSingle = {
+          ...newCurve(),
+          start: 0,
+          peakAt: 0.17,
+          stop: 1,
+          peak: 0.65,
+          sharp: 0.6,
+          increase: true,
+        };
+        note.amplitudeList = [
+          {
+            ...newCurve(),
+            start: 0.56,
+            peakAt: 0.97,
+            stop: 1,
+            peak: 0.62,
+            sharp: 1,
+            increase: false,
+          },
+        ];
+        break;
+      case '前面时长音符1拍蓄力，当前音符高出2个全音':
+        if (prev) {
+          scaleNoteDuration(prev, 1);
+          truncateDiction(prev, 0.5);
+          note.pitch = prev.pitch;
+          prev.frequencySingle = {
+            ...newCurve(),
+            start: 0.25,
+            peakAt: 0.375,
+            stop: 0.5,
+            peak: 0.25,
+            sharp: 0.1,
+            increase: true,
+          };
+          prev.trill = {
+            ...newTrill(),
+            start: 0.235,
+            peakAt: 0.375,
+            stop: 0.5,
+            peak: 0.45,
+            sharp: 0.1,
+            rate: 1.7,
+            sineRatio: 1,
+          };
+          prev.echo = {
+            ...newEcho(),
+            start: 0.274,
+            peakAt: 0.375,
+            stop: 0.472,
+            peak: 0.344,
+            sharp: 1.1,
+            delay: 0.1,
+            durationFactor: 0.5,
+          };
+        }
+        note.frequencySingle = {
+          ...newCurve(),
+          start: 0.25,
+          peakAt: 0.652,
+          stop: 1,
+          peak: 1,
+          sharp: 0.1,
+          increase: true,
+        };
+        note.frequencyList = [
+          {
+            ...newCurve(),
+            start: 0.438,
+            peakAt: 0.638,
+            stop: 0.798,
+            peak: 0.267,
+            sharp: 1,
+            increase: false,
+          },
+          {
+            ...newCurve(),
+            start: 0,
+            peakAt: 0.186,
+            stop: 0.326,
+            peak: 0.466,
+            sharp: 1,
+            increase: false,
+          },
+        ];
+        break;
+      case '前面时长音符1拍蓄力，当前音符时值1拍，高出2个全音、带颤音':
+        if (prev) {
+          scaleNoteDuration(prev, 1);
+          prev.amplitudeSingle = {
+            ...newCurve(),
+            start: 0,
+            peakAt: 0.5,
+            stop: 1,
+            peak: 0.25,
+            sharp: 0.1,
+            increase: false,
+          };
+          note.pitch = prev.pitch;
+          scaleNoteDuration(note, 1);
+          note.amplitudeSingle = {
+            ...newCurve(),
+            start: 0,
+            peakAt: 0.1,
+            stop: 1,
+            peak: 0.75,
+            sharp: 1,
+            increase: true,
+          };
+          note.frequencySingle = {
+            ...newCurve(),
+            start: 0.05,
+            peakAt: 0.2,
+            stop: 1,
+            peak: 1,
+            sharp: 0.3,
+            increase: true,
+          };
+          note.trill = {
+            ...newTrill(),
+            start: 0,
+            peakAt: 0.5,
+            stop: 1,
+            peak: 0.55,
+            sharp: 0.1,
+            rate: 0.7,
+            sineRatio: 1,
+          };
+        }
+        break;
+      case '当前音符和下面一个音符都高出5个半音':
+      case '前面一个音符高出7个半音，当前音符高出5个半音': {
+        if (!prev) return;
+        const prevPrev = peakIndex - 2 >= 0 ? notes[peakIndex - 2] : null;
+        let reference: number;
+        if (prevPrev && next) reference = Math.max(prevPrev.pitch, next.pitch);
+        else if (prevPrev) reference = prevPrev.pitch;
+        else if (next) reference = next.pitch;
+        else return;
+        prev.pitch =
+          feature === '前面一个音符高出7个半音，当前音符高出5个半音' ? reference + 7 : reference + 5;
+        note.pitch = reference + 5;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+function applySlideRule(notes: InternalNote[], rowAuto: Raw) {
+  const last = notes[notes.length - 1];
+  ensureMinDuration(last, 1);
+  const slide = typeof rowAuto['滑音方式'] === 'string' ? rowAuto['滑音方式'] : '';
+  if (!slide) return;
+  // last beat starts at the note after the previous beat-end (or 0).
+  const groups = beatGroups(notes);
+  const lastBeatFirstIndex = groups.length > 0 ? groups[groups.length - 1][0] : 0;
+  const lastBeatFirst = notes[lastBeatFirstIndex] ?? last;
+  const secondLast = notes.length >= 2 ? notes[notes.length - 2] : null;
+  const thirdLast = notes.length >= 3 ? notes[notes.length - 3] : null;
+  switch (slide) {
+    case '时长变长，斜坡向上（最后一个节拍的第一个音节、带颤音）':
+      lastBeatFirst.frequencySingle = {
+        ...newCurve(),
+        start: 0,
+        peakAt: 4 / 5,
+        stop: 1,
+        peak: 0.6,
+        sharp: 0.7,
+        increase: true,
+      };
+      lastBeatFirst.trill = {
+        ...newTrill(),
+        start: 0,
+        peakAt: 4 / 5,
+        stop: 1,
+        peak: 0.5,
+        sharp: 0.45,
+        rate: 0.53,
+        sineRatio: 1,
+      };
+      ensureMinDuration(lastBeatFirst, 1);
+      break;
+    case '时长变长，突然向上平行持续后突然下降（最后一个节拍的第一个音节、带颤音）':
+      lastBeatFirst.frequencySingle = {
+        ...newCurve(),
+        start: 0,
+        peakAt: 0.5,
+        stop: 1,
+        peak: 0.6,
+        sharp: 0.1,
+        increase: true,
+      };
+      lastBeatFirst.trill = {
+        ...newTrill(),
+        start: 0,
+        peakAt: 0.5,
+        stop: 1,
+        peak: 0.5,
+        sharp: 0.2,
+        rate: 0.54,
+        sineRatio: 1,
+      };
+      ensureMinDuration(lastBeatFirst, 1);
+      break;
+    case '时长变长，突然向上慢慢下降（最后一个节拍的第一个音节、带颤音）':
+      lastBeatFirst.frequencySingle = {
+        ...newCurve(),
+        start: 0,
+        peakAt: 1 / 5,
+        stop: 1,
+        peak: 0.6,
+        sharp: 0.7,
+        increase: true,
+      };
+      lastBeatFirst.trill = {
+        ...newTrill(),
+        start: 0.11,
+        peakAt: 0.23,
+        stop: 1,
+        peak: 0.5,
+        sharp: 0.2,
+        rate: 0.53,
+        sineRatio: 1,
+      };
+      ensureMinDuration(lastBeatFirst, 1);
+      break;
+    case '倒数第二个音节变高，最后一个带颤音': {
+      if (!secondLast) return;
+      const pThird = thirdLast ? thirdLast.pitch : 0;
+      const pSecond = secondLast.pitch;
+      const pLast = last.pitch;
+      const highest = Math.max(pThird, pSecond, pLast) + 4;
+      secondLast.pitch = highest;
+      const lower = highest - 5;
+      if (thirdLast && thirdLast.pitch < lower) thirdLast.pitch = lower;
+      if (last.pitch < lower) last.pitch = lower;
+      last.trill = {
+        ...newTrill(),
+        start: 0,
+        peakAt: 1 / 3,
+        stop: 1,
+        peak: 0.6,
+        sharp: 1,
+        rate: 0.75,
+        sineRatio: 1,
+      };
+      break;
+    }
+    case '最后一个音节后半部略微升高带颤音':
+      last.frequencySingle = {
+        ...newCurve(),
+        start: 0.5,
+        peakAt: 0.75,
+        stop: 1,
+        peak: 0.25,
+        sharp: 0.1,
+        increase: true,
+      };
+      last.trill = {
+        ...newTrill(),
+        start: 0.47,
+        peakAt: 0.75,
+        stop: 1,
+        peak: 0.45,
+        sharp: 0.1,
+        rate: 0.75,
+        sineRatio: 1,
+      };
+      break;
+    case '最后一个音节前半部略微升高带颤音':
+      last.frequencySingle = {
+        ...newCurve(),
+        start: 0,
+        peakAt: 0.25,
+        stop: 0.5,
+        peak: 0.25,
+        sharp: 0.1,
+        increase: true,
+      };
+      last.trill = {
+        ...newTrill(),
+        start: 0.47,
+        peakAt: 0.75,
+        stop: 1,
+        peak: 0.45,
+        sharp: 0.1,
+        rate: 0.75,
+        sineRatio: 1,
+      };
+      break;
+    case '最后一个音节后半部升高带颤音':
+      if (!secondLast) return;
+      last.pitch = secondLast.pitch;
+      last.frequencySingle = {
+        ...newCurve(),
+        start: 0.5,
+        peakAt: 0.552,
+        stop: 1,
+        peak: 0.8,
+        sharp: 0.1,
+        increase: true,
+      };
+      last.frequencyList = [
+        {
+          ...newCurve(),
+          start: 0,
+          peakAt: 1,
+          stop: 1.1,
+          peak: 0.3,
+          sharp: 0.7,
+          increase: true,
+        },
+      ];
+      last.trill = {
+        ...newTrill(),
+        start: 0.47,
+        peakAt: 0.54,
+        stop: 1,
+        peak: 0.63,
+        sharp: 0.1,
+        rate: 0.88,
+        sineRatio: 1,
+      };
+      last.amplitudeSingle = {
+        ...newCurve(),
+        start: 0,
+        peakAt: 0.17,
+        stop: 1,
+        peak: 0.65,
+        sharp: 0.6,
+        increase: true,
+      };
+      last.amplitudeList = [
+        {
+          ...newCurve(),
+          start: 0.56,
+          peakAt: 0.97,
+          stop: 1,
+          peak: 0.62,
+          sharp: 1,
+          increase: false,
+        },
+      ];
+      break;
+    case '最后一个音节前半部升高带颤音':
+      last.frequencySingle = {
+        ...newCurve(),
+        start: 0,
+        peakAt: 0.25,
+        stop: 0.5,
+        peak: 0.8,
+        sharp: 0.1,
+        increase: true,
+      };
+      last.trill = {
+        ...newTrill(),
+        start: 0.47,
+        peakAt: 0.54,
+        stop: 1,
+        peak: 0.63,
+        sharp: 0.1,
+        rate: 0.88,
+        sineRatio: 1,
+      };
+      break;
+    case '最后一个音节两次台阶式升高，后半部分带颤音':
+      last.pitch = (secondLast ? secondLast.pitch : last.pitch) + 2;
+      last.frequencySingle = {
+        ...newCurve(),
+        start: 0.5,
+        peakAt: 0.75,
+        stop: 1,
+        peak: 0.6,
+        sharp: 0.1,
+        increase: true,
+      };
+      last.trill = {
+        ...newTrill(),
+        start: 0.47,
+        peakAt: 0.75,
+        stop: 1,
+        peak: 0.45,
+        sharp: 0.1,
+        rate: 0.75,
+        sineRatio: 1,
+      };
+      break;
+    case '最后一个音节升高、带颤音':
+      last.pitch = (secondLast ? secondLast.pitch : last.pitch) + 2;
+      last.trill = {
+        ...newTrill(),
+        start: 0,
+        peakAt: 0.75,
+        stop: 1,
+        peak: 0.45,
+        sharp: 0.3,
+        rate: 0.75,
+        sineRatio: 1,
+      };
+      break;
+    case '最后一个音节靠前的位置突然突出（前面的音节蓄力）':
+      if (!secondLast) return;
+      secondLast.amplitudeSingle = {
+        ...newCurve(),
+        start: 0,
+        peakAt: 0.8,
+        stop: 1.1,
+        peak: 0.5,
+        sharp: 1,
+        increase: false,
+      };
+      secondLast.frequencySingle = {
+        ...newCurve(),
+        start: 0.5,
+        peakAt: 0.75,
+        stop: 1,
+        peak: 0.5,
+        sharp: 0.1,
+        increase: false,
+      };
+      scaleNoteDuration(last, 2);
+      last.pitch = secondLast.pitch;
+      last.amplitudeSingle = {
+        ...newCurve(),
+        start: 0.15,
+        peakAt: (0.15 + 0.365) / 2,
+        stop: 0.365,
+        peak: 0.6,
+        sharp: 1,
+        increase: true,
+      };
+      last.frequencySingle = {
+        ...newCurve(),
+        start: 0.15,
+        peakAt: (0.15 + 0.365) / 2,
+        stop: 0.365,
+        peak: 0.8,
+        sharp: 1,
+        increase: true,
+      };
+      last.trill = {
+        ...newTrill(),
+        start: 0.5,
+        peakAt: 0.85,
+        stop: 1,
+        peak: 0.5,
+        sharp: 0.3,
+        rate: 0.75,
+        sineRatio: 0.88,
+      };
+      break;
+    default:
+      break;
+  }
 }
 
 export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeResult {
@@ -614,22 +1485,29 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
         (eyeValue - maxEye / 2) * eyeScale;
     }
 
-    // Sentence-ending rule always extends the last note to at least one beat before
-    // checking whether a configured slide exists.
-    const lastNote = internalNotes[internalNotes.length - 1];
-    if (lastNote.duration < 1) {
-      lastNote.duration = 1;
-    }
+    applyBeatRule(internalNotes);
+    applyMidFeatureRule(internalNotes, eye, noteTimesRaw);
+    applySlideRule(internalNotes, rowAuto);
 
     // Eye-gap pauses.
     const pauseIndices = eyePauseLastIndices(eye, noteTimesRaw);
     for (const pauseIndex of pauseIndices) {
       const note = internalNotes[pauseIndex];
       if (!note || note.auto['眼睛之间停顿'] !== true) continue;
-      note.duration = 0.5;
-      note.rightDictionAuto = false;
-      note.rightDictionEarlyEnd = 0.225;
+      if (
+        note.duration !== 0.5 ||
+        note.amplitudeSingle ||
+        note.frequencySingle ||
+        note.echo ||
+        note.trill
+      ) {
+        scaleNoteDuration(note, 0.5);
+        clearRuleTechniques(note);
+      }
+      truncateDiction(note, 0.225);
     }
+
+    const timeline = buildTimeline(internalNotes);
 
     // Round durations and derive note boundaries.
     for (const note of internalNotes) {
@@ -654,14 +1532,89 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
       row['打节拍鼓音量'] = 0.5 * factor;
     }
 
+    const techniques: Raw[] = [];
+    const pushCurveTechnique = (
+      type: 'amplitude' | 'frequency',
+      curve: CurveObj,
+      noteIndex: number,
+    ) => {
+      const start = timeAtIndex(timeline, noteIndex + curve.start);
+      const peakAt = timeAtIndex(timeline, noteIndex + curve.peakAt);
+      const end = timeAtIndex(timeline, noteIndex + curve.stop);
+      if (type === 'amplitude') {
+        techniques.push(
+          makeTechnique('amplitude', start, peakAt, end, curve.peak, {
+            强度增加: curve.increase,
+            峰尖锐: curve.sharp,
+          }),
+        );
+      } else {
+        techniques.push(
+          makeTechnique('frequency', start, peakAt, end, curve.peak, {
+            频率增加: curve.increase,
+            峰尖锐: curve.sharp,
+          }),
+        );
+      }
+    };
+    for (let i = 0; i < internalNotes.length; i += 1) {
+      const note = internalNotes[i];
+      if (note.amplitudeSingle) pushCurveTechnique('amplitude', note.amplitudeSingle, i);
+      if (note.amplitudeList) {
+        for (const curve of note.amplitudeList) pushCurveTechnique('amplitude', curve, i);
+      }
+      if (note.frequencySingle) pushCurveTechnique('frequency', note.frequencySingle, i);
+      if (note.frequencyList) {
+        for (const curve of note.frequencyList) pushCurveTechnique('frequency', curve, i);
+      }
+      if (note.trill) {
+        const t = note.trill;
+        const start = timeAtIndex(timeline, i + t.start);
+        const peakAt = timeAtIndex(timeline, i + t.peakAt);
+        const end = timeAtIndex(timeline, i + t.stop);
+        techniques.push(
+          makeTechnique('trill', start, peakAt, end, t.peak, {
+            峰尖锐: t.sharp,
+            颤音速度: t.rate,
+            颤音相位: 0,
+            颤音速度渐变: 0,
+            颤音正弦比例: t.sineRatio,
+          }),
+        );
+      }
+      if (note.echo) {
+        const e = note.echo;
+        const start = timeAtIndex(timeline, i + e.start);
+        const peakAt = timeAtIndex(timeline, i + e.peakAt);
+        const end = timeAtIndex(timeline, i + e.stop);
+        const baseIndex = Math.floor(e.start);
+        const baseDuration =
+          baseIndex >= 0 && baseIndex < internalNotes.length ? internalNotes[baseIndex].duration : 1;
+        techniques.push(
+          {
+            类型: 'echo',
+            开始: start,
+            峰的时间: peakAt,
+            结束: end,
+            峰值: e.peak,
+            峰尖锐: e.sharp,
+            注释: '',
+            回音延迟: e.delay,
+            回音持续: baseDuration * e.durationFactor,
+            回音开始频率: 0,
+            回音结束频率: -1,
+            回音形状: 0,
+          },
+        );
+      }
+    }
+
     // Amplitude envelope from eyes, matching the old post-processing pass.
-    const timeline = buildTimeline(internalNotes);
     const noteTimesForEnvelope = internalNotes.map((note) =>
       num(note.auto['音节在眼睛曲线的的时间点'], 0),
     );
     const envelopeRanges = eyeRange(eye, noteTimesForEnvelope);
     const envelopePeaks = eyeMaxIndices(eye, noteTimesForEnvelope);
-    const techniques: Raw[] = [];
     for (let curveIndex = 0; curveIndex < eye.segments.length; curveIndex += 1) {
       const firstIndex = envelopeRanges.first[curveIndex];
       const peakIndex = envelopePeaks[curveIndex];
@@ -786,11 +1739,88 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
     }
   }
 
-  // Normalize remaining row auto objects and keep row order stable.
+  // Normalize legacy row/note fields to the current .dsc shape.
   for (const row of rows) {
     row['自动谱曲'] = normalizeRowAuto(row['自动谱曲']);
+    const legacyBeatName = row['节拍配置名称'];
+    delete row['节拍配置名称'];
+    delete row['不被上面的人声滤波'];
+    if (row['打节拍配置名称'] === undefined && typeof legacyBeatName === 'string') {
+      row['打节拍配置名称'] = legacyBeatName;
+    }
+    const rowDefaults: Raw = {
+      注释: '',
+      角色: ['', '', '', '', ''],
+      乐器: ['', '', '', '', ''],
+      语种: 'chinese',
+      调号自动: false,
+      调号: 60,
+      每分钟拍数: 88,
+      说唱: false,
+      打节拍配置名称: '',
+      打节拍衔接: '自动',
+      纯音乐: false,
+      纯朗读: false,
+      声乐曲音量: 0.84,
+      声乐曲清擦相对音量: 1,
+      编曲修饰音量: 0.42,
+      打节拍旋律音量: 0.5,
+      打节拍鼓音量: 0.5,
+      当前音节开始的清擦音放在前面的音节: true,
+      跟随上一行一起播放: false,
+      被上面的人声滤波干湿比: 0,
+      编曲修饰被人声滤波干湿比: 0,
+      打节拍旋律被人声滤波干湿比: 1,
+      打节拍鼓被人声滤波干湿比: 1,
+      技巧: [],
+      标记: [],
+    };
+    for (const [key, fallback] of Object.entries(rowDefaults)) {
+      if (row[key] === undefined) row[key] = cloneJson(fallback);
+    }
+    if (Array.isArray(row['角色'])) {
+      const roles = row['角色'] as string[];
+      while (roles.length < 5) roles.push('');
+    }
+    if (Array.isArray(row['乐器'])) {
+      const instruments = row['乐器'] as string[];
+      while (instruments.length < 5) instruments.push('');
+    }
+    const rowNotes = Array.isArray(row['音符']) ? (row['音符'] as Raw[]) : [];
+    for (const note of rowNotes) {
+      const noteDefaults: Raw = {
+        音高: 60,
+        时长: 0.5,
+        左侧过度时长: 0.09375,
+        右侧过度时长: 0.09375,
+        左侧吐字自动: true,
+        左侧吐字延迟开始: 0,
+        左侧吐字建立耗时: 0.09375,
+        右侧吐字自动: true,
+        右侧吐字消失耗时: 0.09375,
+        右侧吐字提前结束: 0,
+        左侧频率沿着吐字降低率: 0,
+        右侧频率沿着吐字降低率: 0,
+        左侧频率沿着吐字降低时长: 0.09375,
+        右侧频率沿着吐字降低时长: 0.09375,
+        连音: false,
+        编曲修饰: [],
+        注释: '',
+      };
+      for (const [key, fallback] of Object.entries(noteDefaults)) {
+        if (note[key] === undefined) note[key] = cloneJson(fallback);
+      }
+      note['自动谱曲'] = normalizeNoteAuto(note['自动谱曲']);
+    }
   }
   project['正在编辑的行的索引'] = editingIndex;
+  const globalAudio = project['全局音频'];
+  if (isRecord(globalAudio) && '被人声滤波' in globalAudio) {
+    if (globalAudio['被人声滤波干湿比'] === undefined) {
+      globalAudio['被人声滤波干湿比'] = globalAudio['被人声滤波'] === true ? 1 : 0;
+    }
+    delete globalAudio['被人声滤波'];
+  }
 
   return { success: warnings.length === 0, warnings };
 }

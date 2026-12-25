@@ -19,6 +19,9 @@ const cases = [
   'real-maifang',
   'real-dapingceng',
   'real-meinv',
+  'genuine-station1',
+  'genuine-station2',
+  'genuine-station12',
 ];
 
 describe('auto-compose alignment with the original desktop version', () => {

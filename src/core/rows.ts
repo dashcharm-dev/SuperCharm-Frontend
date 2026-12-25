@@ -37,6 +37,7 @@ export interface RowNoteView {
 }
 
 export interface RowTechniqueView {
+  rawIndex: number;
   type: string;
   start: number;
   end: number;
@@ -47,8 +48,11 @@ export interface RowTechniqueView {
   rate: number;
   phase: number;
   sineRatio: number;
+  rateGradient: number;
   echoDelay: number;
   echoDuration: number;
+  driveGain: number;
+  driveSharp: number;
 }
 
 export interface RowView {
@@ -89,6 +93,41 @@ export const STAFF_BOTTOM_PITCH = 53;
 export const STAFF_ROW_HEIGHT = 14;
 export const STAFF_TOP_OFFSET = 14;
 export const STAFF_HEIGHT = 393;
+export const STAFF_MIN_PITCH = 21;
+export const STAFF_MAX_PITCH = 108;
+export const STAFF_SCROLL_ROW_DEFAULT = PITCH_ROW[STAFF_TOP_PITCH];
+export const STAFF_SCROLL_MAX_ROW =
+  PITCH_ROW[STAFF_MIN_PITCH] - (PITCH_ROW[STAFF_BOTTOM_PITCH] - PITCH_ROW[STAFF_TOP_PITCH]);
+
+export function pitchRowIndex(pitch: number): number {
+  const clamped = Math.max(STAFF_MIN_PITCH, Math.min(STAFF_MAX_PITCH, Math.round(pitch)));
+  return PITCH_ROW[clamped] ?? 0;
+}
+
+export function pitchToViewY(pitch: number, scrollRow: number): number {
+  const clamped = Math.max(STAFF_MIN_PITCH, Math.min(STAFF_MAX_PITCH, pitch));
+  const low = Math.floor(clamped);
+  const high = Math.min(STAFF_MAX_PITCH, low + 1);
+  const frac = clamped - low;
+  const rowLow = PITCH_ROW[low] ?? 0;
+  const rowHigh = PITCH_ROW[high] ?? rowLow;
+  const row = rowLow + (rowHigh - rowLow) * frac;
+  return STAFF_TOP_OFFSET + (row - scrollRow) * STAFF_ROW_HEIGHT;
+}
+
+export function viewYToPitch(y: number, scrollRow: number): number {
+  const targetRow = scrollRow + (y - STAFF_TOP_OFFSET) / STAFF_ROW_HEIGHT;
+  let best = STAFF_MIN_PITCH;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let pitch = STAFF_MIN_PITCH; pitch <= STAFF_MAX_PITCH; pitch += 1) {
+    const distance = Math.abs(PITCH_ROW[pitch] - targetRow);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = pitch;
+    }
+  }
+  return best;
+}
 
 export function pitchToStaffY(pitch: number): number {
   return pitchToStaffYFloat(Math.round(pitch));
@@ -197,7 +236,8 @@ export function buildRowViews(project: Dict): RowDocument {
     const techniques: RowTechniqueView[] = [];
     const rawTechniques = entry['技巧'];
     if (Array.isArray(rawTechniques)) {
-      for (const technique of rawTechniques) {
+      for (let rawIndex = 0; rawIndex < rawTechniques.length; rawIndex += 1) {
+        const technique = rawTechniques[rawIndex];
         if (!isDict(technique)) continue;
         const type = textOrEmpty(technique['类型']);
         if (!type) continue;
@@ -205,19 +245,24 @@ export function buildRowViews(project: Dict): RowDocument {
         if (peakAt === null || peakAt === undefined) peakAt = technique['开始'];
         let increase = technique['频率增加'];
         if (increase === null || increase === undefined) increase = technique['强度增加'];
+        if (increase === null || increase === undefined) increase = true;
         techniques.push({
+          rawIndex,
           type,
           start: num(technique['开始']),
           end: num(technique['结束']),
           peakAt: num(peakAt),
-          peak: num(technique['峰值']),
+          peak: num(technique['峰值'], 1),
           sharp: num(technique['峰尖锐'], 1),
           increase: truthy(increase),
-          rate: num(technique['颤音速度']),
+          rate: num(technique['颤音速度'], 1),
           phase: num(technique['颤音相位']),
           sineRatio: Math.max(0, Math.min(1, num(technique['颤音正弦比例'], 1))),
-          echoDelay: num(technique['回音延迟']),
-          echoDuration: num(technique['回音持续']),
+          rateGradient: num(technique['颤音速度渐变']),
+          echoDelay: num(technique['回音延迟'], 0.6),
+          echoDuration: num(technique['回音持续'], 3),
+          driveGain: num(technique['过载前放大'], 1),
+          driveSharp: num(technique['过载斩波尖锐度'], 0.75),
         });
       }
     }

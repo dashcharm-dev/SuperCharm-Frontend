@@ -6,13 +6,17 @@ import { requestHealth, requestMidiSynthesis, requestSynthesis } from './bridge/
 import { loadPhonemizerData } from './core/assets';
 import { interpretProject, parseDscText } from './core/dsc';
 import {
-  STAFF_BOTTOM_PITCH,
   STAFF_HEIGHT,
-  STAFF_TOP_PITCH,
+  STAFF_MAX_PITCH,
+  STAFF_MIN_PITCH,
+  STAFF_ROW_HEIGHT,
+  STAFF_SCROLL_MAX_ROW,
+  STAFF_SCROLL_ROW_DEFAULT,
   buildRowViews,
   karaokeProgress,
-  pitchToStaffY,
-  pitchToStaffYFloat,
+  pitchRowIndex,
+  pitchToViewY,
+  viewYToPitch,
 } from './core/rows';
 import type { RowTechniqueView, RowView } from './core/rows';
 import { mixInstrumentRow } from './core/midi';
@@ -50,6 +54,8 @@ interface TechniqueHandle {
   key: string;
   cx: number;
   cy: number;
+  eventIndex: number;
+  kind: 'start' | 'end' | 'peak' | 'neg';
 }
 
 interface TechniqueControl {
@@ -59,6 +65,9 @@ interface TechniqueControl {
   color: string;
   cols: number;
   rows: number;
+  eventIndex: number;
+  controlIndex: number;
+  cursor: string;
 }
 
 interface StaffNote {
@@ -81,6 +90,7 @@ interface PianoKey {
   dots: number;
   dotsBelow: boolean;
   hasBlackBelow: boolean;
+  row: number;
 }
 
 const BACKGROUND_OPTIONS: { value: string; labelKey: MessageKey }[] = [
@@ -134,7 +144,7 @@ const ROW_COLORS = [
 
 function buildPianoKeys(): PianoKey[] {
   const whitePitches: number[] = [];
-  for (let pitch = STAFF_TOP_PITCH; pitch >= STAFF_BOTTOM_PITCH; pitch -= 1) {
+  for (let pitch = STAFF_MAX_PITCH; pitch >= STAFF_MIN_PITCH; pitch -= 1) {
     if (WHITE_SEMITONES.has(((pitch % 12) + 12) % 12)) whitePitches.push(pitch);
   }
   return whitePitches.map((pitch, i) => {
@@ -148,6 +158,7 @@ function buildPianoKeys(): PianoKey[] {
       dots: octave > 4 ? octave - 4 : octave < 4 ? 4 - octave : 0,
       dotsBelow: octave < 4,
       hasBlackBelow: next !== undefined && pitch - next === 2,
+      row: pitchRowIndex(pitch),
     };
   });
 }
@@ -188,6 +199,7 @@ const activeRowIndex = ref(0);
 const autoExpand = ref(true);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
+const pitchScrollRow = ref(STAFF_SCROLL_ROW_DEFAULT);
 const converting = ref(false);
 const convertedRows = ref<Record<number, boolean>>({});
 const rowConverting = ref<number | null>(null);
@@ -291,11 +303,14 @@ const rulerTicks = computed<RulerTick[]>(() => {
 
 const staffLines = computed<StaffLine[]>(() => {
   const lines: StaffLine[] = [];
-  for (let pitch = STAFF_BOTTOM_PITCH; pitch <= STAFF_TOP_PITCH; pitch += 1) {
+  const scrollRow = pitchScrollRow.value;
+  for (let pitch = STAFF_MIN_PITCH; pitch <= STAFF_MAX_PITCH; pitch += 1) {
+    const y = pitchToViewY(pitch, scrollRow);
+    if (y <= 0 || y > STAFF_HEIGHT) continue;
     const white = WHITE_SEMITONES.has(((pitch % 12) + 12) % 12);
     lines.push({
       pitch,
-      y: pitchToStaffY(pitch),
+      y,
       stroke: white ? 'rgba(0,0,200,0.2)' : 'rgba(0,0,200,0.1)',
     });
   }
@@ -313,9 +328,10 @@ function displayTextWidth(text: string): number {
 const staffNotes = computed<StaffNote[]>(() => {
   const row = activeRow.value;
   if (!row) return [];
+  const scrollRow = pitchScrollRow.value;
   return row.notes.map((note, i) => {
     const x = (note.startBeats + note.durationBeats / 2) * PX_PER_BEAT;
-    const y = pitchToStaffY(note.midi) + 2;
+    const y = pitchToViewY(note.midi, scrollRow) + 2;
     const boxW = displayTextWidth(note.display) + 2;
     const boxH = 24;
     return {
@@ -412,8 +428,9 @@ const pitchPath = computed(() => {
   };
   const parts: string[] = [];
   const width = staffWidth.value;
+  const scrollRow = pitchScrollRow.value;
   for (let x = 0; x <= width; x += 1) {
-    const y = pitchToStaffYFloat(midiAt(x / PX_PER_BEAT));
+    const y = pitchToViewY(midiAt(x / PX_PER_BEAT), scrollRow);
     parts.push(`${x === 0 ? 'M' : 'L'}${x},${y.toFixed(2)}`);
   }
   return parts.join(' ');
@@ -614,26 +631,53 @@ const techniqueHandles = computed<TechniqueHandle[]>(() => {
     const xp = event.peakAt * PX_PER_BEAT;
     const y0 = techniqueY(0, height);
     out.push(
-      { key: `h-${index}-start`, cx: x0, cy: y0 },
-      { key: `h-${index}-end`, cx: x1, cy: y0 },
+      { key: `h-${index}-start`, cx: x0, cy: y0, eventIndex: index, kind: 'start' },
+      { key: `h-${index}-end`, cx: x1, cy: y0, eventIndex: index, kind: 'end' },
     );
     if (event.type === 'trill' || event.type === 'bubble') {
       out.push(
-        { key: `h-${index}-peak`, cx: xp, cy: techniqueY(event.peak, height) },
-        { key: `h-${index}-neg`, cx: xp, cy: techniqueY(-event.peak, height) },
+        {
+          key: `h-${index}-peak`,
+          cx: xp,
+          cy: techniqueY(event.peak, height),
+          eventIndex: index,
+          kind: 'peak',
+        },
+        {
+          key: `h-${index}-neg`,
+          cx: xp,
+          cy: techniqueY(-event.peak, height),
+          eventIndex: index,
+          kind: 'neg',
+        },
       );
     } else if (event.type === 'overdrive') {
       const value = 1 - event.peak;
       out.push(
-        { key: `h-${index}-peak`, cx: xp, cy: techniqueY(value, height) },
-        { key: `h-${index}-neg`, cx: xp, cy: techniqueY(-value, height) },
+        {
+          key: `h-${index}-peak`,
+          cx: xp,
+          cy: techniqueY(value, height),
+          eventIndex: index,
+          kind: 'peak',
+        },
+        {
+          key: `h-${index}-neg`,
+          cx: xp,
+          cy: techniqueY(-value, height),
+          eventIndex: index,
+          kind: 'neg',
+        },
       );
     } else {
-      let sign = 1;
-      if (event.type === 'amplitude' || event.type === 'frequency') {
-        sign = event.increase ? 1 : -1;
-      }
-      out.push({ key: `h-${index}-peak`, cx: xp, cy: techniqueY(sign * event.peak, height) });
+      const negative = (event.type === 'amplitude' || event.type === 'frequency') && !event.increase;
+      out.push({
+        key: `h-${index}-peak`,
+        cx: xp,
+        cy: techniqueY((negative ? -1 : 1) * event.peak, height),
+        eventIndex: index,
+        kind: negative ? 'neg' : 'peak',
+      });
     }
   }
   return out;
@@ -671,7 +715,7 @@ const techniqueControls = computed<TechniqueControl[]>(() => {
       if (count > 4) {
         cols = 3;
         rows = 2;
-        if (k === 2) {
+        if (count === 5 && k === 2) {
           col = 2;
           rowIndex = 1;
         } else {
@@ -684,6 +728,13 @@ const techniqueControls = computed<TechniqueControl[]>(() => {
         col = k % 2;
         rowIndex = Math.floor(k / 2);
       }
+      let cursor = 'move';
+      if (k === 0) cursor = 'ew-resize';
+      else if (k === 1) cursor = 'ns-resize';
+      else if (event.type === 'trill') {
+        cursor = k === 3 ? 'move' : 'ew-resize';
+      } else if (event.type === 'echo') cursor = 'move';
+      else if (event.type === 'overdrive') cursor = k === 2 ? 'ns-resize' : 'move';
       out.push({
         key: `c-${index}-${k}`,
         x: centerX + (col - (cols - 1) / 2) * 18,
@@ -691,6 +742,9 @@ const techniqueControls = computed<TechniqueControl[]>(() => {
         color: TECHNIQUE_CONTROL_COLORS[k] ?? '100 100 100',
         cols,
         rows,
+        eventIndex: index,
+        controlIndex: k,
+        cursor,
       });
     }
   }
@@ -743,24 +797,70 @@ const techniqueWaveformPath = computed(() => {
   return parts.join('');
 });
 
+const TECH_HEIGHT_MIN = 60;
+const TECH_HEIGHT_MAX = 240;
+const TECH_THUMB_HEIGHT = 34;
+const SCROLL_THUMB_HEIGHT = 96;
+const SCROLL_TRACK_TOP = 20;
+
+const techMiniTrackHeight = computed(() => Math.max(0, techniqueHeight.value - 40));
+
 const techThumbTop = computed(() => {
-  const min = 60;
-  const max = 240;
-  const frac = Math.max(0, Math.min(1, (techniqueHeight.value - min) / (max - min)));
-  return Math.round((1 - frac) * (115 - 34));
+  const frac = Math.max(
+    0,
+    Math.min(1, (techniqueHeight.value - TECH_HEIGHT_MIN) / (TECH_HEIGHT_MAX - TECH_HEIGHT_MIN)),
+  );
+  return Math.round((1 - frac) * Math.max(0, techniqueHeight.value - TECH_THUMB_HEIGHT));
 });
 
-function staffYToPitch(y: number): number {
-  let best = STAFF_BOTTOM_PITCH;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  for (let pitch = STAFF_BOTTOM_PITCH; pitch <= STAFF_TOP_PITCH; pitch += 1) {
-    const distance = Math.abs(pitchToStaffYFloat(pitch) - y);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      best = pitch;
-    }
+const staffScrollThumbTop = computed(() => {
+  const trackHeight = STAFF_HEIGHT - SCROLL_TRACK_TOP * 2;
+  const maxThumbOffset = Math.max(1, trackHeight - SCROLL_THUMB_HEIGHT);
+  const frac = Math.max(0, Math.min(1, pitchScrollRow.value / STAFF_SCROLL_MAX_ROW));
+  return Math.round(SCROLL_TRACK_TOP + frac * maxThumbOffset);
+});
+
+function startStaffScrollDrag(event: PointerEvent) {
+  if (event.button !== 0) return;
+  const bar = (event.currentTarget as HTMLElement).closest('.staff-scrollbar') as HTMLElement | null;
+  if (!bar) return;
+  event.preventDefault();
+  const rect = bar.getBoundingClientRect();
+  const trackHeight = Math.max(1, rect.height - SCROLL_TRACK_TOP * 2);
+  const maxThumbOffset = Math.max(1, trackHeight - SCROLL_THUMB_HEIGHT);
+  const localY = event.clientY - rect.top;
+  const thumbTop = staffScrollThumbTop.value;
+  const clickingThumb = localY >= thumbTop && localY <= thumbTop + SCROLL_THUMB_HEIGHT;
+  let dragOffset = SCROLL_THUMB_HEIGHT / 2;
+  if (clickingThumb) {
+    dragOffset = localY - thumbTop;
+  } else {
+    const rel = Math.max(0, Math.min(maxThumbOffset, localY - SCROLL_TRACK_TOP - dragOffset));
+    pitchScrollRow.value = (rel / maxThumbOffset) * STAFF_SCROLL_MAX_ROW;
   }
-  return best;
+  const moveTo = (clientY: number) => {
+    const rel = clientY - rect.top - SCROLL_TRACK_TOP - dragOffset;
+    const clamped = Math.max(0, Math.min(maxThumbOffset, rel));
+    pitchScrollRow.value = (clamped / maxThumbOffset) * STAFF_SCROLL_MAX_ROW;
+  };
+  const onMove = (moveEvent: PointerEvent) => moveTo(moveEvent.clientY);
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    const snappedPitch = viewYToPitch(14, pitchScrollRow.value);
+    pitchScrollRow.value = pitchRowIndex(snappedPitch);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function onPitchWheel(event: WheelEvent) {
+  if (!event.deltaY) return;
+  event.preventDefault();
+  const next = pitchScrollRow.value + event.deltaY * 0.02;
+  pitchScrollRow.value = Math.max(0, Math.min(STAFF_SCROLL_MAX_ROW, next));
 }
 
 function relayoutRowNoteTimes(row: RowView) {
@@ -815,11 +915,12 @@ function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' |
   const initialDuration = note.durationBeats;
   const scaleX = staffWidth.value / svgRect.width;
   const scaleY = STAFF_HEIGHT / svgRect.height;
+  const scrollRow = pitchScrollRow.value;
+  const initialY = pitchToViewY(initialMidi, scrollRow);
   const onMove = (moveEvent: PointerEvent) => {
     if (mode === 'move') {
       const deltaY = (moveEvent.clientY - startY) * scaleY;
-      const targetY = pitchToStaffYFloat(initialMidi) + deltaY;
-      note.midi = staffYToPitch(targetY);
+      note.midi = viewYToPitch(initialY + deltaY, scrollRow);
     } else {
       const deltaBeats = ((moveEvent.clientX - startX) * scaleX) / PX_PER_BEAT;
       const grid = moveEvent.ctrlKey || moveEvent.altKey ? 1 / 8 : 1 / 4;
@@ -847,13 +948,313 @@ function startTechResize(event: PointerEvent) {
   const startY = event.clientY;
   const startHeight = techniqueHeight.value;
   const onMove = (e: PointerEvent) => {
-    const next = Math.round(Math.max(60, Math.min(240, startHeight + (startY - e.clientY) * 1.2)));
+    const next = Math.round(
+      Math.max(
+        TECH_HEIGHT_MIN,
+        Math.min(TECH_HEIGHT_MAX, startHeight + (startY - e.clientY) * 1.2),
+      ),
+    );
     techniqueHeight.value = next;
   };
   const onUp = () => {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
     window.removeEventListener('pointercancel', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function techniqueValueFromY(y: number, height: number): number {
+  return ((height / 2 - y) * 2) / Math.max(1, height - 10);
+}
+
+function applyTechniqueToRaw(raw: Record<string, unknown>, tech: RowTechniqueView) {
+  raw['类型'] = tech.type;
+  raw['开始'] = tech.start;
+  raw['峰的时间'] = tech.peakAt;
+  raw['结束'] = tech.end;
+  raw['峰值'] = tech.peak;
+  raw['峰尖锐'] = tech.sharp;
+  if (tech.type === 'amplitude') {
+    raw['强度增加'] = tech.increase;
+  } else if (tech.type === 'frequency') {
+    raw['频率增加'] = tech.increase;
+  } else if (tech.type === 'trill') {
+    raw['颤音速度'] = tech.rate;
+    raw['颤音相位'] = tech.phase;
+    raw['颤音速度渐变'] = tech.rateGradient;
+    raw['颤音正弦比例'] = tech.sineRatio;
+  } else if (tech.type === 'echo') {
+    raw['回音延迟'] = tech.echoDelay;
+    raw['回音持续'] = tech.echoDuration;
+  } else if (tech.type === 'overdrive') {
+    raw['过载前放大'] = tech.driveGain;
+    raw['过载斩波尖锐度'] = tech.driveSharp;
+  }
+}
+
+function commitTechniqueEdit(row: RowView) {
+  if (projectDocument) {
+    const rawRows = projectDocument['声乐曲'];
+    const rawRow = Array.isArray(rawRows) ? rawRows[row.index] : null;
+    if (rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)) {
+      const targetRow = rawRow as Record<string, unknown>;
+      if (!Array.isArray(targetRow['技巧'])) targetRow['技巧'] = [];
+      const rawList = targetRow['技巧'] as unknown[];
+      for (const tech of row.techniques) {
+        let raw = rawList[tech.rawIndex];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+          raw = {};
+          tech.rawIndex = rawList.length;
+          rawList.push(raw);
+        }
+        applyTechniqueToRaw(raw as Record<string, unknown>, tech);
+      }
+      const rowDoc = buildRowViews(projectDocument);
+      rows.value = rowDoc.rows;
+      if (phonemizerData) plan.value = interpretProject(projectDocument, phonemizerData);
+    }
+  }
+  clearExport();
+}
+
+function startTechniqueHandleDrag(event: PointerEvent, handle: TechniqueHandle) {
+  if (event.button !== 0) return;
+  const row = activeRow.value;
+  if (!row) return;
+  const tech = row.techniques[handle.eventIndex];
+  if (!tech) return;
+  const target = event.currentTarget as Element | null;
+  const svg = target?.closest('svg') as SVGSVGElement | null;
+  if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const scaleX = staffWidth.value / rect.width;
+  const height = techniqueHeight.value;
+  const scaleY = height / rect.height;
+  const maxBeat = staffWidth.value / PX_PER_BEAT;
+  const startClientX = event.clientX;
+  const startClientY = event.clientY;
+  const initial = {
+    start: tech.start,
+    end: tech.end,
+    peakAt: tech.peakAt,
+    peak: tech.peak,
+    increase: tech.increase,
+  };
+  const side = handle.kind === 'neg' ? -1 : 1;
+  let signedPeak =
+    tech.type === 'amplitude' || tech.type === 'frequency'
+      ? (initial.increase ? 1 : -1) * initial.peak
+      : side * initial.peak;
+  let lastY = startClientY;
+  const onMove = (moveEvent: PointerEvent) => {
+    if (handle.kind === 'start') {
+      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+      tech.start = clampNumber(initial.start + dxBeats, 0, initial.peakAt);
+      return;
+    }
+    if (handle.kind === 'end') {
+      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+      tech.end = clampNumber(initial.end + dxBeats, initial.peakAt, maxBeat);
+      return;
+    }
+    if (!moveEvent.shiftKey) {
+      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+      tech.peakAt = clampNumber(initial.peakAt + dxBeats, tech.start, tech.end);
+    }
+    if (moveEvent.altKey) return;
+    const currentY = (moveEvent.clientY - rect.top) * scaleY;
+    const lastLocalY = (lastY - rect.top) * scaleY;
+    const invDelta =
+      techniqueValueFromY(currentY, height) - techniqueValueFromY(lastLocalY, height);
+    if (!invDelta) return;
+    lastY = moveEvent.clientY;
+    if (tech.type === 'amplitude' || tech.type === 'frequency') {
+      signedPeak = clampNumber(signedPeak + invDelta, -1, 1);
+      tech.peak = Math.abs(signedPeak);
+      if (signedPeak !== 0) tech.increase = signedPeak > 0;
+    } else if (tech.type === 'trill' || tech.type === 'bubble') {
+      signedPeak = clampNumber(signedPeak + invDelta, -1, 1);
+      tech.peak = Math.abs(signedPeak);
+    } else if (tech.type === 'overdrive') {
+      const delta = side > 0 ? -invDelta : invDelta;
+      tech.peak = clampNumber(Math.abs(tech.peak + delta), 0, 1);
+    } else {
+      tech.peak = clampNumber(tech.peak + invDelta, 0, 1);
+    }
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    commitTechniqueEdit(row);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function startTechniqueControlDrag(event: PointerEvent, control: TechniqueControl) {
+  if (event.button !== 0) return;
+  const row = activeRow.value;
+  if (!row) return;
+  const tech = row.techniques[control.eventIndex];
+  if (!tech) return;
+  const target = event.currentTarget as Element | null;
+  const svg = target?.closest('svg') as SVGSVGElement | null;
+  if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const scaleX = staffWidth.value / rect.width;
+  const height = techniqueHeight.value;
+  const scaleY = height / rect.height;
+  const maxBeat = staffWidth.value / PX_PER_BEAT;
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const initial = {
+    start: tech.start,
+    end: tech.end,
+    peakAt: tech.peakAt,
+    sharp: tech.sharp,
+    increase: tech.increase,
+    rate: tech.rate,
+    phase: tech.phase,
+    sineRatio: tech.sineRatio,
+    rateGradient: tech.rateGradient,
+    echoDelay: tech.echoDelay,
+    echoDuration: tech.echoDuration,
+    driveGain: tech.driveGain,
+    driveSharp: tech.driveSharp,
+  };
+  const onMove = (moveEvent: PointerEvent) => {
+    const dx = (moveEvent.clientX - startX) * scaleX;
+    const dy = (moveEvent.clientY - startY) * scaleY;
+    const index = control.controlIndex;
+    if (index === 0) {
+      let delta = dx / PX_PER_BEAT;
+      delta = clampNumber(delta, -initial.start, maxBeat - initial.end);
+      tech.start = initial.start + delta;
+      tech.peakAt = initial.peakAt + delta;
+      tech.end = initial.end + delta;
+      return;
+    }
+    if (index === 1) {
+      let delta = dy / 20;
+      if (
+        ((tech.type === 'amplitude' || tech.type === 'frequency') && !initial.increase)
+      ) {
+        delta = -delta;
+      }
+      tech.sharp = clampNumber(initial.sharp + delta, 0.1, 10);
+      return;
+    }
+    if (tech.type === 'trill') {
+      if (index === 2) {
+        tech.rate = clampNumber(initial.rate - (dx / height) * 0.3, 0.1, 10);
+      } else if (index === 3) {
+        tech.sineRatio = clampNumber(initial.sineRatio + (dx + dy) / height, 0, 1);
+      } else if (index === 4) {
+        tech.phase = initial.phase - dx / PX_PER_BEAT;
+      } else if (index === 5) {
+        tech.rateGradient = clampNumber(initial.rateGradient + dx / height, -1, 1);
+      }
+    } else if (tech.type === 'echo') {
+      if (index === 2) {
+        const delay = clampNumber(initial.echoDelay + (dx + dy) / height, 1 / 32, 2);
+        if (Math.round(tech.echoDuration / delay) >= 2) tech.echoDelay = delay;
+      } else if (index === 3) {
+        const duration = clampNumber(initial.echoDuration + (dx + dy) / height, 0.25, 8);
+        if (Math.round(duration / tech.echoDelay) >= 2) tech.echoDuration = duration;
+      }
+    } else if (tech.type === 'overdrive') {
+      if (index === 2) {
+        tech.driveGain = clampNumber(initial.driveGain + (6 * dy) / height, 1, 3);
+      } else if (index === 3) {
+        tech.driveSharp = clampNumber(initial.driveSharp + (dx + dy) / height, 0, 1);
+      }
+    }
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    commitTechniqueEdit(row);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
+
+function startTechniqueCreateDrag(event: PointerEvent, type: string) {
+  if (event.button !== 0) return;
+  const row = activeRow.value;
+  if (!row) return;
+  const svg = document.querySelector('.technique-svg') as SVGSVGElement | null;
+  if (!svg) return;
+  event.preventDefault();
+  document.body.style.cursor = 'grabbing';
+  const onMove = (moveEvent: PointerEvent) => {
+    const rect = svg.getBoundingClientRect();
+    const inside =
+      moveEvent.clientX >= rect.left &&
+      moveEvent.clientX <= rect.right &&
+      moveEvent.clientY >= rect.top &&
+      moveEvent.clientY <= rect.bottom;
+    document.body.style.cursor = inside ? 'crosshair' : 'grabbing';
+  };
+  const onUp = (upEvent: PointerEvent) => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    document.body.style.cursor = '';
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    if (
+      upEvent.clientX < rect.left ||
+      upEvent.clientX > rect.right ||
+      upEvent.clientY < rect.top ||
+      upEvent.clientY > rect.bottom
+    ) {
+      return;
+    }
+    const maxBeat = staffWidth.value / PX_PER_BEAT;
+    const beat = clampNumber(
+      ((upEvent.clientX - rect.left) / rect.width) * maxBeat,
+      0.125,
+      maxBeat - 0.125,
+    );
+    const peak = type === 'amplitude' ? 0.8 : type === 'trill' || type === 'bubble' ? 0.4 : 1;
+    const tech: RowTechniqueView = {
+      rawIndex: -1,
+      type,
+      start: Math.max(0, beat - 0.25),
+      peakAt: beat,
+      end: Math.min(maxBeat, beat + 0.25),
+      peak,
+      sharp: 1,
+      increase: true,
+      rate: 1,
+      phase: 0,
+      sineRatio: 1,
+      rateGradient: 0,
+      echoDelay: 0.6,
+      echoDuration: 3,
+      driveGain: 1,
+      driveSharp: 0.75,
+    };
+    row.techniques.push(tech);
+    commitTechniqueEdit(row);
   };
   window.addEventListener('pointermove', onMove);
   window.addEventListener('pointerup', onUp);
@@ -2159,24 +2560,40 @@ onMounted(() => {
               />
             </svg>
 
-            <div class="keyboard">
-              <div v-for="key in PIANO_KEYS" :key="key.pitch" class="piano-key">
-                <span class="key-name">{{ key.name }}</span>
-                <span class="key-solfege">
-                  {{ key.solfege }}<span
-                    v-if="key.dots"
-                    :class="key.dotsBelow ? 'key-dots dots-below' : 'key-dots dots-above'"
-                  >{{ '•'.repeat(key.dots) }}</span>
-                </span>
-                <span v-if="key.hasBlackBelow" class="black-key"></span>
+            <div class="keyboard" @wheel.prevent="onPitchWheel($event)">
+              <div
+                class="keyboard-inner"
+                :style="{ transform: `translateY(-${pitchScrollRow * STAFF_ROW_HEIGHT}px)` }"
+              >
+                <div
+                  v-for="key in PIANO_KEYS"
+                  :key="key.pitch"
+                  class="piano-key"
+                  :style="{ top: `${key.row * STAFF_ROW_HEIGHT}px` }"
+                >
+                  <span class="key-name">{{ key.name }}</span>
+                  <span class="key-solfege">
+                    {{ key.solfege }}<span
+                      v-if="key.dots"
+                      :class="key.dotsBelow ? 'key-dots dots-below' : 'key-dots dots-above'"
+                    >{{ '•'.repeat(key.dots) }}</span>
+                  </span>
+                  <span v-if="key.hasBlackBelow" class="black-key"></span>
+                </div>
               </div>
             </div>
 
-            <div class="staff-scrollbar">
-              <img src="/_279.png" class="scrollbar-cap" alt="" />
-              <img src="/_278.png" class="scrollbar-track" alt="" />
-              <img src="/_277.png" class="scrollbar-cap" alt="" />
-              <img src="/_280.png" class="scrollbar-thumb" alt="" />
+            <div class="staff-scrollbar" @pointerdown="startStaffScrollDrag">
+              <img src="/_279.png" class="scrollbar-cap" draggable="false" alt="" />
+              <img src="/_278.png" class="scrollbar-track" draggable="false" alt="" />
+              <img src="/_277.png" class="scrollbar-cap" draggable="false" alt="" />
+              <img
+                src="/_280.png"
+                class="scrollbar-thumb"
+                draggable="false"
+                :style="{ top: `${staffScrollThumbTop}px`, height: `${SCROLL_THUMB_HEIGHT}px` }"
+                alt=""
+              />
             </div>
           </div>
 
@@ -2233,6 +2650,10 @@ onMounted(() => {
                 fill="rgba(180,20,0,0.1)"
                 stroke="rgb(180,20,0)"
                 stroke-width="1"
+                :style="{
+                  cursor: handle.kind === 'start' || handle.kind === 'end' ? 'ew-resize' : 'move',
+                }"
+                @pointerdown="startTechniqueHandleDrag($event, handle)"
               />
               <rect
                 v-for="control in techniqueControls"
@@ -2244,17 +2665,30 @@ onMounted(() => {
                 :fill="rgbAlpha(control.color, 0.1)"
                 :stroke="rgbAlpha(control.color, 1)"
                 stroke-width="1"
+                :style="{ cursor: control.cursor }"
+                @pointerdown="startTechniqueControlDrag($event, control)"
               />
             </svg>
-            <div class="tech-height-control">
-              <div class="tech-mini-scroll" @pointerdown="startTechResize">
-                <img src="/_279.png" class="mini-cap" alt="" />
-                <img src="/_278.png" class="mini-track" alt="" />
-                <img src="/_277.png" class="mini-cap" alt="" />
+            <div class="tech-height-control" :style="{ height: `${techniqueHeight}px` }">
+              <div
+                class="tech-mini-scroll"
+                :style="{ height: `${techniqueHeight}px` }"
+                @pointerdown="startTechResize"
+              >
+                <img src="/_279.png" class="mini-cap" draggable="false" alt="" />
+                <img
+                  src="/_278.png"
+                  class="mini-track"
+                  draggable="false"
+                  :style="{ height: `${techMiniTrackHeight}px` }"
+                  alt=""
+                />
+                <img src="/_277.png" class="mini-cap" draggable="false" alt="" />
                 <img
                   src="/_280.png"
                   class="mini-thumb"
-                  :style="{ top: `${techThumbTop}px` }"
+                  draggable="false"
+                  :style="{ top: `${techThumbTop}px`, height: `${TECH_THUMB_HEIGHT}px` }"
                   alt=""
                 />
               </div>
@@ -2277,7 +2711,7 @@ onMounted(() => {
             </span>
           </span>
           <span v-for="tech in TECHNIQUE_ITEMS" :key="tech.key" class="technique-item">
-            <span class="technique-drag">
+            <span class="technique-drag" @pointerdown="startTechniqueCreateDrag($event, tech.key)">
               <img :src="tech.icon" alt="" /><br />
               <span>{{ t(tech.labelKey) }}</span>
             </span><br />
@@ -3020,6 +3454,7 @@ onMounted(() => {
 }
 
 .keyboard {
+  position: relative;
   width: 130px;
   height: 393px;
   flex: none;
@@ -3028,12 +3463,19 @@ onMounted(() => {
   background-color: rgba(0, 0, 0, 0.03);
 }
 
-.piano-key {
+.keyboard-inner {
   position: relative;
+  width: 130px;
+  height: 1456px;
+  will-change: transform;
+}
+
+.piano-key {
+  position: absolute;
+  left: 5px;
   display: block;
   width: 120px;
   height: 28px;
-  margin-left: 5px;
   box-sizing: border-box;
   border-style: outset;
   border-width: 3px;
@@ -3087,6 +3529,9 @@ onMounted(() => {
   height: 393px;
   flex: none;
   overflow: hidden;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
 }
 
 .staff-scrollbar img {
@@ -3105,9 +3550,8 @@ onMounted(() => {
 .scrollbar-thumb {
   position: absolute;
   left: 0;
-  top: 172px;
   width: 25px;
-  height: 57px;
+  min-height: 34px;
   opacity: 0.5;
 }
 
@@ -3121,13 +3565,11 @@ onMounted(() => {
   display: inline-flex;
   align-items: flex-start;
   background-color: rgb(100 0 100 / 0.05);
-  height: 115px;
 }
 
 .tech-mini-scroll {
   position: relative;
   width: 20px;
-  height: 115px;
   flex: none;
   overflow: hidden;
   cursor: ns-resize;
@@ -3144,16 +3586,11 @@ onMounted(() => {
   height: 20px;
 }
 
-.mini-track {
-  height: 75px;
-}
-
 .mini-thumb {
   position: absolute;
   left: 0;
   top: 0;
   width: 20px;
-  height: 34px;
   opacity: 0.8;
   pointer-events: none;
 }
@@ -3203,7 +3640,9 @@ onMounted(() => {
 
 .technique-drag {
   display: inline-block;
-  cursor: pointer;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
 }
 
 .technique-drag img {

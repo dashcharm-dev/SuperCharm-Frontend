@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
   STAFF_HEIGHT,
+  STAFF_SCROLL_MAX_ROW,
+  STAFF_SCROLL_ROW_DEFAULT,
   buildRowViews,
   karaokeProgress,
+  pitchRowIndex,
   pitchToStaffY,
   pitchToStaffYFloat,
+  pitchToViewY,
+  viewYToPitch,
 } from '../src/core/rows';
 import { parseDscText } from '../src/core/dsc';
 import sampleProject from './fixtures/sample-project.json';
@@ -32,6 +37,19 @@ describe('rows view model', () => {
     expect(pitchToStaffY(90)).toBe(pitchToStaffY(76));
     expect(pitchToStaffY(30)).toBe(pitchToStaffY(53));
     expect(STAFF_HEIGHT).toBe(393);
+  });
+
+  it('scrolls the pitch window across the full 103-row keyboard', () => {
+    expect(STAFF_SCROLL_ROW_DEFAULT).toBe(38);
+    expect(STAFF_SCROLL_MAX_ROW).toBe(76);
+    expect(pitchRowIndex(108)).toBe(0);
+    expect(pitchRowIndex(21)).toBe(102);
+    expect(pitchToViewY(76, 38)).toBe(14);
+    expect(pitchToViewY(53, 38)).toBe(378);
+    expect(pitchToViewY(21, 76)).toBe(378);
+    expect(viewYToPitch(378, 38)).toBe(53);
+    expect(viewYToPitch(pitchToViewY(60, 38), 38)).toBe(60);
+    expect(viewYToPitch(14, 76)).toBe(43);
   });
 
   it('masks pure music lyrics with X while keeping punctuation', () => {

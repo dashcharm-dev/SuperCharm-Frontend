@@ -1,0 +1,692 @@
+import { phonemeSpecsForNote } from './phonemizer';
+import type {
+  BakedStageSegment,
+  CoreContinuation,
+  FollowingTransition,
+  PhonemeSpec,
+  PhonemizerData,
+  SynthesisNote,
+  SynthesisPlan,
+  SynthesisRequest,
+  TechniqueEvent,
+  TimbreCurves,
+  TimbreFilterValue,
+  TimbreFrequencyCurve,
+  TimbreValueCurve,
+  VoiceParams,
+  VolumeEnvelopeAnchor,
+} from './types';
+
+type Dict = Record<string, unknown>;
+
+const SAMPLE_RATE = 16000;
+const DEFAULT_BPM = 120;
+const DEFAULT_EDGE_SECONDS = 0.09375;
+const FALLBACK_TIMBRE_KEY = '__fallback_timbre__';
+
+export const STAGE_TYPE_NAMES: Record<string, string> = {
+  普通声带音: 'voiced_core',
+  过度声带音: 'voiced_transition',
+  浊辅音: 'voiced_consonant',
+  '清辅音后的浊辅音': 'voiced_consonant_after_voiceless',
+  爆破声带音: 'voiced_plosive',
+  英语bglr爆破音: 'english_bglr_plosive',
+  浊辅音过度到元音: 'voiced_consonant_to_vowel',
+  爆破声带音过度到元音: 'voiced_plosive_to_vowel',
+  英语bglr爆破声带音过度到元音: 'english_bglr_voiced_plosive_to_vowel',
+  英语bglr过度音: 'english_bglr_transition',
+  浊辅音前声带音: 'pre_voiced_voiced_consonant',
+  爆破清音: 'voiceless_plosive',
+  英语bglr清擦音: 'english_bglr_clear_fricative',
+  清摩擦音: 'clear_fricative',
+  破擦音: 'affricate',
+  过度到附属独立浊辅音_然后过度: 'transition_to_attached_voiced_consonant_then_transition',
+  过度到附属独立浊辅音_后跟两个浊辅音_然后过度:
+    'transition_to_attached_voiced_consonant_then_two_consonants_then_transition',
+  附属独立浊辅音_然后过度: 'attached_voiced_consonant_then_transition',
+  附属独立浊辅音_后跟浊辅音1_然后过度:
+    'attached_voiced_consonant_then_voiced_consonant_1_then_transition',
+  _9546: 'legacy_9546',
+  _9547: 'legacy_9547',
+  _9548: 'legacy_9548',
+  _9549: 'legacy_9549',
+  _9631: 'legacy_9631',
+  _9632: 'legacy_9632',
+  _9633: 'legacy_9633',
+  _9634: 'legacy_9634',
+  _9643: 'legacy_9643',
+  _9644: 'legacy_9644',
+  _9645: 'legacy_9645',
+  _9647: 'legacy_9647',
+  _9649: 'legacy_9649',
+  _6378: 'legacy_6378',
+  _9818: 'legacy_9818',
+  _9824: 'legacy_9824',
+  _9755: 'legacy_9755',
+};
+
+export function isDict(value: unknown): value is Dict {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function num(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+export function truthy(value: unknown): boolean {
+  return value === true;
+}
+
+function textOrEmpty(value: unknown): string {
+  return value ? String(value) : '';
+}
+
+function stageTypeName(value: string): string {
+  return STAGE_TYPE_NAMES[value] ?? value;
+}
+
+function stableValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stableValue);
+  if (isDict(value)) {
+    const out: Dict = {};
+    for (const key of Object.keys(value).sort()) {
+      out[key] = stableValue(value[key] === undefined ? null : value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
+function toneSignature(tone: Dict): string {
+  const payload: Dict = {
+    名称: tone['名称'] ?? null,
+    身高: tone['身高'] ?? null,
+    共振峰宽度: tone['共振峰宽度'] ?? null,
+    高阶共振峰频谱位置: tone['高阶共振峰频谱位置'] ?? null,
+    保留低倍频: tone['保留低倍频'] ?? null,
+    第一倍频振幅: tone['第一倍频振幅'] ?? null,
+    第二倍频振幅: tone['第二倍频振幅'] ?? null,
+    滤波跟随频率: tone['滤波跟随频率'] ?? null,
+    滤波: tone['滤波'] ?? null,
+    音色: tone['音色'] ?? null,
+  };
+  return JSON.stringify(stableValue(payload));
+}
+
+function convertTimbreCurves(raw: Dict): TimbreCurves {
+  const valueCurve = (source: unknown): TimbreValueCurve => {
+    const curve = isDict(source) ? source : {};
+    const points: TimbreValueCurve['points'] = [];
+    const rawPoints = curve['控制点数组'];
+    if (Array.isArray(rawPoints)) {
+      for (const point of rawPoints) {
+        if (!isDict(point)) continue;
+        points.push({
+          harmonic: num(point['m倍频']),
+          value: num(point['m值']),
+        });
+      }
+    }
+    return {
+      min_value: num(curve['最小值']),
+      max_value: num(curve['最大值']),
+      points,
+    };
+  };
+
+  const frequencyCurve = (source: unknown): TimbreFrequencyCurve => {
+    const curve = isDict(source) ? source : {};
+    const points: TimbreFrequencyCurve['points'] = [];
+    const rawPoints = curve['控制点数组'];
+    if (Array.isArray(rawPoints)) {
+      for (const point of rawPoints) {
+        if (!isDict(point)) continue;
+        points.push({
+          harmonic: num(point['m倍频']),
+          min_value: num(point['m最小值']),
+          max_value: num(point['m最大值']),
+        });
+      }
+    }
+    return {
+      min_value: num(curve['最小值']),
+      max_value: num(curve['最大值']),
+      points,
+    };
+  };
+
+  return {
+    amplitude: valueCurve(raw['振幅变化']),
+    amplitude_speed: valueCurve(raw['振幅变化速度']),
+    amplitude_random: valueCurve(raw['振幅变化随机分布']),
+    frequency: frequencyCurve(raw['频率变化']),
+    frequency_speed: valueCurve(raw['频率变化速度']),
+    frequency_random: valueCurve(raw['频率变化随机分布']),
+  };
+}
+
+function resolveTone(project: Dict, row: Dict): Dict | null {
+  const tones = project['音色'];
+  if (!Array.isArray(tones) || tones.length === 0) return null;
+  const names = row['角色'];
+  let wanted = '';
+  if (Array.isArray(names) && names.length > 0) {
+    wanted = textOrEmpty(names[0]).trim();
+  }
+  if (wanted) {
+    for (const tone of tones) {
+      if (isDict(tone) && textOrEmpty(tone['名称']).trim() === wanted) return tone;
+    }
+  }
+  const first = tones[0];
+  return isDict(first) ? first : null;
+}
+
+function voiceParams(tone: Dict): VoiceParams {
+  return {
+    formant_width: num(tone['共振峰宽度'], 3.0),
+    high_formant_shift: num(tone['高阶共振峰频谱位置'], -0.2),
+    height: num(tone['身高'], 150.0),
+    preserve_low_harmonics: truthy(tone['保留低倍频']),
+    first_harmonic_gain: num(tone['第一倍频振幅'], 1.0),
+    second_harmonic_gain: num(tone['第二倍频振幅'], 1.0),
+    filter_follows_frequency: truthy(tone['滤波跟随频率']),
+  };
+}
+
+function evalFilterPoint(point: Dict, x: number): number {
+  const start = num(point['m开始x']);
+  const peak = num(point['m峰的x']);
+  const end = num(point['m结束x']);
+  if (x <= start || x >= end) return 0;
+  let t: number;
+  let sharp: number;
+  if (x <= peak) {
+    const span = peak - start;
+    t = Math.abs(span) < 1e-12 ? 0 : (-Math.PI * (peak - x)) / span;
+    sharp = num(point['m左尖锐'], 1.0);
+  } else {
+    const span = end - peak;
+    t = Math.abs(span) < 1e-12 ? 0 : (Math.PI * (x - peak)) / span;
+    sharp = num(point['m右尖锐'], 1.0);
+  }
+  let value = ((1 + Math.cos(t)) * 0.5);
+  value = Math.pow(Math.max(0, value), sharp);
+  value *= num(point['m峰值']);
+  if (!truthy(point['m增加'])) value = -value;
+  return value;
+}
+
+function evalFilter(filterJson: Dict, x: number): number {
+  let total = 0;
+  const points = filterJson['控制点数组'];
+  if (!Array.isArray(points)) return total;
+  for (const point of points) {
+    if (!isDict(point)) continue;
+    if (num(point['m开始x']) <= x && x <= num(point['m结束x'])) {
+      total += evalFilterPoint(point, x);
+    }
+  }
+  return total;
+}
+
+function timbreFilter(tone: Dict): TimbreFilterValue {
+  const filterJson = tone['滤波'];
+  if (!isDict(filterJson)) return null;
+  const points = filterJson['控制点数组'];
+  if (!Array.isArray(points) || points.length === 0) return null;
+  if (truthy(tone['滤波跟随频率'])) {
+    const converted = [];
+    for (const point of points) {
+      if (!isDict(point)) continue;
+      converted.push({
+        start_x: num(point['m开始x']),
+        peak_x: num(point['m峰的x']),
+        end_x: num(point['m结束x']),
+        left_sharp: num(point['m左尖锐'], 1.0),
+        right_sharp: num(point['m右尖锐'], 1.0),
+        peak: num(point['m峰值']),
+        increase: truthy(point['m增加']),
+      });
+    }
+    return { harmonic: true, points: converted };
+  }
+  const gains: number[] = [];
+  for (let band = 0; band < 1000; band += 1) {
+    const x = 8.0 * (band + 0.5);
+    gains.push(1.0 + evalFilter(filterJson, x));
+  }
+  return gains;
+}
+
+function noteLyric(note: Dict, syllable: Dict): string {
+  for (const value of [
+    syllable['音符显示'],
+    note['原文'],
+    syllable['原文'],
+    note['歌词'],
+  ]) {
+    const text = textOrEmpty(value).trim();
+    if (text) return text;
+  }
+  return '';
+}
+
+function volumeEnvelopeAnchors(envelope: unknown): VolumeEnvelopeAnchor[] {
+  if (!isDict(envelope)) return [];
+  const n = (key: string): number => num(envelope[key]);
+  return [
+    {
+      x: n('开始位置x'),
+      y: n('开始位置y'),
+      left_dx: 0,
+      left_dy: 0,
+      right_dx: n('开始方向相对x'),
+      right_dy: n('开始方向相对y'),
+    },
+    {
+      x: n('中间位置x'),
+      y: n('中间位置y'),
+      left_dx: n('中间左方向相对x'),
+      left_dy: n('中间左方向相对y'),
+      right_dx: n('中间右方向相对x'),
+      right_dy: n('中间右方向相对y'),
+    },
+    {
+      x: n('结束位置x'),
+      y: n('结束位置y'),
+      left_dx: n('结束方向相对x'),
+      left_dy: n('结束方向相对y'),
+      right_dx: 0,
+      right_dy: 0,
+    },
+  ];
+}
+
+function bakedSegment(segment: Dict): BakedStageSegment {
+  const result: BakedStageSegment = {
+    start_key: textOrEmpty(segment['开始音标']),
+    end_key: textOrEmpty(segment['结束音标']),
+    type: stageTypeName(textOrEmpty(segment['类型'])),
+    duration: num(segment['持续时间']),
+    continues: truthy(segment['继续']),
+    to_continue: truthy(segment['待续']),
+  };
+  const numericFields: Record<string, string> = {
+    clear_duration: '清擦音实际长度',
+    pre_voiced_duration: '浊辅音前声带音实际长度',
+    start_control_time: '开始控制点时间',
+    start_control_freq: '开始控制点频率',
+    end_control_time: '结束控制点时间',
+    end_control_freq: '结束控制点频率',
+    start_influence: '开始音标_非音节性被影响的程度',
+    end_influence: '结束音标_非音节性被影响的程度',
+  };
+  for (const [outKey, sourceKey] of Object.entries(numericFields)) {
+    const value = segment[sourceKey];
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      (result as unknown as Dict)[outKey] = value;
+    }
+  }
+  const stringFields: Record<string, string> = {
+    start_influencer: '开始音标_非音节性的影响者',
+    end_influencer: '结束音标_非音节性的影响者',
+  };
+  for (const [outKey, sourceKey] of Object.entries(stringFields)) {
+    const value = segment[sourceKey];
+    if (typeof value === 'string') {
+      (result as unknown as Dict)[outKey] = value;
+    }
+  }
+  const anchors = volumeEnvelopeAnchors(segment['音量包络']);
+  if (anchors.length > 0) result.volume_envelope = anchors;
+  return result;
+}
+
+interface RowNotesResult {
+  notes: SynthesisNote[];
+  following: Record<string, FollowingTransition>;
+  coreContinuations: Record<string, CoreContinuation>;
+  bakedStages: Record<string, { core: BakedStageSegment[] }>;
+  phonemeSpecs: Record<string, PhonemeSpec[]>;
+}
+
+function rowNotes(
+  rowIndex: number,
+  rowStartSeconds: number,
+  row: Dict,
+  beatSeconds: number,
+  frontendData: PhonemizerData,
+): RowNotesResult {
+  const notesOut: SynthesisNote[] = [];
+  const following: Record<string, FollowingTransition> = {};
+  const coreContinuations: Record<string, CoreContinuation> = {};
+  const bakedStages: Record<string, { core: BakedStageSegment[] }> = {};
+  const phonemeSpecs: Record<string, PhonemeSpec[]> = {};
+  const notes = row['音符'];
+  if (!Array.isArray(notes)) {
+    return { notes: notesOut, following, coreContinuations, bakedStages, phonemeSpecs };
+  }
+  const putClear = truthy(row['当前音节开始的清擦音放在前面的音节']);
+  let cursor = 0;
+  for (let noteIndex = 0; noteIndex < notes.length; noteIndex += 1) {
+    const note = notes[noteIndex];
+    if (!isDict(note)) continue;
+    const durationBeats = Math.max(0, num(note['时长']));
+    const durationSeconds = durationBeats * beatSeconds;
+    const startSeconds = rowStartSeconds + cursor;
+    cursor += durationSeconds;
+    const rawSyllable = note['音节发音'];
+    const syllable: Dict = isDict(rawSyllable) ? rawSyllable : {};
+    const isRest = truthy(syllable['休止符']) || truthy(note['休止符']);
+    const lyric = noteLyric(note, syllable);
+    if (isRest || !lyric || durationSeconds <= 0) continue;
+    const noteId = `r${rowIndex}_n${noteIndex}`;
+    const parsedNote: SynthesisNote = {
+      id: noteId,
+      lyric,
+      midi: num(note['音高'], 60.0),
+      start_seconds: startSeconds,
+      end_seconds: startSeconds + durationSeconds,
+      transition_left_seconds: Math.max(0, num(note['左侧过度时长'])),
+      transition_right_seconds: Math.max(0, num(note['右侧过度时长'])),
+      attack_seconds: Math.max(0, num(note['左侧吐字建立耗时'], DEFAULT_EDGE_SECONDS)),
+      release_seconds: Math.max(0, num(note['右侧吐字消失耗时'], DEFAULT_EDGE_SECONDS)),
+      put_clear_in_previous_note: putClear,
+      coda_stage: Boolean(textOrEmpty(syllable['右核心辅音'])),
+    };
+    const earlyEndSeconds = Math.max(0, num(note['右侧吐字提前结束']));
+    if (earlyEndSeconds > 0) parsedNote.early_end_seconds = earlyEndSeconds;
+    notesOut.push(parsedNote);
+    const fields = {
+      onset: textOrEmpty(syllable['左核心辅音']),
+      nucleus: textOrEmpty(syllable['核心元音']),
+      coda: textOrEmpty(syllable['右核心辅音']),
+      left_aux: textOrEmpty(syllable['左附属辅音']),
+      right_aux: textOrEmpty(syllable['右附属辅音']),
+    };
+    phonemeSpecs[noteId] = phonemeSpecsForNote(lyric, fields, frontendData);
+    const detail = syllable['发音详细参数'];
+    if (isDict(detail)) {
+      const segments = detail['核心发音小段数组'];
+      let core: Dict | null = null;
+      if (Array.isArray(segments) && segments.length > 0) {
+        for (const segment of segments) {
+          if (isDict(segment) && segment['类型'] === '普通声带音') {
+            core = segment;
+            break;
+          }
+        }
+        if (core === null && isDict(segments[0])) core = segments[0];
+        bakedStages[noteId] = {
+          core: segments.filter(isDict).map(bakedSegment),
+        };
+      }
+      if (core !== null) {
+        coreContinuations[noteId] = {
+          from_left: truthy(core['继续']),
+          to_right: truthy(core['待续']),
+        };
+      }
+      const transition = detail['后面的音节过度发音小段'];
+      if (isDict(transition)) {
+        following[noteId] = {
+          enabled: truthy(transition['用于过度时使能']),
+          duration: num(transition['持续时间']),
+          continues_from_left: truthy(transition['继续']),
+          continues_to_right: truthy(transition['待续']),
+          start_key: textOrEmpty(transition['开始音标']),
+          end_key: textOrEmpty(transition['结束音标']),
+        };
+      }
+    }
+  }
+  return { notes: notesOut, following, coreContinuations, bakedStages, phonemeSpecs };
+}
+
+function rowTechniques(
+  rowStartSeconds: number,
+  row: Dict,
+): TechniqueEvent[] {
+  const out: TechniqueEvent[] = [];
+  const techniques = row['技巧'];
+  if (!Array.isArray(techniques)) return out;
+  for (const technique of techniques) {
+    if (!isDict(technique)) continue;
+    const kind = textOrEmpty(technique['类型']);
+    if (!kind) continue;
+    let increase = technique['频率增加'];
+    if (increase === null || increase === undefined) increase = technique['强度增加'];
+    let peakSeconds = technique['峰的时间'];
+    if (peakSeconds === null || peakSeconds === undefined) peakSeconds = technique['开始'];
+    out.push({
+      type: kind,
+      start: rowStartSeconds + num(technique['开始']),
+      end: rowStartSeconds + num(technique['结束']),
+      peak: num(technique['峰值']),
+      rate: num(technique['颤音速度']),
+      phase: num(technique['颤音相位']),
+      sharp: num(technique['峰尖锐']),
+      peak_at: rowStartSeconds + num(peakSeconds),
+      increase: truthy(increase),
+      sine_ratio: Math.max(0, Math.min(1, num(technique['颤音正弦比例']))),
+    });
+  }
+  return out;
+}
+
+function fallbackTimbre(): { timbre: TimbreCurves; voice: VoiceParams } {
+  const curve: TimbreValueCurve = {
+    min_value: 0,
+    max_value: 1,
+    points: [{ harmonic: 1, value: 0.5 }],
+  };
+  const frequency: TimbreFrequencyCurve = {
+    min_value: -0.15,
+    max_value: 0.15,
+    points: [{ harmonic: 1, min_value: -0.01, max_value: 0.01 }],
+  };
+  const timbre: TimbreCurves = {
+    amplitude: curve,
+    amplitude_speed: {
+      min_value: 0,
+      max_value: 10,
+      points: [{ harmonic: 1, value: 0.2 }],
+    },
+    amplitude_random: {
+      min_value: -1,
+      max_value: 1,
+      points: [{ harmonic: 1, value: 0.5 }],
+    },
+    frequency,
+    frequency_speed: {
+      min_value: 0,
+      max_value: 10,
+      points: [{ harmonic: 1, value: 0.2 }],
+    },
+    frequency_random: {
+      min_value: -1,
+      max_value: 1,
+      points: [{ harmonic: 1, value: 0.5 }],
+    },
+  };
+  const voice: VoiceParams = {
+    formant_width: 3.0,
+    high_formant_shift: -0.2,
+    height: 150.0,
+    preserve_low_harmonics: false,
+    first_harmonic_gain: 1.0,
+    second_harmonic_gain: 1.0,
+    filter_follows_frequency: false,
+  };
+  return { timbre, voice };
+}
+
+export function parseDscText(text: string): Dict {
+  const normalized = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(normalized);
+  } catch (error) {
+    throw new Error(
+      `invalid .dsc JSON: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  if (!isDict(parsed)) {
+    throw new Error('.dsc project must be a JSON object');
+  }
+  return parsed;
+}
+
+interface Lane {
+  signature: string;
+  toneName: string;
+  voice: VoiceParams;
+  timbre: TimbreCurves;
+  timbreFilter: TimbreFilterValue;
+  notes: SynthesisNote[];
+  techniques: TechniqueEvent[];
+  followingTransitions: Record<string, FollowingTransition>;
+  coreContinuations: Record<string, CoreContinuation>;
+  bakedStages: Record<string, { core: BakedStageSegment[] }>;
+  phonemeSpecs: Record<string, PhonemeSpec[]>;
+  endSeconds: number;
+}
+
+interface RowInfo {
+  index: number;
+  row: Dict;
+  beatSeconds: number;
+  rowSamples: number;
+  startSamples: number;
+}
+
+export function interpretProject(
+  project: Dict,
+  frontendData: PhonemizerData,
+  totalSamplesLimit?: number,
+): SynthesisPlan {
+  const rows = project['声乐曲'];
+  if (!Array.isArray(rows)) {
+    throw new Error('missing 声乐曲 array');
+  }
+  const warnings: string[] = [];
+  const rowInfos: RowInfo[] = [];
+  let cursorSamples = 0;
+  let baseStartSamples = 0;
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index];
+    if (!isDict(row)) continue;
+    let bpm = num(row['每分钟拍数'], DEFAULT_BPM);
+    if (bpm <= 0) bpm = DEFAULT_BPM;
+    const beatSeconds = 60 / bpm;
+    const rawNotes = row['音符'];
+    const notes = Array.isArray(rawNotes) ? rawNotes : [];
+    let totalBeats = 0;
+    for (const note of notes) {
+      if (!isDict(note)) continue;
+      totalBeats += Math.max(0, num(note['时长']));
+    }
+    const rowSamples = Math.round(totalBeats * beatSeconds * SAMPLE_RATE);
+    const follow = truthy(row['跟随上一行一起播放']);
+    let startSamples: number;
+    if (follow) {
+      startSamples = baseStartSamples;
+    } else {
+      startSamples = cursorSamples;
+      baseStartSamples = startSamples;
+      cursorSamples += rowSamples;
+    }
+    rowInfos.push({ index, row, beatSeconds, rowSamples, startSamples });
+  }
+  let totalSamples = cursorSamples;
+  if (totalSamples <= 0) totalSamples = 16000;
+  if (totalSamplesLimit !== undefined && totalSamplesLimit > 0) {
+    totalSamples = Math.min(totalSamples, totalSamplesLimit);
+  }
+  const totalSeconds = totalSamples / SAMPLE_RATE;
+  const lanes: Lane[] = [];
+  for (const info of rowInfos) {
+    const { row } = info;
+    if (truthy(row['纯音乐'])) continue;
+    const tone = resolveTone(project, row);
+    let timbre: TimbreCurves;
+    let voice: VoiceParams;
+    let signature: string;
+    let toneName = '';
+    if (tone === null) {
+      warnings.push(`row ${info.index}: no tone, using fallback timbre`);
+      ({ timbre, voice } = fallbackTimbre());
+      signature = FALLBACK_TIMBRE_KEY;
+    } else {
+      const rawTimbre = tone['音色'];
+      if (!isDict(rawTimbre)) {
+        warnings.push(
+          `row ${info.index}: tone ${JSON.stringify(textOrEmpty(tone['名称']))} has no 音色 curves, using fallback`,
+        );
+        ({ timbre, voice } = fallbackTimbre());
+        signature = FALLBACK_TIMBRE_KEY;
+        toneName = textOrEmpty(tone['名称']);
+      } else {
+        timbre = convertTimbreCurves(rawTimbre);
+        voice = voiceParams(tone);
+        signature = toneSignature(tone);
+        toneName = textOrEmpty(tone['名称']);
+      }
+    }
+    const startSeconds = info.startSamples / SAMPLE_RATE;
+    const rowResult = rowNotes(info.index, startSeconds, row, info.beatSeconds, frontendData);
+    if (rowResult.notes.length === 0) continue;
+    const techniques = rowTechniques(startSeconds, row);
+    const rowEndSeconds = startSeconds + info.rowSamples / SAMPLE_RATE;
+    let lane = lanes.find(
+      (candidate) =>
+        candidate.signature === signature &&
+        startSeconds >= candidate.endSeconds - 1e-9,
+    );
+    if (!lane) {
+      lane = {
+        signature,
+        toneName,
+        voice,
+        timbre,
+        timbreFilter: tone !== null ? timbreFilter(tone) : null,
+        notes: [],
+        techniques: [],
+        followingTransitions: {},
+        coreContinuations: {},
+        bakedStages: {},
+        phonemeSpecs: {},
+        endSeconds: rowEndSeconds,
+      };
+      lanes.push(lane);
+    }
+    lane.notes.push(...rowResult.notes);
+    lane.techniques.push(...techniques);
+    Object.assign(lane.followingTransitions, rowResult.following);
+    Object.assign(lane.coreContinuations, rowResult.coreContinuations);
+    Object.assign(lane.bakedStages, rowResult.bakedStages);
+    Object.assign(lane.phonemeSpecs, rowResult.phonemeSpecs);
+    lane.endSeconds = Math.max(lane.endSeconds, rowEndSeconds);
+  }
+  const requests: SynthesisRequest[] = lanes.map((lane) => {
+    const notesSorted = [...lane.notes].sort((a, b) => a.start_seconds - b.start_seconds);
+    return {
+      format: 'supercharm-synthesis-request-v1',
+      sample_rate: SAMPLE_RATE,
+      total_seconds: totalSeconds,
+      notes: notesSorted,
+      voice: lane.voice,
+      timbre: lane.timbre,
+      timbre_filter: lane.timbreFilter,
+      techniques: lane.techniques,
+      clear_consonant_gain: 1.0,
+      following_transitions: lane.followingTransitions,
+      core_continuations: lane.coreContinuations,
+      baked_stages: lane.bakedStages,
+      phoneme_specs: lane.phonemeSpecs,
+    };
+  });
+  return { totalSamples, totalSeconds, requests, warnings };
+}

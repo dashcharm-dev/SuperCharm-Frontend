@@ -30,41 +30,50 @@ SuperCharm.exe --backend-daemon (port 8693, human vocal synthesis)
 
 ```text
 SuperCharm-Frontend/
-├─ index.html                  # Vite entry; loads original languages.js for L()
+├─ index.html                  # Vite entry
 ├─ public/
 │  ├─ _12/ ...                 # original backgrounds
 │  ├─ _NNN.png / .gif / .ico   # original UI images copied from origin/www
-│  ├─ languages.js             # original translation helper (L())
 │  └─ data/                    # mandarin-g2p.json, mandarin-lexicon.json.gz, mandarin-stage-templates.json
 ├─ server/
 │  ├─ bridge.mjs               # /api/health, /api/synthesize -> SuperCharm.exe --client
 │  ├─ dev.mjs                  # Vite middleware + bridge on port 8694
 │  └─ serve.mjs                # static dist + bridge on port 8694
 ├─ src/
-│  ├─ App.vue                  # M0 classic-layout editor shell
+│  ├─ App.vue                  # classic-layout editor shell, import/synth/play/export
 │  ├─ bridge/api.ts            # browser-side /api client
-│  ├─ i18n.ts                  # wrapper around original L()
+│  ├─ core/
+│  │  ├─ types.ts              # standard request and plan types
+│  │  ├─ phonemizer.ts         # G2P, IPA splitting, phoneme_specs
+│  │  ├─ dsc.ts                # .dsc -> supercharm-synthesis-request-v1 (lanes, timbre, voice, techniques)
+│  │  ├─ wav.ts                # PCM16 WAV encode/decode and lane mixing
+│  │  └─ assets.ts             # browser loader for public/data G2P assets
+│  ├─ i18n/
+│  │  ├─ index.ts              # locale state, switching, lookup
+│  │  └─ locales/              # one message catalog per language: zh-CN.ts, zh-TW.ts, en-US.ts
 │  └─ styles/legacy.css
+├─ tests/                      # Vitest: phonemizer, dsc golden, wav
 ├─ docs/architecture.md
 └─ .github/workflows/ci.yml
 ```
 
-Planned core modules (M1+):
+Interface strings are not hardcoded in components: each language has its own catalog file under `src/i18n/locales/`, keyed by message IDs. The toolbar language selector switches the active catalog at runtime and persists the choice in `localStorage`.
 
-- `src/core/dsc/`: `.dsc` project parse/serialize.
-- `src/core/phonemizer/`: G2P, IPA splitting, syllable stage templates -> `phoneme_specs`, `baked_stages`.
-- `src/core/request/`: project -> `supercharm-synthesis-request-v1` (timbre curves, voice params, techniques, transitions, lane splitting). Ported from the backend test-side interpreter `SuperCharm/tests/integration/dsc_interpreter.py` and cross-checked against it.
+Core modules already in place:
+
+- `src/core/phonemizer.ts`: G2P, IPA symbol splitting, phoneme specs with fallback to per-note phoneme fields.
+- `src/core/dsc.ts`: `.dsc` project parse and conversion to `supercharm-synthesis-request-v1` (timbre curves, voice params, filter, techniques, transitions, baked stages, lane splitting). Cross-checked against the backend test-side interpreter `SuperCharm/tests/integration/dsc_interpreter.py`.
 - `src/core/wav.ts`: PCM16 WAV decode/encode and multi-lane mixing.
-- `src/audio/`: playback and SF2/MIDI instrumental rendering.
+- Planned: `.dsc` serialization/saving, syllable template expansion for newly created notes, playback UI, SF2/MIDI rendering.
 
 ## Milestones
 
-- **M0 (current)**: editor UI shell with original static assets; 8694 local server with bridge endpoints.
-- **M1**: core algorithms — `.dsc` parsing/saving, G2P, `phoneme_specs`/`baked_stages`, standard request assembly; contract comparison with `dsc_interpreter.py`.
-- **M2**: minimum audible path — import `.dsc` -> synthesize via `SuperCharm.exe --client` -> mix lanes -> play/export WAV.
+- **M0 (done)**: editor UI shell with original static assets, welcome overlay, note preview, language switching; 8694 local server with bridge endpoints.
+- **M1 (first slice done)**: `.dsc` parse, G2P, `phoneme_specs`/`baked_stages`, standard request assembly verified against `dsc_interpreter.py`. Still to do: `.dsc` saving, template expansion for new notes.
+- **M2 (first slice done)**: import `.dsc` -> synthesize via `SuperCharm.exe --client` -> mix lanes -> play/export WAV.
 - **M3**: editor interactions — note/lyric/pitch/duration editing, timeline canvas, `.dsc` save/export, undo/redo, voice selection.
 - **M4**: advanced editing — syllable/pronunciation segment editing, techniques, timbre curves, pitch curve, template expansion for new notes.
-- **M5**: instrumental/backing rendering with SF2/MIDI (hooks reserved from M0; asset `MidiTimber.sf2` stays a local configurable resource, not committed to Git).
+- **M5**: instrumental/backing rendering with SF2/MIDI (asset `MidiTimber.sf2` stays a local configurable resource, not committed to Git).
 - **M6**: polish, error messages, documentation, release packaging.
 
 ## Assets and provenance

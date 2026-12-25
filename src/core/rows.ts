@@ -57,6 +57,10 @@ export interface RowView {
   summary: string;
   notes: RowNoteView[];
   techniques: RowTechniqueView[];
+  beatMethod: string;
+  beatLink: string;
+  followPrevious: boolean;
+  instrument: string;
 }
 
 export interface RowDocument {
@@ -198,6 +202,13 @@ export function buildRowViews(project: Dict): RowDocument {
     }
     const roleNames = entry['角色'];
     const role = Array.isArray(roleNames) ? textOrEmpty(roleNames[0]).trim() : '';
+    const rawInstruments = entry['乐器'];
+    let instrument = '';
+    if (Array.isArray(rawInstruments) && rawInstruments.length > 0) {
+      const raw = textOrEmpty(rawInstruments[0]);
+      const parts = raw.split('✾');
+      instrument = parts.length >= 3 ? `MIDI ${parts[parts.length - 1]}` : raw;
+    }
     rows.push({
       index,
       pureMusic,
@@ -210,6 +221,10 @@ export function buildRowViews(project: Dict): RowDocument {
       summary,
       notes,
       techniques,
+      beatMethod: textOrEmpty(entry['打节拍配置名称']),
+      beatLink: textOrEmpty(entry['打节拍衔接']),
+      followPrevious: follow,
+      instrument,
     });
   }
 

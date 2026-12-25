@@ -20,6 +20,7 @@ describe('rows view model', () => {
     expect(row.endSeconds).toBeGreaterThan(row.startSeconds);
     expect(row.notes[0].startSeconds).toBeGreaterThanOrEqual(row.startSeconds);
     expect(row.notes[row.notes.length - 1].endSeconds).toBeLessThanOrEqual(row.endSeconds + 1e-9);
+    expect(typeof row.followPrevious).toBe('boolean');
   });
 
   it('maps pitches to the original 14px staff rows', () => {

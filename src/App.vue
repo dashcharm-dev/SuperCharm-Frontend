@@ -159,6 +159,11 @@ const plan = ref<SynthesisPlan | null>(null);
 const rows = ref<RowView[]>([]);
 const activeRowIndex = ref(0);
 const autoExpand = ref(false);
+const techniqueHeight = ref(100);
+const techniqueView = ref('techniques');
+const converting = ref(false);
+const convertProgress = ref<Record<number, number>>({});
+const copiedRow = ref<RowView | null>(null);
 const isPlaying = ref(false);
 const currentTime = ref(0);
 const busy = ref(false);
@@ -169,6 +174,8 @@ const exportName = ref('supercharm.wav');
 const synthInfo = ref('');
 
 let monitorHandle: number | null = null;
+let convertTimer: number | null = null;
+let convertCancelled = false;
 let audioContext: AudioContext | null = null;
 let decodedBuffer: AudioBuffer | null = null;
 let sourceNode: AudioBufferSourceNode | null = null;
@@ -341,6 +348,10 @@ const techniqueGuidePaths = computed<string[]>(() => {
   const row = activeRow.value;
   if (!row) return [];
   const paths: string[] = [];
+  const height = techniqueHeight.value;
+  const top = 5;
+  const bottom = Math.max(top + 1, height - 5);
+  const amp = bottom - top;
   for (const note of row.notes) {
     const sx = note.startBeats * PX_PER_BEAT;
     const ex = note.endBeats * PX_PER_BEAT;
@@ -351,8 +362,8 @@ const techniqueGuidePaths = computed<string[]>(() => {
     const fall: [number, number][] = [];
     for (let i = 0; i <= 8; i += 1) {
       const t = i / 8;
-      rise.push([sx + q * t, 95 - 90 * Math.sin((Math.PI / 2) * t)]);
-      fall.push([ex - q + q * t, 5 + 90 * Math.sin((Math.PI / 2) * t)]);
+      rise.push([sx + q * t, bottom - amp * Math.sin((Math.PI / 2) * t)]);
+      fall.push([ex - q + q * t, top + amp * Math.sin((Math.PI / 2) * t)]);
     }
     paths.push(polylinePath(rise), polylinePath(fall));
   }
@@ -361,21 +372,27 @@ const techniqueGuidePaths = computed<string[]>(() => {
 
 const techniqueEventPaths = computed<{ d: string; stroke: string }[]>(() => {
   const row = activeRow.value;
-  if (!row) return [];
+  if (!row || techniqueView.value === 'waveform') return [];
+  const onlyType = TECHNIQUE_ITEMS.some((item) => item.key === techniqueView.value)
+    ? techniqueView.value
+    : null;
+  const height = techniqueHeight.value;
+  const mid = height / 2;
   const out: { d: string; stroke: string }[] = [];
   for (const event of row.techniques) {
     if (!(event.end > event.start)) continue;
+    if (onlyType && event.type !== onlyType) continue;
     const x1 = (event.start / row.beatSeconds) * PX_PER_BEAT;
     const x2 = (event.end / row.beatSeconds) * PX_PER_BEAT;
     const xp = (event.peakAt / row.beatSeconds) * PX_PER_BEAT;
-    const amp = 45 * Math.max(0.05, Math.min(1, event.peak || 0.5));
+    const amp = mid * 0.9 * Math.max(0.05, Math.min(1, event.peak || 0.5));
     const steps = Math.max(8, Math.min(60, Math.round((x2 - x1) / 4)));
     const pts: [number, number][] = [];
     if (event.type === 'trill') {
       for (let i = 0; i <= steps; i += 1) {
         const t = i / steps;
         const env = Math.sin(Math.PI * t);
-        pts.push([x1 + (x2 - x1) * t, 50 - amp * env * Math.sin(t * Math.PI * 8)]);
+        pts.push([x1 + (x2 - x1) * t, mid - amp * env * Math.sin(t * Math.PI * 8)]);
       }
     } else {
       const center = Math.max(0, Math.min(1, (xp - x1) / Math.max(1, x2 - x1)));
@@ -383,7 +400,7 @@ const techniqueEventPaths = computed<{ d: string; stroke: string }[]>(() => {
       for (let i = 0; i <= steps; i += 1) {
         const t = i / steps;
         const env = Math.max(0, 1 - Math.abs(t - center) / distance);
-        pts.push([x1 + (x2 - x1) * t, 50 - amp * env]);
+        pts.push([x1 + (x2 - x1) * t, mid - amp * env]);
       }
     }
     if (pts.length) {
@@ -395,6 +412,31 @@ const techniqueEventPaths = computed<{ d: string; stroke: string }[]>(() => {
   }
   return out;
 });
+
+const techThumbTop = computed(() => {
+  const min = 60;
+  const max = 240;
+  const frac = Math.max(0, Math.min(1, (techniqueHeight.value - min) / (max - min)));
+  return Math.round((1 - frac) * (115 - 34));
+});
+
+function startTechResize(event: PointerEvent) {
+  event.preventDefault();
+  const startY = event.clientY;
+  const startHeight = techniqueHeight.value;
+  const onMove = (e: PointerEvent) => {
+    const next = Math.round(Math.max(60, Math.min(240, startHeight + (startY - e.clientY) * 1.2)));
+    techniqueHeight.value = next;
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
 
 const playheadX = computed<number | null>(() => {
   const row = activeRow.value;
@@ -412,6 +454,33 @@ const playingRowIndices = computed<Set<number>>(() => {
     if (!row.pureMusic && time >= row.startSeconds && time < row.endSeconds) set.add(row.index);
   }
   return set;
+});
+
+const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; percent: number }>>(
+  () => {
+    const out: Record<number, { kind: 'arrow' | 'underline'; percent: number }> = {};
+    if (!isPlaying.value) return out;
+    const time = currentTime.value;
+    const active = rows.value
+      .filter(
+        (row) => !row.pureMusic && row.summary && time >= row.startSeconds && time < row.endSeconds,
+      )
+      .slice(0, 5);
+    active.forEach((row, index) => {
+      out[row.index] = {
+        kind: index === 0 ? 'arrow' : 'underline',
+        percent: karaokeProgress(row, time) * 100,
+      };
+    });
+    return out;
+  },
+);
+
+const convertOverallPercent = computed(() => {
+  if (!converting.value) return 0;
+  const values = Object.values(convertProgress.value);
+  if (values.length === 0) return 0;
+  return Math.min(...values);
 });
 
 const karaokeRows = computed(() => {
@@ -441,6 +510,61 @@ function selectRow(index: number) {
 
 function collapseRow() {
   activeRowIndex.value = -1;
+}
+
+function onFollowChange(event: Event) {
+  const row = activeRow.value;
+  if (row) row.followPrevious = (event.target as HTMLInputElement).checked;
+}
+
+function nextRowIndex(): number {
+  return rows.value.reduce((max, row) => Math.max(max, row.index), -1) + 1;
+}
+
+function copyRow() {
+  if (!activeRow.value) return;
+  copiedRow.value = JSON.parse(JSON.stringify(activeRow.value)) as RowView;
+}
+
+function pasteRow() {
+  if (!activeRow.value || !copiedRow.value) return;
+  const clone = JSON.parse(JSON.stringify(copiedRow.value)) as RowView;
+  clone.index = nextRowIndex();
+  const at = activeRowIndex.value + 1;
+  rows.value = [...rows.value.slice(0, at), clone, ...rows.value.slice(at)];
+  activeRowIndex.value = at;
+}
+
+function deleteRow() {
+  if (!activeRow.value || rows.value.length <= 1) return;
+  const at = activeRowIndex.value;
+  rows.value = rows.value.filter((_, i) => i !== at);
+  activeRowIndex.value = Math.min(at, rows.value.length - 1);
+}
+
+function insertRow() {
+  const row = activeRow.value;
+  if (!row) return;
+  const blank: RowView = {
+    index: nextRowIndex(),
+    pureMusic: false,
+    role: '',
+    bpm: row.bpm,
+    beatSeconds: row.beatSeconds,
+    totalBeats: 0,
+    startSeconds: 0,
+    endSeconds: 0,
+    summary: '',
+    notes: [],
+    techniques: [],
+    beatMethod: '',
+    beatLink: '',
+    followPrevious: false,
+    instrument: '',
+  };
+  const at = activeRowIndex.value + 1;
+  rows.value = [...rows.value.slice(0, at), blank, ...rows.value.slice(at)];
+  activeRowIndex.value = at;
 }
 
 function applyBodyBackground() {
@@ -594,12 +718,78 @@ function stopPlayback() {
 }
 
 function clearExport() {
+  cancelConvert();
   stopPlayback();
   decodedBuffer = null;
   if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
   exportUrl.value = null;
   exportBlob.value = null;
   synthInfo.value = '';
+}
+
+function stopConvertTimer() {
+  if (convertTimer !== null) {
+    window.clearInterval(convertTimer);
+    convertTimer = null;
+  }
+}
+
+async function convertAll() {
+  if (converting.value) return;
+  if (!plan.value) {
+    openPanel(t('toolbar.convertAll'), t('panel.playHint'));
+    return;
+  }
+  converting.value = true;
+  convertCancelled = false;
+  const targetIndices = new Set(
+    rows.value.filter((row) => !row.pureMusic && row.notes.length > 0).map((row) => row.index),
+  );
+  const initial: Record<number, number> = {};
+  for (const row of rows.value) {
+    initial[row.index] = targetIndices.has(row.index) ? 0 : 100;
+  }
+  convertProgress.value = initial;
+  convertTimer = window.setInterval(() => {
+    if (convertCancelled) return;
+    const next = { ...convertProgress.value };
+    for (const row of rows.value) {
+      if (!targetIndices.has(row.index)) {
+        next[row.index] = 100;
+        continue;
+      }
+      const current = next[row.index] ?? 0;
+      if (current < 95) next[row.index] = Math.min(95, current + 2);
+    }
+    convertProgress.value = next;
+  }, 80);
+  try {
+    await ensureSynthesized();
+    if (convertCancelled) return;
+    const done: Record<number, number> = {};
+    for (const row of rows.value) done[row.index] = 100;
+    convertProgress.value = done;
+    await wait(450);
+  } catch (error) {
+    if (!convertCancelled) {
+      statusText.value = '';
+      openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
+    }
+  } finally {
+    stopConvertTimer();
+    if (!convertCancelled) {
+      convertProgress.value = {};
+      converting.value = false;
+    }
+  }
+}
+
+function cancelConvert() {
+  if (!converting.value) return;
+  convertCancelled = true;
+  stopConvertTimer();
+  convertProgress.value = {};
+  converting.value = false;
 }
 
 async function onPickFile(event: Event) {
@@ -862,7 +1052,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.convertAllTitle')"
-          @click="placeholderAction('toolbar.convertAll')"
+          @click="convertAll"
         >
           <img src="/_310.png" alt="" /><br />
           <span>{{ t('toolbar.convertAll') }}</span>
@@ -870,7 +1060,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.cancelConvertTitle')"
-          @click="placeholderAction('toolbar.cancelConvert')"
+          @click="cancelConvert"
         >
           <img src="/_309.png" alt="" /><br />
           <span>{{ t('toolbar.cancelConvert') }}</span>
@@ -979,7 +1169,32 @@ onMounted(() => {
           class="row-lyric"
           :class="{ 'row-playing': playingRowIndices.has(row.index) }"
           @click="selectRow(idx)"
-        >{{ rowText(row) }}</span>
+        >
+          {{ rowText(row) }}
+          <template v-if="playingMarkers[row.index]">
+            <img
+              v-if="playingMarkers[row.index].kind === 'arrow'"
+              src="/_798.png"
+              class="row-play-arrow"
+              :style="{ left: `${playingMarkers[row.index].percent}%` }"
+              alt=""
+            />
+            <img
+              v-else
+              src="/_799.png"
+              class="row-play-underline"
+              :style="{ left: `${playingMarkers[row.index].percent}%` }"
+              alt=""
+            />
+          </template>
+        </span>
+        <span
+          v-if="convertProgress[row.index] !== undefined"
+          class="row-progress"
+        ><span
+          class="row-progress-fill"
+          :style="{ width: `${convertProgress[row.index] ?? 0}%` }"
+        ></span></span>
       </div>
     </div>
     <br />
@@ -1186,12 +1401,20 @@ onMounted(() => {
             <svg
               class="technique-svg"
               :width="staffWidth"
-              :height="100"
-              :viewBox="`0 0 ${staffWidth} 100`"
+              :height="techniqueHeight"
+              :viewBox="`0 0 ${staffWidth} ${techniqueHeight}`"
+              :style="{ height: `${techniqueHeight}px` }"
               xmlns="http://www.w3.org/2000/svg"
               version="1.1"
             >
-              <line x1="0" y1="50" :x2="staffWidth" y2="50" stroke="rgb(100,100,100)" stroke-width="1" />
+              <line
+                x1="0"
+                :y1="techniqueHeight / 2"
+                :x2="staffWidth"
+                :y2="techniqueHeight / 2"
+                stroke="rgb(100,100,100)"
+                stroke-width="1"
+              />
               <path
                 v-for="(d, i) in techniqueGuidePaths"
                 :key="`guide-${i}`"
@@ -1210,11 +1433,16 @@ onMounted(() => {
               />
             </svg>
             <div class="tech-height-control">
-              <div class="tech-mini-scroll">
+              <div class="tech-mini-scroll" @pointerdown="startTechResize">
                 <img src="/_279.png" class="mini-cap" alt="" />
                 <img src="/_278.png" class="mini-track" alt="" />
                 <img src="/_277.png" class="mini-cap" alt="" />
-                <img src="/_280.png" class="mini-thumb" alt="" />
+                <img
+                  src="/_280.png"
+                  class="mini-thumb"
+                  :style="{ top: `${techThumbTop}px` }"
+                  alt=""
+                />
               </div>
               <span class="tech-height-label">{{ t('editor.techniqueHeight') }}</span>
             </div>
@@ -1222,23 +1450,212 @@ onMounted(() => {
         </div>
 
         <div class="technique-toolbar">
-          <span class="tech-radio">
-            <img src="/_592.png" alt="" />
-            <input type="radio" name="technique_view" checked />
-            <span>{{ t('editor.showTechniques') }}</span>
-          </span>
-          <span class="tech-radio">
-            <img src="/_593.png" alt="" />
-            <input type="radio" name="technique_view" />
-            <span>{{ t('editor.showWaveform') }}</span>
+          <span class="tech-mode-group">
+            <span class="tech-mode-row">
+              <img src="/_592.png" alt="" />
+              <input v-model="techniqueView" type="radio" value="techniques" name="technique_view" />
+              <span>{{ t('editor.showTechniques') }}</span>
+            </span>
+            <span class="tech-mode-row">
+              <img src="/_593.png" alt="" />
+              <input v-model="techniqueView" type="radio" value="waveform" name="technique_view" />
+              <span>{{ t('editor.showWaveform') }}</span>
+            </span>
           </span>
           <span v-for="tech in TECHNIQUE_ITEMS" :key="tech.key" class="technique-item">
-            <img :src="tech.icon" alt="" /><br />
-            <span>{{ t(tech.labelKey) }}</span>
+            <span class="technique-drag">
+              <img :src="tech.icon" alt="" /><br />
+              <span>{{ t(tech.labelKey) }}</span>
+            </span><br />
+            <input v-model="techniqueView" type="radio" :value="tech.key" name="technique_view" />
+            <span class="only-show">{{ t('editor.onlyShow') }}</span>
+          </span>
+          <template v-if="activeRow?.pureMusic">
+            <span v-for="n in 4" :key="n" class="sub-instrument">
+              <span class="sub-instrument-title">
+                {{ t('editor.pureMusicSubInstrument') }}{{ n }}
+              </span>
+              <span class="sub-instrument-row">
+                <select class="retro-select sub-instrument-select">
+                  <option value="">{{ t('editor.notUse') }}</option>
+                </select>
+                <span class="sub-instrument-audition">{{ t('editor.audition') }}</span>
+              </span>
+            </span>
+          </template>
+        </div>
+
+        <div v-if="activeRow" class="row-params">
+          <span class="row-params-col convert-col">
+            <span class="row-params-action" @click="convertAll">
+              <img src="/_488.png" alt="" /><br />
+              <span>{{ t('editor.convertRow') }}</span>
+            </span>
+          </span>
+
+          <span class="row-params-col key-col">
+            <label class="param-line">
+              <input type="checkbox" checked /> {{ t('editor.auto') }}
+            </label>
+            <select class="retro-select key-select">
+              <option>∮ 1=C4</option>
+            </select>
+            <span class="param-line">
+              <span>{{ t('editor.keySignature') }}</span>
+              <img src="/_308.png" class="copy-all" :title="t('editor.copyToAll')" alt="" />
+            </span>
+          </span>
+
+          <span class="row-params-col bpm-col">
+            <span class="bpm-value">{{ Math.round(activeRow.bpm) }}</span>
+            <input
+              class="retro-range"
+              type="range"
+              min="40"
+              max="200"
+              :value="Math.round(activeRow.bpm)"
+            /><br />
+            <span class="param-line">
+              <span>{{ t('editor.beatsPerMinute') }}</span>
+              <img src="/_308.png" class="copy-all" :title="t('editor.copyToAll')" alt="" />
+            </span>
+          </span>
+
+          <span v-if="activeRow.pureMusic" class="row-params-col instrument-col">
+            <span class="param-label">{{ t('editor.pureMusicInstrument') }}</span><br />
+            <span class="param-line">
+              <select class="retro-select instrument-select">
+                <option :value="activeRow.instrument">
+                  {{ activeRow.instrument || t('editor.notUse') }}
+                </option>
+              </select>
+              <span class="param-action">{{ t('editor.audition') }}</span>
+            </span>
+          </span>
+
+          <span class="row-params-col volumes-col">
+            <span class="volume-line">
+              <span>{{ activeRow.pureMusic ? t('editor.mainMelodyVolume') : t('editor.vocalVolume') }}</span>
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+              <span>{{ t('editor.beatMelodyVolume') }}</span>
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+            </span>
+            <span class="volume-line">
+              <span>{{ t('editor.arrangeVolume') }}</span>
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+              <span>{{ t('editor.beatDrumVolume') }}</span>
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+            </span>
+          </span>
+
+          <span class="row-params-col toggles-col">
+            <label class="param-toggle">
+              <input type="checkbox" />
+              <span>{{ t('editor.rap') }}</span>
+            </label>
+            <label class="param-toggle">
+              <input type="checkbox" :checked="activeRow.pureMusic" />
+              <span>{{ t('editor.pureMusicLabel') }}</span>
+            </label>
+            <label class="param-toggle">
+              <input type="checkbox" />
+              <span>{{ t('editor.pureReading') }}</span>
+            </label>
+          </span>
+
+          <span v-if="activeRow.pureMusic" class="row-params-col beat-col">
+            <span class="param-line">
+              <span>{{ t('editor.beatMethod') }}</span>
+              <select class="retro-select beat-method-select">
+                <option>{{ activeRow.beatMethod || '—' }}</option>
+              </select>
+            </span>
+            <span class="param-line">
+              <span>{{ t('editor.beatLink') }}</span>
+              <select class="retro-select beat-link-select">
+                <option>{{ t('editor.auto') }}</option>
+                <option>{{ t('editor.beatRestart') }}</option>
+                <option>{{ t('editor.beatContinue') }}</option>
+              </select>
+            </span>
+            <span class="param-label">{{ t('editor.beatSection') }}</span>
+          </span>
+
+          <span v-if="!activeRow.pureMusic" class="row-params-col vocal-col">
+            <span class="param-line">
+              <span>{{ t('editor.role') }}</span>
+              <select class="retro-select role-select">
+                <option>{{ activeRow.role || '—' }}</option>
+              </select>
+              <img src="/_308.png" class="copy-all" :title="t('editor.copyToAll')" alt="" />
+            </span>
+            <label class="param-toggle">
+              <input type="checkbox" />
+              <span>{{ t('editor.consonantAdvance') }}</span>
+            </label>
+            <span class="param-line">
+              <span>{{ t('editor.clearRelativeVolume') }}</span>
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+            </span>
+          </span>
+
+          <span class="row-params-col follower-col">
+            <label class="param-toggle">
+              <input
+                type="checkbox"
+                :checked="activeRow.followPrevious"
+                @change="onFollowChange"
+              />
+              <span>{{ t('editor.followPrevious') }}</span>
+            </label>
+          </span>
+
+          <span class="row-params-col wet-col">
+            <span class="param-line">
+              <span>{{ activeRow.pureMusic ? t('editor.arrangeWet') : t('editor.vocalFilterWet') }}</span>
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+            </span>
+            <template v-if="activeRow.pureMusic">
+              <span class="param-line">
+                <span>{{ t('editor.beatMelodyWet') }}</span>
+                <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+              </span>
+              <span class="param-line">
+                <span>{{ t('editor.beatDrumWet') }}</span>
+                <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+              </span>
+            </template>
+            <template v-else>
+              <span class="param-line">
+                <span>{{ t('editor.vocalFilterData') }}</span>
+                <img src="/_509.png" class="row-filter-icon" alt="" />
+              </span>
+            </template>
           </span>
         </div>
 
         <div v-if="rows.length > 0" class="row-actions">
+          <span v-if="converting" class="convert-overall">
+            <span class="row-progress">
+              <span class="row-progress-fill" :style="{ width: `${convertOverallPercent}%` }"></span>
+            </span>
+          </span>
+          <span class="row-action" :title="t('editor.copyRowTitle')" @click="copyRow">
+            <img src="/_26.png" alt="" /><br />
+            <span>{{ t('editor.copyRow') }}</span>
+          </span>
+          <span class="row-action" :title="t('editor.pasteRowTitle')" @click="pasteRow">
+            <img src="/_265.png" alt="" /><br />
+            <span>{{ t('editor.pasteRow') }}</span>
+          </span>
+          <span class="row-action" :title="t('editor.deleteRowTitle')" @click="deleteRow">
+            <img src="/_28.png" alt="" /><br />
+            <span>{{ t('editor.deleteRow') }}</span>
+          </span>
+          <span class="row-action" :title="t('editor.insertRowTitle')" @click="insertRow">
+            <img src="/_258.png" alt="" /><br />
+            <span>{{ t('editor.insertRow') }}</span>
+          </span>
           <span class="row-action" @click="collapseRow">
             <img src="/_35.png" alt="" /><br />
             <span>{{ t('editor.collapseRow') }}</span>
@@ -1257,7 +1674,32 @@ onMounted(() => {
           class="row-lyric"
           :class="{ 'row-playing': playingRowIndices.has(row.index) }"
           @click="selectRow(activeRowIndex + 1 + idx)"
-        >{{ rowText(row) }}</span>
+        >
+          {{ rowText(row) }}
+          <template v-if="playingMarkers[row.index]">
+            <img
+              v-if="playingMarkers[row.index].kind === 'arrow'"
+              src="/_798.png"
+              class="row-play-arrow"
+              :style="{ left: `${playingMarkers[row.index].percent}%` }"
+              alt=""
+            />
+            <img
+              v-else
+              src="/_799.png"
+              class="row-play-underline"
+              :style="{ left: `${playingMarkers[row.index].percent}%` }"
+              alt=""
+            />
+          </template>
+        </span>
+        <span
+          v-if="convertProgress[row.index] !== undefined"
+          class="row-progress"
+        ><span
+          class="row-progress-fill"
+          :style="{ width: `${convertProgress[row.index] ?? 0}%` }"
+        ></span></span>
       </div>
     </div>
 
@@ -1348,6 +1790,8 @@ onMounted(() => {
 
 .toolbar {
   display: inline-block;
+  min-height: 75px;
+  box-sizing: border-box;
   white-space: nowrap;
   border-width: 2px;
   border-style: outset;
@@ -1497,6 +1941,10 @@ onMounted(() => {
   font-size: large;
 }
 
+.rows-list {
+  font-size: 18px;
+}
+
 .rows-list.centered {
   text-align: center;
 }
@@ -1510,12 +1958,54 @@ onMounted(() => {
 }
 
 .row-lyric {
+  position: relative;
+  display: inline-block;
   cursor: pointer;
   color: inherit;
 }
 
 .row-lyric.row-playing {
   background-color: rgba(255, 117, 226, 0.4);
+}
+
+.row-play-arrow {
+  position: absolute;
+  top: -34px;
+  width: 30px;
+  height: 34px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.row-play-underline {
+  position: absolute;
+  top: 100%;
+  margin-top: 1px;
+  width: 18px;
+  height: 6px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.row-progress {
+  display: inline-block;
+  width: 100px;
+  height: 15px;
+  margin-left: 6px;
+  border: 2px inset #a8a8a8;
+  background-color: rgba(255, 255, 255, 0.35);
+  box-sizing: border-box;
+  vertical-align: middle;
+  overflow: hidden;
+}
+
+.row-progress-fill {
+  display: block;
+  height: 100%;
+  background: linear-gradient(rgb(255, 205, 90), rgb(230, 150, 20));
+  transition: width 0.08s linear;
 }
 
 .lyric-label {
@@ -1700,7 +2190,6 @@ onMounted(() => {
 
 .technique-svg {
   flex: none;
-  height: 100px;
   background-color: rgb(100 0 100 / 0.05);
   display: block;
 }
@@ -1709,15 +2198,18 @@ onMounted(() => {
   display: inline-flex;
   align-items: flex-start;
   background-color: rgb(100 0 100 / 0.05);
-  height: 100px;
+  height: 115px;
 }
 
 .tech-mini-scroll {
   position: relative;
   width: 20px;
-  height: 100px;
+  height: 115px;
   flex: none;
   overflow: hidden;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
 }
 
 .tech-mini-scroll img {
@@ -1730,16 +2222,17 @@ onMounted(() => {
 }
 
 .mini-track {
-  height: 60px;
+  height: 75px;
 }
 
 .mini-thumb {
   position: absolute;
   left: 0;
-  top: 30px;
+  top: 0;
   width: 20px;
   height: 34px;
   opacity: 0.8;
+  pointer-events: none;
 }
 
 .tech-height-label {
@@ -1750,44 +2243,231 @@ onMounted(() => {
 }
 
 .technique-toolbar {
-  display: inline-block;
+  display: block;
   background-color: rgb(100 0 100 / 0.07);
   padding: 4px 8px;
   width: 100%;
   box-sizing: border-box;
+  overflow-x: auto;
+  white-space: nowrap;
 }
 
-.tech-radio,
-.technique-item {
+.tech-mode-group {
   display: inline-block;
   vertical-align: top;
-  text-align: center;
-  font-size: 16px;
-  margin-right: 8px;
+  margin-right: 6px;
 }
 
-.tech-radio img,
-.technique-item img {
+.tech-mode-row {
+  display: block;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.tech-mode-row img {
   width: 27px;
   height: 27px;
   vertical-align: middle;
 }
 
-.technique-item img {
+.technique-item {
+  display: inline-block;
+  vertical-align: top;
+  text-align: center;
+  font-size: 16px;
+  margin-right: 4px;
+}
+
+.technique-drag {
+  display: inline-block;
+  cursor: pointer;
+}
+
+.technique-drag img {
+  width: 32px;
+  height: 32px;
+  vertical-align: middle;
+}
+
+.only-show {
+  font-size: x-small;
+}
+
+.sub-instrument {
+  display: inline-block;
+  vertical-align: top;
+  width: 250px;
+  text-align: center;
+  padding-top: 14px;
+  white-space: nowrap;
+}
+
+.sub-instrument-title {
+  display: block;
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.sub-instrument-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.sub-instrument-select {
+  width: 180px;
+}
+
+.sub-instrument-audition,
+.param-action {
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 4px;
+  border: 1px outset #cccccc;
+  background-color: rgba(255, 255, 255, 0.45);
+  white-space: nowrap;
+}
+
+.row-params {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 5px 0;
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 14px;
+}
+
+.row-params-col {
+  display: inline-flex;
+  flex: none;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  text-align: center;
+}
+
+.row-params-action {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  cursor: pointer;
+  width: 80px;
+}
+
+.row-params-action img {
   width: 32px;
   height: 32px;
 }
 
+.param-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.param-label {
+  font-size: 14px;
+}
+
+.copy-all {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.retro-range {
+  width: 96px;
+  height: 16px;
+  margin: 0;
+  accent-color: #6fae2e;
+  vertical-align: middle;
+}
+
+.key-select {
+  width: 68px;
+}
+
+.bpm-value {
+  font-size: x-large;
+  line-height: 1;
+}
+
+.volume-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.volumes-col {
+  gap: 6px;
+}
+
+.toggles-col {
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+
+.param-toggle {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.param-toggle input {
+  width: 16px;
+  height: 16px;
+}
+
+.beat-method-select,
+.beat-link-select,
+.role-select {
+  width: 68px;
+}
+
+.instrument-select {
+  width: 150px;
+}
+
+.wet-col {
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.row-filter-icon {
+  width: 32px;
+  height: 32px;
+  cursor: pointer;
+}
+
 .row-actions {
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 2px;
   text-align: right;
   padding-top: 5px;
   padding-bottom: 5px;
 }
 
+.convert-overall {
+  display: inline-flex;
+  align-items: center;
+  margin-right: 8px;
+}
+
 .row-action {
   display: inline-block;
   cursor: pointer;
-  width: 80px;
+  width: 60px;
   text-align: center;
 }
 

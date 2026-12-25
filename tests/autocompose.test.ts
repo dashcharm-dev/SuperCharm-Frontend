@@ -22,6 +22,12 @@ const cases = [
   'genuine-station1',
   'genuine-station2',
   'genuine-station12',
+  'synthetic-slide',
+  'synthetic-beat',
+  'synthetic-mid',
+  'synthetic-edge',
+  'synthetic-diction',
+  'synthetic-pause',
 ];
 
 describe('auto-compose alignment with the original desktop version', () => {

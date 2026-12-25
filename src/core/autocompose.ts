@@ -16,9 +16,13 @@ interface EyeSegmentConfig {
 }
 
 interface EyeAuxConfig {
+  start: number;
   peakAt: number;
-  width: number;
-  height: number;
+  end: number;
+  peak: number;
+  leftSharp: number;
+  rightSharp: number;
+  increase: boolean;
 }
 
 interface EyeConfig {
@@ -289,12 +293,24 @@ function parseEyes(project: Raw): EyeConfig[] {
     const aux: EyeAuxConfig[] = [];
     const rawAux = rawEye['辅助数组'];
     if (Array.isArray(rawAux)) {
-      for (const item of rawAux) {
+      for (const rawItem of rawAux) {
+        let item: unknown = rawItem;
+        if (typeof rawItem === 'string') {
+          try {
+            item = JSON.parse(rawItem);
+          } catch {
+            continue;
+          }
+        }
         if (!isRecord(item)) continue;
         aux.push({
-          peakAt: num(item['峰的时间'], 0.5),
-          width: num(item['宽度'], 0.1),
-          height: num(item['高度'], 0),
+          start: num(item['开始'], 0.25),
+          peakAt: num(item['峰的'] ?? item['峰的时间'], 0.5),
+          end: num(item['结束'], 0.75),
+          peak: num(item['峰值'], 1),
+          leftSharp: num(item['左尖锐'], 1),
+          rightSharp: num(item['右尖锐'], 1),
+          increase: bool(item['增加'], true),
         });
       }
     }
@@ -354,8 +370,13 @@ function segmentValue(segment: EyeSegmentConfig | PotentialCurveConfig, x: numbe
     t = denom === 0 ? 0 : (Math.PI / 2) * (x - s.peakAt) / denom;
     sharp = s.rightSharp;
   }
-  const dome = Math.pow(Math.max(0, Math.cos(t)), sharp) * s.peak;
-  return dome + lerp(s.startBase, s.endBase, s.start, s.end, x);
+  let dome = Math.cos(t);
+  dome = Math.pow(dome, sharp);
+  dome *= s.peak;
+  let result = dome + lerp(s.startBase, s.endBase, s.start, s.end, x);
+  if (result < 0) result = 0;
+  if (result > 1) result = 1;
+  return result;
 }
 
 function valueEye(eye: EyeConfig, x: number): number {
@@ -370,8 +391,7 @@ function valueEye(eye: EyeConfig, x: number): number {
     value += x < 0.5 ? (eye.segments[0]?.startBase ?? 0) : (eye.segments[eye.segments.length - 1]?.endBase ?? 0);
   }
   for (const aux of eye.aux) {
-    const t = Math.pow((x - aux.peakAt) / Math.max(aux.width, 1e-9), 2);
-    value += aux.height * Math.exp(-t) * 0.5;
+    value += segmentValue(aux as PotentialCurveConfig, x, false) * 0.5;
   }
   return value;
 }
@@ -502,9 +522,9 @@ function isPlosive(phoneme: Raw): boolean {
 
 function eyePauseLastIndices(eye: EyeConfig, noteTimes: number[]): number[] {
   const { last } = eyeRange(eye, noteTimes);
-  const indices = last.filter((index): index is number => index !== null);
-  indices.pop();
-  return indices;
+  return last
+    .slice(0, -1)
+    .filter((index): index is number => index !== null);
 }
 
 function makeTechnique(type: string, start: number, peakAt: number, end: number, peak: number, extra: Raw) {
@@ -633,15 +653,17 @@ function applyBeatRule(notes: InternalNote[]) {
           sharp: 0.1,
           increase: true,
         };
-        last.frequencySingle = {
-          ...newCurve(),
-          start: 0.5,
-          peakAt: 0.65,
-          stop: 0.8,
-          peak: diff / 2,
-          sharp: 3,
-          increase: false,
-        };
+        first.frequencyList = [
+          {
+            ...newCurve(),
+            start: 0.5,
+            peakAt: 0.65,
+            stop: 0.8,
+            peak: diff / 2,
+            sharp: 3,
+            increase: false,
+          },
+        ];
         last.amplitudeSingle = {
           ...newCurve(),
           start: 0.56,
@@ -727,7 +749,7 @@ function applyBeatRule(notes: InternalNote[]) {
         truncateDiction(last, 0.13);
         break;
       case '后面的音节时间变长，音量逐渐变小结束':
-        ensureMinDuration(last, 1);
+        scaleNoteDuration(last, 1);
         last.amplitudeSingle = {
           ...newCurve(),
           start: 0,
@@ -739,7 +761,7 @@ function applyBeatRule(notes: InternalNote[]) {
         };
         break;
       case '后面的音节时间变长，音量突然消失结束':
-        ensureMinDuration(last, 1);
+        scaleNoteDuration(last, 1);
         truncateDiction(last, 0.4);
         break;
       case '前面的音节台阶升高，后面的音音量小，静音结束，整体颤音':
@@ -1500,15 +1522,100 @@ function normalizeTimbreList(project: Raw) {
     project['音色'] = value;
   }
   if (!Array.isArray(value)) return;
-  for (const timbre of value) {
-    if (
-      isRecord(timbre) &&
-      timbre['注释'] === undefined &&
-      Object.keys(timbre).some((key) => key !== '名称')
-    ) {
-      timbre['注释'] = '在这里输入音色的注释。';
-    }
+  for (let index = 0; index < value.length; index += 1) {
+    const timbre = value[index];
+    if (!isRecord(timbre)) continue;
+    if (!Object.keys(timbre).some((key) => key !== '名称')) continue;
+    const out: Raw = {
+      签名: timbre['签名'] ?? '大市唱音色1.0',
+      类型: timbre['类型'] ?? '厚度',
+      名称: timbre['名称'] ?? '未命名',
+    };
+    if (timbre['头像']) out['头像'] = timbre['头像'];
+    out['注释'] =
+      timbre['注释'] === undefined ? '在这里输入音色的注释。' : timbre['注释'];
+    out['颜色'] = timbre['颜色'] ?? 'blue';
+    out['身高'] = timbre['身高'] ?? 150;
+    out['身高自动'] = timbre['身高自动'] ?? false;
+    out['滤波'] =
+      timbre['滤波'] ?? { 最小值: -1, 最大值: 1, 只能为正: false, 控制点数组: [] };
+    out['滤波跟随频率'] = timbre['滤波跟随频率'] ?? false;
+    out['保留低倍频'] = timbre['保留低倍频'] ?? false;
+    out['第一倍频振幅'] = timbre['第一倍频振幅'] ?? 1;
+    out['第二倍频振幅'] = timbre['第二倍频振幅'] ?? 0.35;
+    out['共振峰宽度'] = timbre['共振峰宽度'] ?? 2.4;
+    out['高阶共振峰频谱位置'] = timbre['高阶共振峰频谱位置'] ?? -0.2;
+    if (timbre['音色'] !== undefined) out['音色'] = timbre['音色'];
+    value[index] = out;
   }
+}
+
+function serializeDefaultEyes(): Raw[] {
+  return DEFAULT_EYES.map((eye) => ({
+    名称: eye.name,
+    注释: eye.comment,
+    眼睛数组: eye.segments.map((segment) => ({
+      开始: segment.start,
+      峰的时间: segment.peakAt,
+      结束: segment.end,
+      峰值: segment.peak,
+      左尖锐: segment.leftSharp,
+      右尖锐: segment.rightSharp,
+      开始基值: segment.startBase,
+      结束基值: segment.endBase,
+    })),
+    辅助数组: [],
+  }));
+}
+
+function serializeDefaultPotentials(): Raw[] {
+  return DEFAULT_POTENTIALS.map((curve) => ({
+    m开始x: curve.start,
+    m峰的x: curve.peakAt,
+    m结束x: curve.end,
+    m峰值: curve.peak,
+    m左尖锐: curve.leftSharp,
+    m右尖锐: curve.rightSharp,
+    m增加: curve.increase,
+  }));
+}
+
+function normalizeTechnique(technique: Raw): Raw {
+  const type = typeof technique['类型'] === 'string' ? technique['类型'] : '';
+  const out: Raw = {
+    类型: type,
+    开始: technique['开始'] === undefined ? 0.25 : technique['开始'],
+    峰的时间: technique['峰的时间'] === undefined ? 0.5 : technique['峰的时间'],
+    结束: technique['结束'] === undefined ? 0.75 : technique['结束'],
+    峰值: technique['峰值'] === undefined ? 1 : technique['峰值'],
+    峰尖锐: technique['峰尖锐'] === undefined ? 1 : technique['峰尖锐'],
+    注释: technique['注释'] === undefined ? '' : technique['注释'],
+  };
+  if (type === 'amplitude') {
+    out['强度增加'] = technique['强度增加'] === undefined ? true : technique['强度增加'];
+  } else if (type === 'frequency') {
+    out['频率增加'] = technique['频率增加'] === undefined ? true : technique['频率增加'];
+  } else if (type === 'trill') {
+    out['颤音速度'] = technique['颤音速度'] === undefined ? 1 : technique['颤音速度'];
+    out['颤音相位'] = technique['颤音相位'] === undefined ? 0 : technique['颤音相位'];
+    out['颤音速度渐变'] =
+      technique['颤音速度渐变'] === undefined ? 0 : technique['颤音速度渐变'];
+    out['颤音正弦比例'] =
+      technique['颤音正弦比例'] === undefined ? 1 : technique['颤音正弦比例'];
+  } else if (type === 'echo') {
+    out['回音延迟'] = technique['回音延迟'] === undefined ? 0.6 : technique['回音延迟'];
+    out['回音持续'] = technique['回音持续'] === undefined ? 3 : technique['回音持续'];
+    out['回音开始频率'] =
+      technique['回音开始频率'] === undefined ? 0 : technique['回音开始频率'];
+    out['回音结束频率'] =
+      technique['回音结束频率'] === undefined ? -1 : technique['回音结束频率'];
+    out['回音形状'] = technique['回音形状'] === undefined ? 0 : technique['回音形状'];
+  } else if (type === 'overdrive') {
+    out['过载前放大'] = technique['过载前放大'] === undefined ? 1 : technique['过载前放大'];
+    out['过载斩波尖锐度'] =
+      technique['过载斩波尖锐度'] === undefined ? 0.75 : technique['过载斩波尖锐度'];
+  }
+  return out;
 }
 
 function normalizeScoreConfig(project: Raw) {
@@ -1517,26 +1624,39 @@ function normalizeScoreConfig(project: Raw) {
     try {
       value = JSON.parse(value);
     } catch {
-      return;
+      value = undefined;
     }
-    project['谱曲'] = value;
   }
-  if (!isRecord(value)) return;
-  const eyes = value['眼睛'];
-  if (!Array.isArray(eyes)) return;
-  eyes.forEach((eye, index) => {
-    if (!isRecord(eye)) return;
-    if (eye['注释'] === undefined) {
+  if (!isRecord(value)) {
+    project['谱曲'] = { 眼睛: serializeDefaultEyes(), 整体势: serializeDefaultPotentials() };
+    return;
+  }
+  const eyes = Array.isArray(value['眼睛']) ? (value['眼睛'] as unknown[]) : serializeDefaultEyes();
+  if (Array.isArray(value['眼睛'])) {
+    eyes.forEach((eye, index) => {
+      if (!isRecord(eye)) return;
       eye['注释'] =
         index < DEFAULT_EYES.length ? DEFAULT_EYES[index].comment : '在这里添加眼睛曲线的注释';
-    }
-    if (eye['辅助数组'] === undefined) eye['辅助数组'] = [];
-  });
+      if (eye['辅助数组'] === undefined) eye['辅助数组'] = [];
+    });
+  }
+  const potentials = Array.isArray(value['整体势'])
+    ? value['整体势']
+    : serializeDefaultPotentials();
+  project['谱曲'] = { 眼睛: eyes, 整体势: potentials };
 }
 
 export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeResult {
   const warnings: string[] = [];
   const rows = Array.isArray(project['声乐曲']) ? (project['声乐曲'] as Raw[]) : [];
+  for (const row of rows) {
+    if (typeof row['乐器'] === 'string') {
+      const legacyInstruments = row['乐器'] as string;
+      row['乐器'] = Array.from({ length: 5 }, (_, index) =>
+        index < legacyInstruments.length ? legacyInstruments[index] : '',
+      );
+    }
+  }
   const eyes = parseEyes(project);
   const potentials = parsePotentials(project);
   let editingIndex = num(project['正在编辑的行的索引'], 0);
@@ -1545,8 +1665,21 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
   const findEye = (name: string): EyeConfig => eyes.find((eye) => eye.name === name) ?? eyes[0];
 
   const timbreNames: string[] = [];
-  const rawTimbre = parseMaybeJson(project['音色']);
-  for (const value of Object.values(rawTimbre)) {
+  const rawTimbre = project['音色'];
+  let parsedTimbre: unknown = rawTimbre;
+  if (typeof rawTimbre === 'string') {
+    try {
+      parsedTimbre = JSON.parse(rawTimbre);
+    } catch {
+      parsedTimbre = {};
+    }
+  }
+  const timbreValues = Array.isArray(parsedTimbre)
+    ? parsedTimbre
+    : isRecord(parsedTimbre)
+      ? Object.values(parsedTimbre)
+      : [];
+  for (const value of timbreValues) {
     if (isRecord(value) && typeof value['名称'] === 'string' && value['名称']) {
       timbreNames.push(value['名称']);
     }
@@ -1569,7 +1702,7 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
   const maxPotential = Math.max(...nonPurePotentials);
   const potentialVar = Math.abs(maxPotential - minPotential) > 1e-6;
 
-  let nonPureCursor = 0;
+  let activeIndex = 0;
   for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
     const row = rows[rowIndex];
     const rowAuto = normalizeRowAuto(row['自动谱曲']);
@@ -1578,8 +1711,9 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
     const isPure = row['纯音乐'] === true;
     const isRap = row['说唱'] === true;
     const isRead = row['纯朗读'] === true;
-    const currentNonPureIndex = isPure ? -1 : nonPureCursor++;
     if (isPure || isRap || isRead || rowNotes.length === 0) continue;
+    const currentNonPureIndex = activeIndex;
+    activeIndex += 1;
 
     const internalNotes: InternalNote[] = [];
     const singleRestRow =
@@ -1895,12 +2029,58 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
     }
   }
 
+  project['正在编辑的行的索引'] = editingIndex;
+  const globalAudio = project['全局音频'];
+  if (isRecord(globalAudio) && '被人声滤波' in globalAudio) {
+    if (globalAudio['被人声滤波干湿比'] === undefined) {
+      globalAudio['被人声滤波干湿比'] = globalAudio['被人声滤波'] === true ? 1 : 0;
+    }
+    delete globalAudio['被人声滤波'];
+  } else if (globalAudio === undefined) {
+    project['全局音频'] = {
+      被人声滤波干湿比: 1,
+      音量: 1,
+      平移: 0,
+      文件名: null,
+      原始数据: '',
+    };
+  }
+  normalizeArrangement(project);
+  normalizeBeatConfig(project);
+  normalizeTimbreList(project);
+  normalizeScoreConfig(project);
+
+  const beatConfig = project['打节拍'];
+  const beatList =
+    isRecord(beatConfig) && Array.isArray(beatConfig['打节拍'])
+      ? (beatConfig['打节拍'] as Raw[])
+      : [];
+  const beatNames = beatList
+    .map((item) => (isRecord(item) && typeof item['名称'] === 'string' ? item['名称'] : ''))
+    .filter(Boolean);
+  const firstBeatName = beatNames[0] ?? '丁香';
+  const scoreConfig = project['谱曲'];
+  const eyeList =
+    isRecord(scoreConfig) && Array.isArray(scoreConfig['眼睛'])
+      ? (scoreConfig['眼睛'] as Raw[])
+      : [];
+  const eyeNames = eyeList
+    .map((item) => (isRecord(item) && typeof item['名称'] === 'string' ? item['名称'] : ''))
+    .filter(Boolean);
+  const firstEyeName = eyeNames[0] ?? DEFAULT_EYES[0].name;
+
   // Normalize legacy row/note fields to the current .dsc shape.
   for (const row of rows) {
     row['自动谱曲'] = normalizeRowAuto(row['自动谱曲']);
     const legacyBeatName = row['节拍配置名称'];
     delete row['节拍配置名称'];
     delete row['不被上面的人声滤波'];
+    delete row['副角色1'];
+    delete row['副角色2'];
+    delete row['副乐器1'];
+    delete row['副乐器2'];
+    delete row['副声乐声带1'];
+    delete row['副声乐声带2'];
     if (row['打节拍配置名称'] === undefined && typeof legacyBeatName === 'string') {
       row['打节拍配置名称'] = legacyBeatName;
     }
@@ -1938,10 +2118,40 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
       const roles = row['角色'] as string[];
       while (roles.length < 5) roles.push('');
     }
+    const roles = Array.isArray(row['角色']) ? (row['角色'] as string[]) : [];
+    while (roles.length < 5) roles.push('');
+    if (!roles[0] || !timbreNames.includes(roles[0])) roles[0] = defaultRole;
+    for (let i = 1; i < 5; i += 1) {
+      if (roles[i] !== '' && !timbreNames.includes(roles[i])) roles[i] = '';
+    }
+    row['角色'] = roles;
     if (Array.isArray(row['乐器'])) {
       const instruments = row['乐器'] as string[];
       while (instruments.length < 5) instruments.push('');
+      if (!instruments[0]) instruments[0] = 'MidiInstrument✾defalult✾72';
     }
+    const beatName = row['打节拍配置名称'];
+    if (
+      typeof beatName !== 'string' ||
+      !beatName ||
+      (beatNames.length > 0 && !beatNames.includes(beatName))
+    ) {
+      row['打节拍配置名称'] = firstBeatName;
+    }
+    if (!eyeNames.includes(String(row['自动谱曲']['眼睛曲线名称'] ?? ''))) {
+      row['自动谱曲']['眼睛曲线名称'] = firstEyeName;
+    }
+    if (!Array.isArray(row['声乐声带']) || row['声乐声带'].length === 0) {
+      row['声乐声带'] = [[], [], [], [], []];
+    } else {
+      const bands = row['声乐声带'] as unknown[];
+      while (bands.length < 5) bands.push([]);
+    }
+    row['技巧'] = Array.isArray(row['技巧'])
+      ? (row['技巧'] as unknown[]).map((technique) =>
+          isRecord(technique) ? normalizeTechnique(technique) : technique,
+        )
+      : [];
     const rowNotes = Array.isArray(row['音符']) ? (row['音符'] as Raw[]) : [];
     for (const note of rowNotes) {
       const noteDefaults: Raw = {
@@ -1969,18 +2179,5 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
       note['自动谱曲'] = normalizeNoteAuto(note['自动谱曲']);
     }
   }
-  project['正在编辑的行的索引'] = editingIndex;
-  const globalAudio = project['全局音频'];
-  if (isRecord(globalAudio) && '被人声滤波' in globalAudio) {
-    if (globalAudio['被人声滤波干湿比'] === undefined) {
-      globalAudio['被人声滤波干湿比'] = globalAudio['被人声滤波'] === true ? 1 : 0;
-    }
-    delete globalAudio['被人声滤波'];
-  }
-  normalizeArrangement(project);
-  normalizeBeatConfig(project);
-  normalizeTimbreList(project);
-  normalizeScoreConfig(project);
-
   return { success: warnings.length === 0, warnings };
 }

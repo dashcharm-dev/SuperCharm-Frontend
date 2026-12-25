@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     'すべて再生（選択なし）\n選択部分を再生（選択あり）\nCtrl Alt または Shift を押しながらで前回の再生範囲を繰り返す',
   'toolbar.play': '再生',
+  'toolbar.expandTitle': '再生時に楽譜を自動展開',
+  'toolbar.expand': '展開',
   'toolbar.exportTitle': '声楽曲をエクスポート',
   'toolbar.export': 'エクスポート',
   'toolbar.connectOfflineTitle': 'オフライン中、クリックで接続',
@@ -123,9 +125,10 @@ export default {
   'panel.exportHint': '先に .dsc をインポートし、「再生」を押して合成してください。',
   'panel.emptyLanes': 'プロジェクトに合成可能なボーカルトラックがありません',
   'action.downloadWav': 'WAVをダウンロード',
-  'welcome.title': '《スーパーチャーム》仮想歌手へようこそ',
+  'welcome.title': '《スーパーチャーム》へようこそ',
   'welcome.loading': 'Loading...',
+  'welcome.errorTitle': '読み込みエラー',
   'welcome.offline': 'バックエンドサービスに接続されていません',
   'welcome.confirm': '確定',
-  'welcome.footer': 'SuperCharm · 超市唱',
+  'welcome.copyright': '著作権所有 趙磊',
 } as const;

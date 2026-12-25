@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     'Play all (no selection)\nPlay selection (if selected)\nHold Ctrl Alt or Shift to repeat the last playback range',
   'toolbar.play': 'Play',
+  'toolbar.expandTitle': 'Automatically expand score during playback',
+  'toolbar.expand': 'Expand',
   'toolbar.exportTitle': 'Export vocal music',
   'toolbar.export': 'Export',
   'toolbar.connectOfflineTitle': 'Offline, click to connect',
@@ -124,9 +126,10 @@ export default {
   'panel.exportHint': 'Import a .dsc project and click “Play” to synthesize first.',
   'panel.emptyLanes': 'The project has no vocal lanes to synthesize',
   'action.downloadWav': 'Download WAV',
-  'welcome.title': 'Welcome to the SuperCharm virtual singer',
+  'welcome.title': 'Welcome to SuperCharm',
   'welcome.loading': 'Loading...',
+  'welcome.errorTitle': 'Load error',
   'welcome.offline': 'Backend service is not connected',
   'welcome.confirm': 'OK',
-  'welcome.footer': 'SuperCharm',
+  'welcome.copyright': 'Copyright Zhao Lei',
 } as const;

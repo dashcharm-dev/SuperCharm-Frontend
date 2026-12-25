@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     '播放全部（沒有選取）\n播放選取部分（有選取）\n按住 Ctrl Alt 或 Shift 重複上次的播放範圍',
   'toolbar.play': '播放',
+  'toolbar.expandTitle': '播放時，自動展開樂譜',
+  'toolbar.expand': '展開',
   'toolbar.exportTitle': '匯出聲樂曲',
   'toolbar.export': '匯出',
   'toolbar.connectOfflineTitle': '離線中，點擊連線',
@@ -123,9 +125,10 @@ export default {
   'panel.exportHint': '請先匯入 .dsc 並點擊「播放」完成合成。',
   'panel.emptyLanes': '專案裡沒有可合成的人聲軌道',
   'action.downloadWav': '下載 WAV',
-  'welcome.title': '歡迎使用《超市唱》虛擬歌手',
+  'welcome.title': '歡迎使用《超市唱》',
   'welcome.loading': 'Loading...',
+  'welcome.errorTitle': '載入錯誤',
   'welcome.offline': '未連接到後端服務',
   'welcome.confirm': '確定',
-  'welcome.footer': 'SuperCharm · 超市唱',
+  'welcome.copyright': '版權所有 趙磊',
 } as const;

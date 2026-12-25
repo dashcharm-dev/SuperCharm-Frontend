@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     '전체 재생(선택 없음)\n선택 부분 재생(선택 있음)\nCtrl Alt 또는 Shift를 누르면 마지막 재생 범위 반복',
   'toolbar.play': '재생',
+  'toolbar.expandTitle': '재생 시 악보 자동 펼치기',
+  'toolbar.expand': '펼치기',
   'toolbar.exportTitle': '성악곡(聲樂曲) 내보내기',
   'toolbar.export': '내보내기',
   'toolbar.connectOfflineTitle': '오프라인, 클릭하여 연결',
@@ -123,9 +125,10 @@ export default {
   'panel.exportHint': '먼저 .dsc를 가져오고 “재생”을 눌러 합성하세요.',
   'panel.emptyLanes': '프로젝트에 합성할 보컬 트랙이 없습니다',
   'action.downloadWav': 'WAV 다운로드',
-  'welcome.title': '《SuperCharm》 가상 가수에 오신 것을 환영합니다',
+  'welcome.title': '《SuperCharm》에 오신 것을 환영합니다',
   'welcome.loading': 'Loading...',
+  'welcome.errorTitle': '로드 오류',
   'welcome.offline': '백엔드 서비스에 연결되지 않았습니다',
   'welcome.confirm': '확인',
-  'welcome.footer': 'SuperCharm · 超市唱',
+  'welcome.copyright': '저작권 소유 趙磊',
 } as const;

@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     '播放全部（没有选中）\n播放选择部分（有选中）\n按住Ctrl Alt 或者 Shift 重复上次的播放范围',
   'toolbar.play': '播放',
+  'toolbar.expandTitle': '播放时，自动展开歌谱',
+  'toolbar.expand': '展开',
   'toolbar.exportTitle': '导出声乐曲',
   'toolbar.export': '导出',
   'toolbar.connectOfflineTitle': '离线中，点击连接',
@@ -123,9 +125,10 @@ export default {
   'panel.exportHint': '请先导入 .dsc 并点击“播放”完成合成。',
   'panel.emptyLanes': '工程里没有可合成的人声轨道',
   'action.downloadWav': '下载 WAV',
-  'welcome.title': '欢迎使用《超市唱》虚拟歌手',
+  'welcome.title': '欢迎使用《超市唱》',
   'welcome.loading': 'Loading...',
+  'welcome.errorTitle': '加载错误',
   'welcome.offline': '未连接到后端服务',
   'welcome.confirm': '确定',
-  'welcome.footer': 'SuperCharm · 超市唱',
+  'welcome.copyright': '版权所有 赵磊',
 } as const;

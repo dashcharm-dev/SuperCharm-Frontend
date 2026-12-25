@@ -61,7 +61,9 @@ const TECHNIQUE_ITEMS: { key: string; icon: string; labelKey: MessageKey }[] = [
 
 const panel = ref<PanelState | null>(null);
 const welcomeDismissed = ref(false);
-let welcomeTimer: number | undefined;
+const welcomeError = ref(false);
+const welcomeProgress = ref(0);
+const welcomeErrorMessage = ref('');
 const background = ref<string>(BACKGROUND_OPTIONS[0].value);
 const songTitle = ref('');
 const lyric = ref('');
@@ -83,28 +85,30 @@ const exportBlob = ref<Blob | null>(null);
 const exportName = ref('supercharm.wav');
 const synthInfo = ref('');
 
-const backgroundStyle = computed(() => {
-  const [modeName, file] = background.value.split('@');
-  if (modeName === 'stretch') {
-    return {
-      backgroundImage: `url(/_12/${file})`,
-      backgroundSize: '100% 100%',
-      backgroundRepeat: 'no-repeat',
-      backgroundAttachment: 'fixed',
-    };
-  }
-  return {
-    backgroundImage: `url(/_12/${file})`,
-    backgroundSize: 'contain',
-    backgroundRepeat: 'no-repeat',
-    backgroundPosition: 'center',
-    backgroundAttachment: 'fixed',
-  };
-});
-
 const overlayColor = computed(() =>
   background.value.startsWith('stretch@') ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.8)',
 );
+
+const showScore = computed(() => lyric.value.trim().length > 0 || plan.value !== null);
+
+const progressBarStyle = computed(() => {
+  const margin = 3;
+  const barWidth = 400;
+  const length = Math.trunc(((barWidth - margin) * welcomeProgress.value) / 100);
+  if (length < 20) {
+    const half = length / 2;
+    return {
+      left: { width: `${half}px` },
+      mid: { left: `${margin + half}px`, width: '1px' },
+      right: { left: `${margin + half + 1}px`, width: `${half}px` },
+    };
+  }
+  return {
+    left: { width: '10px' },
+    mid: { left: `${margin + 10}px`, width: `${length - 20}px` },
+    right: { left: `${margin + length - 10}px`, width: '10px' },
+  };
+});
 
 const noteRects = computed<NoteRect[]>(() => {
   if (!plan.value) return [];
@@ -131,6 +135,78 @@ const noteRects = computed<NoteRect[]>(() => {
   });
   return rects;
 });
+
+function applyBodyBackground() {
+  if (typeof document === 'undefined') return;
+  const [modeName, file] = background.value.split('@');
+  document.body.style.backgroundImage = `url(/_12/${file})`;
+  document.body.style.backgroundSize = modeName === 'stretch' ? '100% 100%' : 'contain';
+  document.body.style.backgroundRepeat = '';
+  document.body.style.backgroundPosition = '';
+}
+
+watch(background, applyBodyBackground, { immediate: true });
+
+watch(
+  welcomeDismissed,
+  (dismissed) => {
+    if (typeof document !== 'undefined') {
+      document.body.style.overflow = dismissed ? '' : 'hidden';
+    }
+  },
+  { immediate: true },
+);
+
+function wait(ms: number) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function runStartup() {
+  welcomeError.value = false;
+  welcomeErrorMessage.value = '';
+  welcomeProgress.value = 0;
+  const started = Date.now();
+  const ticker = window.setInterval(() => {
+    if (welcomeProgress.value < 90) welcomeProgress.value = Math.min(90, welcomeProgress.value + 2);
+  }, 25);
+  const [healthResult, phonemizerResult] = await Promise.allSettled([
+    requestHealth(),
+    loadPhonemizerData(),
+  ]);
+  window.clearInterval(ticker);
+  const elapsed = Date.now() - started;
+  if (elapsed < 700) await wait(700 - elapsed);
+  if (healthResult.status === 'fulfilled') {
+    backendStatus.value = healthResult.value.ok ? 'online' : 'offline';
+    backendDetail.value = healthResult.value.detail;
+  } else {
+    backendStatus.value = 'offline';
+    backendDetail.value =
+      healthResult.reason instanceof Error
+        ? healthResult.reason.message
+        : String(healthResult.reason);
+  }
+  if (backendStatus.value !== 'online') {
+    welcomeError.value = true;
+    welcomeErrorMessage.value = t('welcome.offline');
+    return;
+  }
+  if (phonemizerResult.status === 'rejected') {
+    welcomeError.value = true;
+    welcomeErrorMessage.value =
+      phonemizerResult.reason instanceof Error
+        ? phonemizerResult.reason.message
+        : String(phonemizerResult.reason);
+    return;
+  }
+  welcomeProgress.value = 100;
+  await wait(120);
+  welcomeDismissed.value = true;
+}
+
+function dismissWelcome() {
+  welcomeDismissed.value = true;
+}
 
 function openPanel(title: string, body = t('common.migrating')) {
   panel.value = { title, body };
@@ -244,22 +320,13 @@ async function checkBackend() {
   backendDetail.value = result.detail;
 }
 
-watch(backendStatus, (status) => {
-  if (status === 'online' && !welcomeDismissed.value) {
-    window.clearTimeout(welcomeTimer);
-    welcomeTimer = window.setTimeout(() => {
-      if (backendStatus.value === 'online') welcomeDismissed.value = true;
-    }, 350);
-  }
-});
-
 onMounted(() => {
-  void checkBackend();
+  void runStartup();
 });
 </script>
 
 <template>
-  <div class="legacy-shell" :style="backgroundStyle">
+  <div class="legacy-shell">
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
     <div class="toolbar-wrap">
@@ -301,9 +368,13 @@ onMounted(() => {
           </span>
         </span>
 
-        <span class="tool-item" :title="t('toolbar.playTitle')" @click="playAll">
+        <span class="tool-item play-item" :title="t('toolbar.playTitle')" @click="playAll">
           <img src="/_480.png" alt="" /><br />
           <span>{{ t('toolbar.play') }}</span>
+          <span class="expand-box" :title="t('toolbar.expandTitle')" @click.stop>
+            <span class="expand-label">{{ t('toolbar.expand') }}</span><br />
+            <input type="checkbox" />
+          </span>
         </span>
 
         <span class="tool-item" :title="t('toolbar.exportTitle')" @click="exportWav">
@@ -467,7 +538,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <div class="top-spacer"></div>
+    <div class="top-spacer"></div><br />
 
     <div class="song-title-wrap">
       <input
@@ -482,7 +553,7 @@ onMounted(() => {
     <br />
 
     <div class="lyrics-block">
-      <div class="section-label" @click="focusLyric">{{ t('editor.lyricLabel') }}</div>
+      <div class="section-label lyric-label" @click="focusLyric">{{ t('editor.lyricLabel') }}</div>
       <input
         ref="lyricInput"
         v-model="lyric"
@@ -506,90 +577,88 @@ onMounted(() => {
         <span class="clickable" @click="insertLyric(',')">{{ t('editor.insertRest') }}</span>
       </div>
       <div v-if="statusText" class="status-line">{{ statusText }}</div>
-      <br v-else /><br />
+      <br /><br />
 
-      <div class="score-head">
-        <span class="section-label">{{ t('editor.scoreLabel') }}</span>
-        <img
-          src="/_26.png"
-          class="icon-btn"
-          :title="t('editor.copyScore')"
-          alt=""
-          @click="placeholderAction('editor.copyScore')"
-        />&nbsp;
-        <img
-          src="/_265.png"
-          class="icon-btn"
-          :title="t('editor.pasteScore')"
-          alt=""
-          @click="placeholderAction('editor.pasteScore')"
-        />&nbsp;&nbsp;
-        <img
-          src="/_738.png"
-          class="icon-btn"
-          :title="t('editor.mark')"
-          alt=""
-          @click="placeholderAction('editor.mark')"
-        />&nbsp;
-        <img
-          src="/_288.png"
-          class="icon-btn flip-y"
-          :title="t('editor.rowComment')"
-          alt=""
-          @click="placeholderAction('editor.rowComment')"
-        />&nbsp;
-      </div>
-
-      <svg class="ruler-svg" viewBox="0 0 1000 40" xmlns="http://www.w3.org/2000/svg"></svg>
-      <span class="legend">
-        <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerWhole') }}&nbsp;</span><br />
-        <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerQuarter') }}&nbsp;</span>
-      </span>
-
-      <div class="score-area">
-        <svg class="score-svg" viewBox="0 0 1000 393" xmlns="http://www.w3.org/2000/svg">
-          <g v-for="rect in noteRects" :key="rect.key">
-            <rect
-              :x="rect.x"
-              :y="rect.y"
-              :width="rect.width"
-              :height="rect.height"
-              :fill="rect.fill"
-              fill-opacity="0.7"
-              stroke="#00000055"
-            />
-            <text v-if="rect.lyric" :x="rect.x + 2" :y="rect.y - 2" font-size="10" fill="#000">
-              {{ rect.lyric }}
-            </text>
-          </g>
-        </svg>
-        <div v-if="!plan" class="score-hint">
-          <div>{{ t('editor.brand') }} · {{ t('editor.editor') }}</div>
-          <div class="hint-small">{{ t('editor.importHint') }}</div>
+      <template v-if="showScore">
+        <div class="score-head">
+          <span class="section-label">{{ t('editor.scoreLabel') }}</span>
+          <img
+            src="/_26.png"
+            class="icon-btn"
+            :title="t('editor.copyScore')"
+            alt=""
+            @click="placeholderAction('editor.copyScore')"
+          />&nbsp;
+          <img
+            src="/_265.png"
+            class="icon-btn"
+            :title="t('editor.pasteScore')"
+            alt=""
+            @click="placeholderAction('editor.pasteScore')"
+          />&nbsp;&nbsp;
+          <img
+            src="/_738.png"
+            class="icon-btn"
+            :title="t('editor.mark')"
+            alt=""
+            @click="placeholderAction('editor.mark')"
+          />&nbsp;
+          <img
+            src="/_288.png"
+            class="icon-btn flip-y"
+            :title="t('editor.rowComment')"
+            alt=""
+            @click="placeholderAction('editor.rowComment')"
+          />&nbsp;
         </div>
-      </div>
 
-      <div class="technique-row">
-        <svg class="technique-svg" viewBox="0 0 1000 100" xmlns="http://www.w3.org/2000/svg"></svg>
-        <span class="tech-height-label">{{ t('editor.techniqueHeight') }}</span>
-      </div>
+        <svg class="ruler-svg" viewBox="0 0 1000 40" xmlns="http://www.w3.org/2000/svg"></svg>
+        <span class="legend">
+          <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerWhole') }}&nbsp;</span><br />
+          <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerQuarter') }}&nbsp;</span>
+        </span>
 
-      <div class="technique-toolbar">
-        <span class="tech-radio">
-          <img src="/_592.png" alt="" />
-          <input type="radio" name="technique_view" checked />
-          <span>{{ t('editor.showTechniques') }}</span>
-        </span>
-        <span class="tech-radio">
-          <img src="/_593.png" alt="" />
-          <input type="radio" name="technique_view" />
-          <span>{{ t('editor.showWaveform') }}</span>
-        </span>
-        <span v-for="tech in TECHNIQUE_ITEMS" :key="tech.key" class="technique-item">
-          <img :src="tech.icon" alt="" /><br />
-          <span>{{ t(tech.labelKey) }}</span>
-        </span>
-      </div>
+        <div class="score-area">
+          <svg class="score-svg" viewBox="0 0 1000 393" xmlns="http://www.w3.org/2000/svg">
+            <g v-for="rect in noteRects" :key="rect.key">
+              <rect
+                :x="rect.x"
+                :y="rect.y"
+                :width="rect.width"
+                :height="rect.height"
+                :fill="rect.fill"
+                fill-opacity="0.7"
+                stroke="#00000055"
+              />
+              <text v-if="rect.lyric" :x="rect.x + 2" :y="rect.y - 2" font-size="10" fill="#000">
+                {{ rect.lyric }}
+              </text>
+            </g>
+          </svg>
+        </div>
+
+        <div class="technique-row">
+          <svg class="technique-svg" viewBox="0 0 1000 100" xmlns="http://www.w3.org/2000/svg"></svg>
+          <span class="tech-height-label">{{ t('editor.techniqueHeight') }}</span>
+        </div>
+
+        <div class="technique-toolbar">
+          <span class="tech-radio">
+            <img src="/_592.png" alt="" />
+            <input type="radio" name="technique_view" checked />
+            <span>{{ t('editor.showTechniques') }}</span>
+          </span>
+          <span class="tech-radio">
+            <img src="/_593.png" alt="" />
+            <input type="radio" name="technique_view" />
+            <span>{{ t('editor.showWaveform') }}</span>
+          </span>
+          <span v-for="tech in TECHNIQUE_ITEMS" :key="tech.key" class="technique-item">
+            <img :src="tech.icon" alt="" /><br />
+            <span>{{ t(tech.labelKey) }}</span>
+          </span>
+        </div>
+      </template>
     </div>
 
     <div v-if="exportUrl" class="audio-bar">
@@ -598,37 +667,46 @@ onMounted(() => {
       <span class="audio-info">{{ synthInfo }}</span>
     </div>
 
-    <div v-if="!welcomeDismissed" class="welcome-backdrop">
-      <div class="welcome-card">
-        <div class="welcome-title">{{ t('welcome.title') }}</div>
-        <div v-if="backendStatus === 'offline'" class="welcome-offline">
-          {{ t('welcome.offline') }}
-        </div>
-        <div v-else class="welcome-loading">{{ t('welcome.loading') }}</div>
-        <button
-          v-if="backendStatus === 'offline'"
-          class="retro-button welcome-button"
-          @click="welcomeDismissed = true"
-        >
-          {{ t('welcome.confirm') }}
-        </button>
+    <div v-if="!welcomeDismissed" class="welcome-overlay">
+      <img
+        class="welcome-bg"
+        :src="welcomeError ? '/_12/_13_5.jpg' : '/_12/_13_3.jpg'"
+        alt=""
+      />
+      <div class="welcome-center">
+        <span class="welcome-card">
+          <div class="welcome-title">
+            {{ welcomeError ? t('welcome.errorTitle') : t('welcome.title') }}
+          </div>
+          <div v-if="!welcomeError" class="welcome-progress">
+            <div class="welcome-progress-bg"></div>
+            <img class="welcome-progress-left" src="/_269.png" :style="progressBarStyle.left" alt="" />
+            <img class="welcome-progress-mid" src="/_268.png" :style="progressBarStyle.mid" alt="" />
+            <img class="welcome-progress-right" src="/_270.png" :style="progressBarStyle.right" alt="" />
+          </div>
+          <div class="welcome-message">
+            {{ welcomeError ? welcomeErrorMessage : t('welcome.loading') }}
+          </div>
+          <input
+            v-if="welcomeError"
+            type="button"
+            :value="t('welcome.confirm')"
+            @click="dismissWelcome"
+          />
+        </span>
       </div>
-      <div class="welcome-footer">{{ t('welcome.footer') }}</div>
+      <div v-if="!welcomeError" class="welcome-copyright">{{ t('welcome.copyright') }}</div>
     </div>
 
-    <div v-if="panel" class="modal-mask" @click.self="closePanel">
-      <div class="modal-window">
-        <div class="modal-title">
-          <span>{{ panel.title }}</span>
-          <button class="modal-close" @click="closePanel">×</button>
-        </div>
-        <div class="modal-body">{{ panel.body }}</div>
+    <div v-if="panel" class="welcome-overlay message-overlay">
+      <img class="welcome-bg" src="/_12/_13_5.jpg" alt="" />
+      <div class="welcome-center">
+        <span class="welcome-card">
+          <div class="welcome-title">{{ panel.title }}</div>
+          <div class="welcome-message">{{ panel.body }}</div>
+          <input type="button" :value="t('welcome.confirm')" @click="closePanel" />
+        </span>
       </div>
-    </div>
-
-    <div class="status-corner">
-      SuperCharm-Frontend
-      <template v-if="openFileName"> · {{ openFileName }}</template>
     </div>
   </div>
 </template>
@@ -636,16 +714,17 @@ onMounted(() => {
 <style scoped>
 .legacy-shell {
   position: relative;
-  min-height: 100vh;
   width: 100%;
   box-sizing: border-box;
-  padding: 0 8px 170px;
-  background-color: #fff;
+  padding-bottom: 150px;
 }
 
 .background-dim {
   position: fixed;
-  inset: 0;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
   z-index: -2;
   pointer-events: none;
 }
@@ -658,25 +737,17 @@ onMounted(() => {
   text-align: right;
   z-index: 10000;
   pointer-events: none;
-  box-sizing: border-box;
-  padding: 2px 4px 0 4px;
 }
 
 .toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  align-items: flex-start;
-  gap: 4px 9px;
-  max-width: calc(100vw - 10px);
-  box-sizing: border-box;
+  display: inline-block;
+  white-space: nowrap;
   border-width: 2px;
   border-style: outset;
   border-radius: 10px;
   backdrop-filter: blur(10px);
-  padding: 4px 8px;
+  padding: 5px;
   pointer-events: auto;
-  background-color: rgba(255, 255, 255, 0.3);
   text-align: left;
 }
 
@@ -695,13 +766,32 @@ onMounted(() => {
   text-align: center;
   user-select: none;
   line-height: 1.25;
-  white-space: nowrap;
+}
+
+.toolbar > .tool-item {
+  margin-right: 6px;
 }
 
 .tool-item img {
   width: 32px;
   height: 32px;
-  vertical-align: middle;
+}
+
+.play-item {
+  position: relative;
+}
+
+.expand-box {
+  position: absolute;
+  left: 38px;
+  top: -8px;
+  text-align: center;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.expand-label {
+  font-size: smaller;
 }
 
 .download-wrap {
@@ -742,18 +832,14 @@ onMounted(() => {
   vertical-align: middle;
 }
 
-.mode-item {
-  vertical-align: top;
+.retro-select {
+  font-size: 13.3333px;
 }
 
 .mode-select {
-  width: 122px;
+  width: 170px;
   margin-top: 2px;
-}
-
-.retro-select {
-  font-size: 12px;
-  font-family: inherit;
+  font-size: 16px;
 }
 
 .auto-convert input {
@@ -783,7 +869,7 @@ onMounted(() => {
 
 .top-spacer {
   display: inline-block;
-  height: 66px;
+  height: 65px;
 }
 
 .song-title-wrap {
@@ -797,22 +883,25 @@ onMounted(() => {
   width: 100%;
   border: 0;
   background-color: rgb(0 0 0 / 0);
-  font-family: inherit;
 }
 
 .section-spacer {
-  height: 1px;
-}
-
-.lyrics-block {
-  padding: 0;
+  height: 0;
 }
 
 .section-label {
   font-weight: bold;
   font-size: large;
+}
+
+.lyric-label {
+  display: block;
   cursor: pointer;
+}
+
+.score-head .section-label {
   display: inline-block;
+  cursor: pointer;
 }
 
 .lyric-input {
@@ -821,7 +910,6 @@ onMounted(() => {
   font-size: large;
   border: 0;
   background-color: rgb(0 0 0 / 0);
-  font-family: inherit;
   box-sizing: border-box;
 }
 
@@ -882,23 +970,6 @@ onMounted(() => {
   background-color: rgb(0 0 255 / 0.03);
   vertical-align: top;
   display: block;
-}
-
-.score-hint {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  color: rgb(0 0 0 / 0.35);
-  font-size: 22px;
-  pointer-events: none;
-  gap: 6px;
-}
-
-.hint-small {
-  font-size: 14px;
 }
 
 .technique-row {
@@ -981,7 +1052,6 @@ onMounted(() => {
 }
 
 .retro-button {
-  font-family: inherit;
   font-size: 14px;
   padding: 2px 12px;
   border: 2px outset #d8d8d8;
@@ -993,127 +1063,110 @@ onMounted(() => {
   border-style: inset;
 }
 
-.welcome-backdrop {
+.welcome-overlay {
   position: fixed;
-  inset: 0;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
   z-index: 15000000;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  background: url('/_12/_13_3.jpg') center / 100% 100% no-repeat;
-  opacity: 1;
 }
 
-.welcome-backdrop::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background-color: rgba(255, 255, 255, 0.5);
+.message-overlay {
+  z-index: 20000000;
+}
+
+.welcome-bg {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  opacity: 0.6;
+}
+
+.welcome-center {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
 }
 
 .welcome-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
+  display: inline-block;
   border-style: outset;
-  border-width: 2px;
-  border-color: #d8d8d8;
   background-color: rgb(200 200 200 / 0.35);
+  border-width: 2px;
   padding: 40px;
-  min-width: 360px;
-  box-sizing: border-box;
 }
 
 .welcome-title {
   font-size: xx-large;
 }
 
-.welcome-loading {
-  font-size: xx-large;
+.welcome-progress {
+  display: inline-block;
+  position: relative;
+  width: 400px;
+  height: 30px;
 }
 
-.welcome-offline {
-  font-size: large;
-}
-
-.welcome-button {
-  font-size: 16px;
-  padding: 3px 18px;
-}
-
-.welcome-footer {
+.welcome-progress-bg {
   position: absolute;
-  right: 20px;
-  bottom: 10px;
-  font-size: 14px;
+  left: 0;
+  top: 0;
+  width: 400px;
+  height: 30px;
+  border-style: inset;
+  border-width: 2px;
+  box-sizing: border-box;
 }
 
-.modal-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 20000000;
-  background-color: rgb(0 0 0 / 0.25);
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.welcome-progress-left {
+  position: absolute;
+  left: 3px;
+  top: 4px;
+  height: 27px;
+  width: 10px;
 }
 
-.modal-window {
-  min-width: 360px;
-  max-width: 80vw;
-  background-color: rgb(230 230 230 / 0.96);
-  border: 2px outset #d8d8d8;
-  box-shadow: 2px 2px 8px rgb(0 0 0 / 0.35);
+.welcome-progress-mid {
+  position: absolute;
+  left: 13px;
+  top: 4px;
+  height: 27px;
+  width: 1px;
 }
 
-.modal-title {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 4px 8px;
-  background: linear-gradient(90deg, #0a246a, #a6caf0);
-  color: #fff;
-  font-weight: bold;
-  font-size: 14px;
+.welcome-progress-right {
+  position: absolute;
+  left: 23px;
+  top: 4px;
+  height: 27px;
+  width: 10px;
 }
 
-.modal-close {
-  cursor: pointer;
-  border: 1px outset #d8d8d8;
-  background: #d4d0c8;
-  color: #000;
-  width: 22px;
-  height: 20px;
-  line-height: 16px;
-  padding: 0;
-}
-
-.modal-body {
-  padding: 16px;
+.welcome-message {
+  font-size: xx-large;
   white-space: pre-wrap;
-  font-size: 14px;
 }
 
-.status-corner {
+.welcome-copyright {
   position: fixed;
-  left: 6px;
-  bottom: 4px;
-  font-size: 12px;
-  color: rgb(0 0 0 / 0.55);
-  z-index: 10000;
-  pointer-events: none;
+  left: 0;
+  bottom: 10px;
+  width: 100%;
+  text-align: right;
+  padding-right: 20px;
+  box-sizing: border-box;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1200px) {
   .toolbar {
-    max-width: calc(100vw - 10px);
-  }
-
-  .top-spacer {
-    height: 130px;
+    white-space: normal;
+    max-width: calc(100vw - 8px);
   }
 }
 </style>

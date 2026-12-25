@@ -165,6 +165,8 @@ export default {
   'status.second': '秒',
   'status.synthesizing': '合成中...',
   'status.synthesized': '已合成',
+  'status.autoComposeDone': '自动谱曲完成',
+  'status.autoComposeFailed': '自动谱曲失败',
   'status.sample': '采样',
   'panel.importTips': '导入提示',
   'panel.openFailed': '打开失败',

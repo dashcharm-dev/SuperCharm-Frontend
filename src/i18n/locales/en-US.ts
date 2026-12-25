@@ -166,6 +166,8 @@ export default {
   'status.second': 's',
   'status.synthesizing': 'Synthesizing...',
   'status.synthesized': 'Synthesized',
+  'status.autoComposeDone': 'Auto-compose complete',
+  'status.autoComposeFailed': 'Auto-compose failed',
   'status.sample': 'samples',
   'panel.importTips': 'Import notes',
   'panel.openFailed': 'Open failed',

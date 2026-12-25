@@ -165,6 +165,8 @@ export default {
   'status.second': '秒',
   'status.synthesizing': '合成中...',
   'status.synthesized': '合成完了',
+  'status.autoComposeDone': '自動作曲完了',
+  'status.autoComposeFailed': '自動作曲に失敗しました',
   'status.sample': 'サンプル',
   'panel.importTips': 'インポート通知',
   'panel.openFailed': '開けませんでした',

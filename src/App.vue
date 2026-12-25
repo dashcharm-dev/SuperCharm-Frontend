@@ -5,6 +5,7 @@ import type { Locale, MessageKey } from './i18n';
 import { requestHealth, requestMidiSynthesis, requestSynthesis } from './bridge/api';
 import { loadPhonemizerData } from './core/assets';
 import { interpretProject, parseDscText } from './core/dsc';
+import { autoComposeProject } from './core/autocompose';
 import {
   STAFF_HEIGHT,
   STAFF_MAX_PITCH,
@@ -2038,6 +2039,51 @@ function downloadWav() {
   link.remove();
 }
 
+function downloadProject() {
+  if (!projectDocument) return;
+  const rawName =
+    typeof projectDocument['文件名'] === 'string' && projectDocument['文件名']
+      ? projectDocument['文件名']
+      : typeof projectDocument['歌曲名称'] === 'string' && projectDocument['歌曲名称']
+        ? projectDocument['歌曲名称']
+        : 'project';
+  const fileName = rawName.replace(/[\\/:*?"<>|]+/g, '_');
+  const withExt = fileName.toLowerCase().endsWith('.dsc') ? fileName : `${fileName}.dsc`;
+  const blob = new Blob([`\uFEFF${JSON.stringify(projectDocument, null, 1)}`], {
+    type: 'application/json',
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = withExt;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function runAutoCompose() {
+  if (!projectDocument) return;
+  if (busy.value || converting.value) return;
+  stopPlayback();
+  const outcome = autoComposeProject(projectDocument);
+  const rowDoc = buildRowViews(projectDocument);
+  rows.value = rowDoc.rows;
+  const editIndex = Number(projectDocument['正在编辑的行的索引']);
+  if (Number.isInteger(editIndex) && editIndex >= 0 && editIndex < rows.value.length) {
+    activeRowIndex.value = editIndex;
+  } else if (activeRowIndex.value >= rows.value.length) {
+    activeRowIndex.value = Math.max(0, rows.value.length - 1);
+  }
+  if (phonemizerData) {
+    plan.value = interpretProject(projectDocument, phonemizerData);
+  }
+  clearExport();
+  statusText.value = outcome.success
+    ? t('status.autoComposeDone')
+    : t('status.autoComposeFailed');
+}
+
 async function exportWav() {
   if (!plan.value) {
     openPanel(t('panel.export'), t('panel.exportHint'));
@@ -2106,7 +2152,7 @@ onMounted(() => {
             <span class="download-row" @click="placeholderAction('toolbar.downloadUfdata')">
               <img src="/_286.png" alt="" /><span>{{ t('toolbar.downloadUfdata') }}</span>
             </span>
-            <span class="download-row" @click="placeholderAction('toolbar.downloadProject')">
+            <span class="download-row" @click="downloadProject">
               <img src="/_294.png" alt="" /><span>{{ t('toolbar.downloadProject') }}</span>
             </span>
             <span class="download-row" @click="placeholderAction('toolbar.downloadFilter')">
@@ -2199,7 +2245,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.autoComposeTitle')"
-          @click="placeholderAction('toolbar.autoCompose')"
+          @click="runAutoCompose"
         >
           <img src="/_335.png" alt="" /><br />
           <span>{{ t('toolbar.autoCompose') }}</span>

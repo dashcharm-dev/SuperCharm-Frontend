@@ -165,6 +165,8 @@ export default {
   'status.second': '초',
   'status.synthesizing': '합성 중...',
   'status.synthesized': '합성 완료',
+  'status.autoComposeDone': '자동 작곡 완료',
+  'status.autoComposeFailed': '자동 작곡 실패',
   'status.sample': '샘플',
   'panel.importTips': '가져오기 알림',
   'panel.openFailed': '열기 실패',

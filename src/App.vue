@@ -6,6 +6,7 @@ import { requestHealth, requestMidiSynthesis, requestSynthesis } from './bridge/
 import { loadPhonemizerData } from './core/assets';
 import { interpretProject, parseDscText } from './core/dsc';
 import { autoComposeProject } from './core/autocompose';
+import { applyLyricToRow, createBlankProject, createBlankRow } from './core/lyrics';
 import {
   STAFF_HEIGHT,
   STAFF_MAX_PITCH,
@@ -1530,6 +1531,98 @@ function focusLyric() {
   lyricInput.value?.focus();
 }
 
+let lyricEditOrigin: { text: string; language: string; rowIndex: number } | null = null;
+
+function currentRawRow(): Record<string, unknown> | null {
+  if (!projectDocument) return null;
+  const rawRows = projectDocument['声乐曲'];
+  if (!Array.isArray(rawRows)) return null;
+  if (rows.value.length === 0 || activeRowIndex.value < 0) return null;
+  const row = rows.value[activeRowIndex.value];
+  if (!row) return null;
+  const raw = rawRows[row.index];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return raw as Record<string, unknown>;
+}
+
+function onLyricFocus() {
+  editingLyric.value = true;
+  const raw = currentRawRow();
+  if (raw && typeof raw['语种'] === 'string' && raw['语种']) language.value = raw['语种'];
+  if (rows.value.length > 0 && activeRowIndex.value >= 0 && activeRow.value) {
+    lyricEditOrigin = {
+      text: activeRow.value.summary,
+      language: language.value,
+      rowIndex: activeRow.value.index,
+    };
+  } else {
+    lyricEditOrigin = null;
+  }
+}
+
+function onLyricKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Enter' && event.key !== 'Escape') return;
+  event.preventDefault();
+  editingLyric.value = false;
+  lyricInput.value?.blur();
+}
+
+function onLyricBlur() {
+  editingLyric.value = false;
+  const origin = lyricEditOrigin;
+  lyricEditOrigin = null;
+  if (
+    origin &&
+    activeRow.value &&
+    activeRow.value.index === origin.rowIndex &&
+    activeRow.value.summary === origin.text &&
+    language.value === origin.language
+  ) {
+    return;
+  }
+  commitLyricInput();
+}
+
+function commitLyricInput() {
+  const hasActive = rows.value.length > 0 && activeRowIndex.value >= 0 && !!activeRow.value;
+  const text = hasActive ? activeRow.value?.summary ?? '' : lyric.value;
+  const lang = language.value || 'chinese';
+  if (!projectDocument) {
+    projectDocument = createBlankProject({ language: lang, title: songTitle.value, now: Date.now() });
+  }
+  if (!Array.isArray(projectDocument['声乐曲'])) projectDocument['声乐曲'] = [];
+  const rawRows = projectDocument['声乐曲'] as unknown[];
+  let rawIndex = -1;
+  if (hasActive && activeRow.value) {
+    rawIndex = activeRow.value.index;
+  } else if (rawRows.length === 0) {
+    rawRows.push(createBlankRow(lang, true, Date.now()));
+    rawIndex = 0;
+  } else if (rows.value.length === 0) {
+    rawIndex = 0;
+  }
+  if (rawIndex < 0 || rawIndex >= rawRows.length) {
+    rawRows.push(createBlankRow(lang, rawRows.length === 0, Date.now()));
+    rawIndex = rawRows.length - 1;
+  }
+  let rawRow = rawRows[rawIndex];
+  if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) {
+    rawRow = createBlankRow(lang, rawRows.length === 1, Date.now());
+    rawRows[rawIndex] = rawRow;
+  }
+  const target = rawRow as Record<string, unknown>;
+  applyLyricToRow(target, text, lang, phonemizerData);
+  target['最后编辑时间'] = Date.now();
+  projectDocument['正在编辑的行的索引'] = rawIndex;
+  const rowDoc = buildRowViews(projectDocument);
+  rows.value = rowDoc.rows;
+  const viewIndex = rowDoc.rows.findIndex((row) => row.index === rawIndex);
+  activeRowIndex.value = viewIndex >= 0 ? viewIndex : 0;
+  lyric.value = rowDoc.rows[0]?.summary ?? '';
+  if (phonemizerData) plan.value = interpretProject(projectDocument, phonemizerData);
+  clearExport();
+}
+
 function insertLyric(text: string) {
   activeRowLyric.value += text;
   focusLyric();
@@ -2420,9 +2513,10 @@ onMounted(() => {
         v-model="activeRowLyric"
         class="lyric-input"
         :placeholder="t('editor.lyricPlaceholder')"
-        @focus="editingLyric = true"
-        @keydown.enter="editingLyric = false"
-        @keydown.esc="editingLyric = false"
+        @focus="onLyricFocus"
+        @keydown.enter.prevent="onLyricKeydown"
+        @keydown.esc.prevent="onLyricKeydown"
+        @blur="onLyricBlur"
       />
       <div v-show="editingLyric" class="lyric-extra">
         <span>{{ t('editor.lyricLanguage') }}</span>

@@ -165,7 +165,7 @@ const DEFAULT_POTENTIALS: PotentialCurveConfig[] = [
   },
 ];
 
-const ROW_AUTO_DEFAULTS = {
+export const ROW_AUTO_DEFAULTS = {
   自然段开始: false,
   高潮开始: false,
   句子对开始: false,
@@ -194,7 +194,7 @@ const ROW_AUTO_DEFAULTS = {
   滑音方式: '',
 };
 
-const NOTE_AUTO_DEFAULTS = {
+export const NOTE_AUTO_DEFAULTS = {
   节拍结束: false,
   节拍方式: '',
   '音节在眼睛曲线的的时间点': 0,

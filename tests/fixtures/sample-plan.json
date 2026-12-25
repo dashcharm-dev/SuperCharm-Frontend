@@ -16,7 +16,7 @@
           "transition_right_seconds": 0.09375,
           "attack_seconds": 0.09375,
           "release_seconds": 0.09375,
-          "put_clear_in_previous_note": true,
+          "put_clear_in_previous_note": false,
           "coda_stage": false
         },
         {
@@ -127,13 +127,13 @@
       "techniques": [
         {
           "type": "trill",
-          "start": 0.1,
-          "end": 0.6,
+          "start": 0.05,
+          "end": 0.3,
           "peak": 0.5,
           "rate": 5.5,
           "phase": 0.25,
           "sharp": 1.0,
-          "peak_at": 0.3,
+          "peak_at": 0.15,
           "increase": true,
           "sine_ratio": 0.2
         }

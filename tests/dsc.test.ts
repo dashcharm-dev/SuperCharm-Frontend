@@ -44,6 +44,24 @@ describe('dsc standard-request conversion', () => {
     expect(plan.requests).toEqual(golden.requests);
   });
 
+  it('converts technique times from beats to absolute seconds and keeps row-start clear local', () => {
+    const data = loadData();
+    const projectText = fs.readFileSync(
+      path.join(ROOT, 'tests/fixtures/sample-project.json'),
+      'utf8',
+    );
+    const plan = interpretProject(parseDscText(projectText), data);
+    const request = plan.requests[0];
+    expect(request.notes[0].put_clear_in_previous_note).toBe(false);
+    expect(request.notes[1].put_clear_in_previous_note).toBe(true);
+    expect(request.techniques[0]).toMatchObject({
+      type: 'trill',
+      start: 0.05,
+      end: 0.3,
+      peak_at: 0.15,
+    });
+  });
+
   it('rejects projects without 声乐曲', () => {
     const data = loadData();
     expect(() => interpretProject({}, data)).toThrow('missing 声乐曲 array');

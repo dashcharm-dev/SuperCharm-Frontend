@@ -42,7 +42,13 @@ export interface RowTechniqueView {
   end: number;
   peakAt: number;
   peak: number;
+  sharp: number;
   increase: boolean;
+  rate: number;
+  phase: number;
+  sineRatio: number;
+  echoDelay: number;
+  echoDuration: number;
 }
 
 export interface RowView {
@@ -101,6 +107,14 @@ export function pitchToStaffYFloat(pitch: number): number {
   return STAFF_TOP_OFFSET + (Math.max(topRow, Math.min(bottomRow, row)) - topRow) * STAFF_ROW_HEIGHT;
 }
 
+export function maskPureMusicText(text: string): string {
+  let masked = '';
+  for (const ch of text) {
+    masked += /[\p{P}\p{S}]/u.test(ch) ? ch : 'X';
+  }
+  return masked;
+}
+
 export function noteDisplayText(note: Dict): string {
   const syllable = isDict(note['音节发音']) ? note['音节发音'] : {};
   for (const value of [
@@ -155,7 +169,8 @@ export function buildRowViews(project: Dict): RowDocument {
       if (!isDict(note)) continue;
       const durationBeats = Math.max(0, num(note['时长']));
       const syllable = isDict(note['音节发音']) ? note['音节发音'] : {};
-      const display = noteDisplayText(note);
+      const rawDisplay = noteDisplayText(note);
+      const display = pureMusic ? maskPureMusicText(rawDisplay) : rawDisplay;
       const summaryStart = summary.length;
       summary += display;
       const summaryEnd = summary.length;
@@ -196,7 +211,13 @@ export function buildRowViews(project: Dict): RowDocument {
           end: num(technique['结束']),
           peakAt: num(peakAt),
           peak: num(technique['峰值']),
+          sharp: num(technique['峰尖锐'], 1),
           increase: truthy(increase),
+          rate: num(technique['颤音速度']),
+          phase: num(technique['颤音相位']),
+          sineRatio: Math.max(0, Math.min(1, num(technique['颤音正弦比例'], 1))),
+          echoDelay: num(technique['回音延迟']),
+          echoDuration: num(technique['回音持续']),
         });
       }
     }

@@ -394,7 +394,7 @@ function rowNotes(
       transition_right_seconds: Math.max(0, num(note['右侧过度时长'])),
       attack_seconds: Math.max(0, num(note['左侧吐字建立耗时'], DEFAULT_EDGE_SECONDS)),
       release_seconds: Math.max(0, num(note['右侧吐字消失耗时'], DEFAULT_EDGE_SECONDS)),
-      put_clear_in_previous_note: putClear,
+      put_clear_in_previous_note: putClear && notesOut.length > 0,
       coda_stage: Boolean(textOrEmpty(syllable['右核心辅音'])),
     };
     const earlyEndSeconds = Math.max(0, num(note['右侧吐字提前结束']));
@@ -449,6 +449,7 @@ function rowNotes(
 function rowTechniques(
   rowStartSeconds: number,
   row: Dict,
+  beatSeconds: number,
 ): TechniqueEvent[] {
   const out: TechniqueEvent[] = [];
   const techniques = row['技巧'];
@@ -459,17 +460,17 @@ function rowTechniques(
     if (!kind) continue;
     let increase = technique['频率增加'];
     if (increase === null || increase === undefined) increase = technique['强度增加'];
-    let peakSeconds = technique['峰的时间'];
-    if (peakSeconds === null || peakSeconds === undefined) peakSeconds = technique['开始'];
+    let peakBeats = technique['峰的时间'];
+    if (peakBeats === null || peakBeats === undefined) peakBeats = technique['开始'];
     out.push({
       type: kind,
-      start: rowStartSeconds + num(technique['开始']),
-      end: rowStartSeconds + num(technique['结束']),
+      start: rowStartSeconds + num(technique['开始']) * beatSeconds,
+      end: rowStartSeconds + num(technique['结束']) * beatSeconds,
       peak: num(technique['峰值']),
       rate: num(technique['颤音速度']),
       phase: num(technique['颤音相位']),
       sharp: num(technique['峰尖锐']),
-      peak_at: rowStartSeconds + num(peakSeconds),
+      peak_at: rowStartSeconds + num(peakBeats) * beatSeconds,
       increase: truthy(increase),
       sine_ratio: Math.max(0, Math.min(1, num(technique['颤音正弦比例']))),
     });
@@ -640,7 +641,7 @@ export function interpretProject(
     const startSeconds = info.startSamples / SAMPLE_RATE;
     const rowResult = rowNotes(info.index, startSeconds, row, info.beatSeconds, frontendData);
     if (rowResult.notes.length === 0) continue;
-    const techniques = rowTechniques(startSeconds, row);
+    const techniques = rowTechniques(startSeconds, row, info.beatSeconds);
     const rowEndSeconds = startSeconds + info.rowSamples / SAMPLE_RATE;
     let lane = lanes.find(
       (candidate) =>

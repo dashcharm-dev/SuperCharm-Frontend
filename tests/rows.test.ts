@@ -34,6 +34,29 @@ describe('rows view model', () => {
     expect(STAFF_HEIGHT).toBe(393);
   });
 
+  it('masks pure music lyrics with X while keeping punctuation', () => {
+    const project = parseDscText(
+      JSON.stringify({
+        声乐曲: [
+          {
+            每分钟拍数: 120,
+            纯音乐: true,
+            乐器: ['MidiInstrument✾defalult✾0'],
+            音符: [
+              { 音高: 60, 时长: 1, 音节发音: { 休止符: false, 音符显示: '存' } },
+              { 音高: 60, 时长: 1, 音节发音: { 休止符: false, 音符显示: '款' } },
+              { 音高: 60, 时长: 1, 音节发音: { 休止符: false, 音符显示: '，' } },
+              { 音高: 60, 时长: 1, 音节发音: { 休止符: false, 音符显示: '。' } },
+            ],
+          },
+        ],
+      }),
+    );
+    const row = buildRowViews(project).rows[0];
+    expect(row.summary).toBe('XX，。');
+    expect(row.notes.map((note) => note.display)).toEqual(['X', 'X', '，', '。']);
+  });
+
   it('advances karaoke progress across notes', () => {
     const project = parseDscText(JSON.stringify(sampleProject));
     const row = buildRowViews(project).rows[0];

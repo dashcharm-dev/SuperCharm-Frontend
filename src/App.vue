@@ -14,10 +14,10 @@ import {
   pitchToStaffY,
   pitchToStaffYFloat,
 } from './core/rows';
-import type { RowView } from './core/rows';
+import type { RowTechniqueView, RowView } from './core/rows';
 import { mixInstrumentRow } from './core/midi';
 import { decodeWavPcm16, encodeWavPcm16, mixPcm16 } from './core/wav';
-import type { InstrumentRowPlan, SynthesisPlan } from './core/types';
+import type { InstrumentRowPlan, PhonemizerData, SynthesisPlan } from './core/types';
 
 interface PanelState {
   title: string;
@@ -37,6 +37,28 @@ interface StaffLine {
   pitch: number;
   y: number;
   stroke: string;
+}
+
+interface TechniqueCurve {
+  key: string;
+  d: string;
+  fill: string;
+  stroke: string;
+}
+
+interface TechniqueHandle {
+  key: string;
+  cx: number;
+  cy: number;
+}
+
+interface TechniqueControl {
+  key: string;
+  x: number;
+  y: number;
+  color: string;
+  cols: number;
+  rows: number;
 }
 
 interface StaffNote {
@@ -109,13 +131,6 @@ const ROW_COLORS = [
   'rgb(155, 80, 185)',
   'rgb(190, 115, 25)',
 ];
-const TECHNIQUE_COLORS: Record<string, string> = {
-  frequency: 'rgba(0, 120, 200, 0.45)',
-  amplitude: 'rgba(200, 80, 40, 0.45)',
-  trill: 'rgba(140, 60, 190, 0.45)',
-  echo: 'rgba(40, 150, 90, 0.45)',
-  overdrive: 'rgba(180, 120, 20, 0.45)',
-};
 
 function buildPianoKeys(): PianoKey[] {
   const whitePitches: number[] = [];
@@ -151,6 +166,9 @@ const fileAuthor = ref('');
 const fileOrganization = ref('');
 const fileDescription = ref('');
 let projectDocument: Record<string, unknown> | null = null;
+let phonemizerData: PhonemizerData | null = null;
+const instrumentSoloSamples = new Map<number, Float64Array>();
+const staffSvgRef = ref<SVGSVGElement | null>(null);
 const lyric = ref('');
 const language = ref('chinese');
 const editingLyric = ref(false);
@@ -378,43 +396,246 @@ const techniqueGuidePaths = computed<string[]>(() => {
   return paths;
 });
 
-const techniqueEventPaths = computed<{ d: string; stroke: string }[]>(() => {
+const TECHNIQUE_RGB: Record<string, string> = {
+  amplitude: '0 128 0',
+  frequency: '0 0 255',
+  trill: '50 50 255',
+  bubble: '100 0 100',
+  echo: '200 150 0',
+  overdrive: '0 100 0',
+};
+const TIMBRE_SWITCH_RGB = ['170 0 170', '255 0 0', '200 100 0', '90 170 0'];
+
+function rgbAlpha(rgb: string, alpha: number): string {
+  return `rgba(${rgb.replace(/ /g, ',')}, ${alpha})`;
+}
+
+function techniqueDome(event: RowTechniqueView, beat: number): number {
+  if (beat <= event.start || beat >= event.end) return 0;
+  let angle: number;
+  if (beat <= event.peakAt) {
+    const span = event.peakAt - event.start;
+    angle = Math.abs(span) < 1e-12 ? 0 : (-Math.PI * (event.peakAt - beat)) / span;
+  } else {
+    const span = event.end - event.peakAt;
+    angle = Math.abs(span) < 1e-12 ? 0 : (Math.PI * (beat - event.peakAt)) / span;
+  }
+  const value = Math.pow(Math.max(0, (1 + Math.cos(angle)) * 0.5), event.sharp);
+  return value * event.peak;
+}
+
+function techniqueY(value: number, height: number): number {
+  return height / 2 - ((height - 10) * value) / 2;
+}
+
+function techniqueColor(event: RowTechniqueView): string {
+  if (event.type.startsWith('timbre_switch_')) {
+    const index = Number(event.type.slice('timbre_switch_'.length));
+    return TIMBRE_SWITCH_RGB[index - 1] ?? '120 120 120';
+  }
+  return TECHNIQUE_RGB[event.type] ?? '100 100 100';
+}
+
+const techniqueEventPaths = computed<TechniqueCurve[]>(() => {
   const row = activeRow.value;
   if (!row || techniqueView.value === 'waveform') return [];
-  const onlyType = TECHNIQUE_ITEMS.some((item) => item.key === techniqueView.value)
-    ? techniqueView.value
-    : null;
   const height = techniqueHeight.value;
-  const mid = height / 2;
-  const out: { d: string; stroke: string }[] = [];
-  for (const event of row.techniques) {
+  const focusedAll = techniqueView.value === 'techniques';
+  const out: TechniqueCurve[] = [];
+  for (const [index, event] of row.techniques.entries()) {
     if (!(event.end > event.start)) continue;
-    if (onlyType && event.type !== onlyType) continue;
-    const x1 = (event.start / row.beatSeconds) * PX_PER_BEAT;
-    const x2 = (event.end / row.beatSeconds) * PX_PER_BEAT;
-    const xp = (event.peakAt / row.beatSeconds) * PX_PER_BEAT;
-    const amp = mid * 0.9 * Math.max(0.05, Math.min(1, event.peak || 0.5));
-    const steps = Math.max(8, Math.min(60, Math.round((x2 - x1) / 4)));
-    const pts: [number, number][] = [];
-    if (event.type === 'trill') {
-      for (let i = 0; i <= steps; i += 1) {
-        const t = i / steps;
-        const env = Math.sin(Math.PI * t);
-        pts.push([x1 + (x2 - x1) * t, mid - amp * env * Math.sin(t * Math.PI * 8)]);
+    const focused = focusedAll || techniqueView.value === event.type;
+    const rgb = techniqueColor(event);
+    const xStart = Math.floor(event.start * PX_PER_BEAT);
+    const xEnd = Math.ceil(event.end * PX_PER_BEAT) + 1;
+    const samplePath = (valueAt: (beat: number) => number): string => {
+      const points: string[] = [];
+      for (let x = xStart; x <= xEnd; x += 1) {
+        const beat = x / PX_PER_BEAT;
+        points.push(`${x},${techniqueY(valueAt(beat), height).toFixed(2)}`);
       }
-    } else {
-      const center = Math.max(0, Math.min(1, (xp - x1) / Math.max(1, x2 - x1)));
-      const distance = Math.max(center, 1 - center, 0.15);
-      for (let i = 0; i <= steps; i += 1) {
-        const t = i / steps;
-        const env = Math.max(0, 1 - Math.abs(t - center) / distance);
-        pts.push([x1 + (x2 - x1) * t, mid - amp * env]);
-      }
-    }
-    if (pts.length) {
+      return points.length > 0 ? `M${points.join('L')}` : '';
+    };
+    if (event.type === 'amplitude' || event.type === 'frequency') {
+      const sign = event.increase ? 1 : -1;
+      const d = samplePath((beat) => sign * techniqueDome(event, beat));
+      if (!d) continue;
       out.push({
-        d: polylinePath(pts),
-        stroke: TECHNIQUE_COLORS[event.type] ?? 'rgba(90,90,90,0.35)',
+        key: `ev-${index}`,
+        d,
+        fill: rgbAlpha(rgb, focused ? 0.05 : 0.01),
+        stroke: rgbAlpha(rgb, focused ? 1 : 0.07),
+      });
+    } else if (event.type.startsWith('timbre_switch_')) {
+      const d = samplePath((beat) => techniqueDome(event, beat));
+      if (!d) continue;
+      out.push({
+        key: `ev-${index}`,
+        d,
+        fill: rgbAlpha(rgb, focused ? 0.05 : 0.01),
+        stroke: rgbAlpha(rgb, focused ? 1 : 0.07),
+      });
+    } else if (event.type === 'trill') {
+      const envUp = samplePath((beat) => techniqueDome(event, beat));
+      const envDown = samplePath((beat) => -techniqueDome(event, beat));
+      const main = samplePath((beat) => {
+        const dome = techniqueDome(event, beat);
+        const localSeconds = (beat - event.start) * row.beatSeconds;
+        const phase = event.rate * localSeconds * 8.8 + event.phase;
+        const sine = Math.sin(2 * Math.PI * phase);
+        let wobble = sine;
+        if (event.sineRatio < 1) {
+          const hash = Math.sin((beat - event.start) * 12345.6789 + event.phase * 97.1) * 43758.5453;
+          const unit = (hash - Math.floor(hash)) * 2 - 1;
+          wobble = event.sineRatio * sine + (1 - event.sineRatio) * unit;
+        }
+        return dome * wobble;
+      });
+      if (envUp) {
+        out.push({
+          key: `ev-${index}-up`,
+          d: envUp,
+          fill: 'none',
+          stroke: rgbAlpha(rgb, focused ? 0.5 : 0.0625),
+        });
+      }
+      if (envDown) {
+        out.push({
+          key: `ev-${index}-down`,
+          d: envDown,
+          fill: 'none',
+          stroke: rgbAlpha(rgb, focused ? 0.5 : 0.0625),
+        });
+      }
+      if (main) {
+        out.push({
+          key: `ev-${index}`,
+          d: main,
+          fill: 'none',
+          stroke: rgbAlpha(rgb, focused ? 1 : 0.125),
+        });
+      }
+    } else if (event.type === 'echo') {
+      const d = samplePath((beat) => techniqueDome(event, beat));
+      if (!d) continue;
+      out.push({
+        key: `ev-${index}`,
+        d,
+        fill: rgbAlpha('200 150 0', focused ? 0.05 : 0.025),
+        stroke: rgbAlpha('200 150 0', focused ? 1 : 0.5),
+      });
+    } else if (event.type === 'overdrive') {
+      const up = samplePath((beat) => 1 - techniqueDome(event, beat));
+      const down = samplePath((beat) => -(1 - techniqueDome(event, beat)));
+      const stroke = rgbAlpha(rgb, focused ? 0.5 : 0.0625);
+      if (up) out.push({ key: `ev-${index}-up`, d: up, fill: 'none', stroke });
+      if (down) out.push({ key: `ev-${index}-down`, d: down, fill: 'none', stroke });
+    } else if (event.type === 'bubble') {
+      const d = samplePath((beat) => techniqueDome(event, beat));
+      if (!d) continue;
+      out.push({
+        key: `ev-${index}`,
+        d,
+        fill: rgbAlpha(rgb, focused ? 0.05 : 0.01),
+        stroke: rgbAlpha(rgb, focused ? 1 : 0.07),
+      });
+    }
+  }
+  return out;
+});
+
+const techniqueHandles = computed<TechniqueHandle[]>(() => {
+  const row = activeRow.value;
+  if (!row || techniqueView.value === 'waveform') return [];
+  const height = techniqueHeight.value;
+  const focusedAll = techniqueView.value === 'techniques';
+  const out: TechniqueHandle[] = [];
+  for (const [index, event] of row.techniques.entries()) {
+    if (!(event.end > event.start)) continue;
+    const focused = focusedAll || techniqueView.value === event.type;
+    if (!focused) continue;
+    const x0 = event.start * PX_PER_BEAT;
+    const x1 = event.end * PX_PER_BEAT;
+    const xp = event.peakAt * PX_PER_BEAT;
+    const y0 = techniqueY(0, height);
+    out.push(
+      { key: `h-${index}-start`, cx: x0, cy: y0 },
+      { key: `h-${index}-end`, cx: x1, cy: y0 },
+    );
+    if (event.type === 'trill' || event.type === 'bubble') {
+      out.push(
+        { key: `h-${index}-peak`, cx: xp, cy: techniqueY(event.peak, height) },
+        { key: `h-${index}-neg`, cx: xp, cy: techniqueY(-event.peak, height) },
+      );
+    } else if (event.type === 'overdrive') {
+      const value = 1 - event.peak;
+      out.push(
+        { key: `h-${index}-peak`, cx: xp, cy: techniqueY(value, height) },
+        { key: `h-${index}-neg`, cx: xp, cy: techniqueY(-value, height) },
+      );
+    } else {
+      let sign = 1;
+      if (event.type === 'amplitude' || event.type === 'frequency') {
+        sign = event.increase ? 1 : -1;
+      }
+      out.push({ key: `h-${index}-peak`, cx: xp, cy: techniqueY(sign * event.peak, height) });
+    }
+  }
+  return out;
+});
+
+const TECHNIQUE_CONTROL_COLORS = [
+  '0 100 0',
+  '0 0 255',
+  '200 100 0',
+  '200 0 200',
+  '0 100 100',
+  '50 100 0',
+];
+
+const techniqueControls = computed<TechniqueControl[]>(() => {
+  const row = activeRow.value;
+  if (!row || techniqueView.value === 'waveform') return [];
+  const height = techniqueHeight.value;
+  const focusedAll = techniqueView.value === 'techniques';
+  const out: TechniqueControl[] = [];
+  for (const [index, event] of row.techniques.entries()) {
+    if (!(event.end > event.start)) continue;
+    const focused = focusedAll || techniqueView.value === event.type;
+    if (!focused) continue;
+    const centerX = ((event.start + event.end) / 2) * PX_PER_BEAT;
+    const baseY = techniqueY(0, height);
+    let count = 2;
+    if (event.type === 'trill') count = 6;
+    else if (event.type === 'echo' || event.type === 'overdrive') count = 4;
+    for (let k = 0; k < count; k += 1) {
+      let cols = 2;
+      let rows = 1;
+      let col = k % 2;
+      let rowIndex = 0;
+      if (count > 4) {
+        cols = 3;
+        rows = 2;
+        if (k === 2) {
+          col = 2;
+          rowIndex = 1;
+        } else {
+          col = k % 3;
+          rowIndex = Math.floor(k / 3);
+        }
+      } else if (count > 2) {
+        cols = 2;
+        rows = 2;
+        col = k % 2;
+        rowIndex = Math.floor(k / 2);
+      }
+      out.push({
+        key: `c-${index}-${k}`,
+        x: centerX + (col - (cols - 1) / 2) * 18,
+        y: baseY + (rowIndex - (rows - 1) / 2) * 18,
+        color: TECHNIQUE_CONTROL_COLORS[k] ?? '100 100 100',
+        cols,
+        rows,
       });
     }
   }
@@ -427,6 +648,98 @@ const techThumbTop = computed(() => {
   const frac = Math.max(0, Math.min(1, (techniqueHeight.value - min) / (max - min)));
   return Math.round((1 - frac) * (115 - 34));
 });
+
+function staffYToPitch(y: number): number {
+  let best = STAFF_BOTTOM_PITCH;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let pitch = STAFF_BOTTOM_PITCH; pitch <= STAFF_TOP_PITCH; pitch += 1) {
+    const distance = Math.abs(pitchToStaffYFloat(pitch) - y);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = pitch;
+    }
+  }
+  return best;
+}
+
+function relayoutRowNoteTimes(row: RowView) {
+  let cursor = 0;
+  for (const note of row.notes) {
+    note.startBeats = cursor;
+    note.endBeats = cursor + note.durationBeats;
+    note.startSeconds = row.startSeconds + cursor * row.beatSeconds;
+    note.endSeconds = row.startSeconds + note.endBeats * row.beatSeconds;
+    cursor += note.durationBeats;
+  }
+  row.totalBeats = cursor;
+  row.endSeconds = row.startSeconds + cursor * row.beatSeconds;
+}
+
+function commitNoteEdit(row: RowView) {
+  if (projectDocument) {
+    const rawRows = projectDocument['声乐曲'];
+    const rawRow = Array.isArray(rawRows) ? rawRows[row.index] : null;
+    const rawNotes =
+      rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)
+        ? (rawRow as Record<string, unknown>)['音符']
+        : null;
+    if (Array.isArray(rawNotes)) {
+      for (const note of row.notes) {
+        const rawNote = rawNotes[note.index];
+        if (!rawNote || typeof rawNote !== 'object' || Array.isArray(rawNote)) continue;
+        const target = rawNote as Record<string, unknown>;
+        target['音高'] = note.midi;
+        target['时长'] = note.durationBeats;
+      }
+      const rowDoc = buildRowViews(projectDocument);
+      rows.value = rowDoc.rows;
+      if (phonemizerData) plan.value = interpretProject(projectDocument, phonemizerData);
+    }
+  }
+  clearExport();
+}
+
+function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' | 'resize') {
+  if (event.button !== 0) return;
+  const row = activeRow.value;
+  if (!row) return;
+  const note = row.notes.find((item) => item.id === staffNote.key);
+  const svgRect = staffSvgRef.value?.getBoundingClientRect();
+  if (!note || !svgRect) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const initialMidi = note.midi;
+  const initialDuration = note.durationBeats;
+  const scaleX = staffWidth.value / svgRect.width;
+  const scaleY = STAFF_HEIGHT / svgRect.height;
+  const onMove = (moveEvent: PointerEvent) => {
+    if (mode === 'move') {
+      const deltaY = (moveEvent.clientY - startY) * scaleY;
+      const targetY = pitchToStaffYFloat(initialMidi) + deltaY;
+      note.midi = staffYToPitch(targetY);
+    } else {
+      const deltaBeats = ((moveEvent.clientX - startX) * scaleX) / PX_PER_BEAT;
+      const grid = moveEvent.ctrlKey || moveEvent.altKey ? 1 / 8 : 1 / 4;
+      const nextDuration = Math.max(
+        grid,
+        Math.round((initialDuration + deltaBeats) / grid) * grid,
+      );
+      note.durationBeats = nextDuration;
+      relayoutRowNoteTimes(row);
+    }
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onUp);
+    commitNoteEdit(row);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onUp);
+}
 
 function startTechResize(event: PointerEvent) {
   event.preventDefault();
@@ -675,6 +988,7 @@ async function runStartup() {
         : String(phonemizerResult.reason);
     return;
   }
+  phonemizerData = phonemizerResult.value;
   welcomeProgress.value = 100;
   await wait(120);
   welcomeDismissed.value = true;
@@ -756,7 +1070,7 @@ function autoExpandIfNeeded(time: number) {
   let last = -1;
   for (let i = 0; i < rows.value.length; i += 1) {
     const row = rows.value[i];
-    if (row.pureMusic || row.notes.length === 0) continue;
+    if (row.notes.length === 0) continue;
     if (time >= row.startSeconds && time < row.endSeconds) {
       if (first === -1) first = i;
       last = i;
@@ -809,6 +1123,7 @@ function clearExport() {
   stopPlayback();
   convertedRows.value = {};
   rowConverting.value = null;
+  instrumentSoloSamples.clear();
   decodedBuffer = null;
   if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
   exportUrl.value = null;
@@ -911,6 +1226,7 @@ async function onPickFile(event: Event) {
     const title = project['歌曲名称'];
     if (typeof title === 'string' && title.trim()) songTitle.value = title;
     const data = await loadPhonemizerData();
+    phonemizerData = data;
     const result = interpretProject(project, data);
     const rowDoc = buildRowViews(project);
     clearExport();
@@ -1024,6 +1340,10 @@ async function ensureSynthesized() {
     synthesizeInstruments(plan.value.instruments ?? []),
   ]);
   if (decoded.length === 0 && instrumentLanes.length === 0) throw new Error(t('panel.emptyLanes'));
+  instrumentSoloSamples.clear();
+  for (const lane of instrumentLanes) {
+    instrumentSoloSamples.set(lane.row.row_index, lane.samples);
+  }
   const sampleRate = decoded[0]?.sampleRate ?? 16000;
   const mixed =
     instrumentLanes.length === 0
@@ -1110,6 +1430,31 @@ async function playRow(row: RowView) {
     markRowConverted(row.index);
     if (!context) throw new Error('AudioContext is not available');
     if (context.state === 'suspended') await context.resume();
+    if (row.pureMusic) {
+      const solo = instrumentSoloSamples.get(row.index);
+      if (solo && solo.length > 0) {
+        stopSource();
+        stopMonitor();
+        const buffer = context.createBuffer(1, solo.length, 16000);
+        const channel = buffer.getChannelData(0);
+        for (let i = 0; i < solo.length; i += 1) channel[i] = softLimitSample(solo[i]);
+        const node = context.createBufferSource();
+        node.buffer = buffer;
+        node.connect(context.destination);
+        sourceNode = node;
+        node.onended = () => {
+          if (sourceNode === node) stopPlayback();
+        };
+        playbackContextStart = context.currentTime - row.startSeconds;
+        soloRowIndex.value = row.index;
+        currentTime.value = row.startSeconds;
+        isPlaying.value = true;
+        statusText.value = synthInfo.value;
+        node.start(0);
+        startMonitor();
+        return;
+      }
+    }
     if (!decodedBuffer && exportBlob.value) {
       const data = await exportBlob.value.arrayBuffer();
       decodedBuffer = await context.decodeAudioData(data.slice(0));
@@ -1605,6 +1950,7 @@ onMounted(() => {
 
           <div class="staff-line">
             <svg
+              ref="staffSvgRef"
               class="score-svg"
               :width="staffWidth"
               :height="STAFF_HEIGHT"
@@ -1637,23 +1983,29 @@ onMounted(() => {
                 stroke-width="1"
               />
               <template v-for="note in staffNotes" :key="note.key">
-                <rect
-                  :x="note.boxX"
-                  :y="note.boxY"
-                  :width="note.boxW"
-                  :height="note.boxH"
-                  fill="rgba(255, 180, 0, 0.6)"
-                  stroke="rgba(255, 180, 0, 1)"
-                  stroke-width="1"
-                />
-                <text
-                  :x="note.x"
-                  :y="note.y"
-                  text-anchor="middle"
-                  dominant-baseline="middle"
-                  font-size="16"
-                  fill="#000000"
-                >{{ note.display }}</text>
+                <g
+                  class="staff-note"
+                  style="cursor: ns-resize"
+                  @pointerdown="startNoteDrag($event, note, 'move')"
+                >
+                  <rect
+                    :x="note.boxX"
+                    :y="note.boxY"
+                    :width="note.boxW"
+                    :height="note.boxH"
+                    fill="rgba(255, 180, 0, 0.6)"
+                    stroke="rgba(255, 180, 0, 1)"
+                    stroke-width="1"
+                  />
+                  <text
+                    :x="note.x"
+                    :y="note.y"
+                    text-anchor="middle"
+                    dominant-baseline="middle"
+                    font-size="16"
+                    fill="#000000"
+                  >{{ note.display }}</text>
+                </g>
                 <line
                   :x1="note.endX"
                   y1="0"
@@ -1661,6 +2013,15 @@ onMounted(() => {
                   :y2="STAFF_HEIGHT"
                   stroke="rgb(0,180,0)"
                   stroke-width="1"
+                />
+                <rect
+                  :x="note.endX - 3"
+                  y="0"
+                  width="6"
+                  :height="STAFF_HEIGHT"
+                  fill="rgba(0,0,0,0)"
+                  style="cursor: ew-resize"
+                  @pointerdown="startNoteDrag($event, note, 'resize')"
                 />
               </template>
               <line
@@ -1722,11 +2083,32 @@ onMounted(() => {
                 stroke-width="1"
               />
               <path
-                v-for="(curve, i) in techniqueEventPaths"
-                :key="`event-${i}`"
+                v-for="curve in techniqueEventPaths"
+                :key="curve.key"
                 :d="curve.d"
-                fill="none"
+                :fill="curve.fill"
                 :stroke="curve.stroke"
+                stroke-width="1"
+              />
+              <circle
+                v-for="handle in techniqueHandles"
+                :key="handle.key"
+                :cx="handle.cx"
+                :cy="handle.cy"
+                r="3"
+                fill="rgba(180,20,0,0.1)"
+                stroke="rgb(180,20,0)"
+                stroke-width="1"
+              />
+              <rect
+                v-for="control in techniqueControls"
+                :key="control.key"
+                :x="control.x - 4"
+                :y="control.y - 4"
+                width="8"
+                height="8"
+                :fill="rgbAlpha(control.color, 0.1)"
+                :stroke="rgbAlpha(control.color, 1)"
                 stroke-width="1"
               />
             </svg>

@@ -124,6 +124,8 @@ export default {
   'panel.emptyLanes': '工程里没有可合成的人声轨道',
   'action.downloadWav': '下载 WAV',
   'welcome.title': '欢迎使用《超市唱》虚拟歌手',
+  'welcome.loading': 'Loading...',
+  'welcome.offline': '未连接到后端服务',
   'welcome.confirm': '确定',
   'welcome.footer': 'SuperCharm · 超市唱',
   'footer.tag': '修旧如旧',

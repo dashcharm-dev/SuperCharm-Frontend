@@ -125,6 +125,8 @@ export default {
   'panel.emptyLanes': 'The project has no vocal lanes to synthesize',
   'action.downloadWav': 'Download WAV',
   'welcome.title': 'Welcome to the SuperCharm virtual singer',
+  'welcome.loading': 'Loading...',
+  'welcome.offline': 'Backend service is not connected',
   'welcome.confirm': 'OK',
   'welcome.footer': 'SuperCharm',
   'footer.tag': 'Classic look, rebuilt',

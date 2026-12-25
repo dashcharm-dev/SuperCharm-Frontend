@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { locale, localeOptions, setLocale, t } from './i18n';
 import type { Locale, MessageKey } from './i18n';
 import { requestHealth, requestSynthesis } from './bridge/api';
@@ -60,7 +60,8 @@ const TECHNIQUE_ITEMS: { key: string; icon: string; labelKey: MessageKey }[] = [
 ];
 
 const panel = ref<PanelState | null>(null);
-const welcomeVisible = ref(true);
+const welcomeDismissed = ref(false);
+let welcomeTimer: number | undefined;
 const background = ref<string>(BACKGROUND_OPTIONS[0].value);
 const songTitle = ref('');
 const lyric = ref('');
@@ -242,6 +243,15 @@ async function checkBackend() {
   backendStatus.value = result.ok ? 'online' : 'offline';
   backendDetail.value = result.detail;
 }
+
+watch(backendStatus, (status) => {
+  if (status === 'online' && !welcomeDismissed.value) {
+    window.clearTimeout(welcomeTimer);
+    welcomeTimer = window.setTimeout(() => {
+      if (backendStatus.value === 'online') welcomeDismissed.value = true;
+    }, 350);
+  }
+});
 
 onMounted(() => {
   void checkBackend();
@@ -588,11 +598,18 @@ onMounted(() => {
       <span class="audio-info">{{ synthInfo }}</span>
     </div>
 
-    <div v-if="welcomeVisible" class="welcome-backdrop">
+    <div v-if="!welcomeDismissed" class="welcome-backdrop">
       <div class="welcome-card">
         <div class="welcome-title">{{ t('welcome.title') }}</div>
-        <div class="welcome-loading">Loading...</div>
-        <button class="retro-button welcome-button" @click="welcomeVisible = false">
+        <div v-if="backendStatus === 'offline'" class="welcome-offline">
+          {{ t('welcome.offline') }}
+        </div>
+        <div v-else class="welcome-loading">{{ t('welcome.loading') }}</div>
+        <button
+          v-if="backendStatus === 'offline'"
+          class="retro-button welcome-button"
+          @click="welcomeDismissed = true"
+        >
           {{ t('welcome.confirm') }}
         </button>
       </div>
@@ -1016,6 +1033,10 @@ onMounted(() => {
 
 .welcome-loading {
   font-size: xx-large;
+}
+
+.welcome-offline {
+  font-size: large;
 }
 
 .welcome-button {

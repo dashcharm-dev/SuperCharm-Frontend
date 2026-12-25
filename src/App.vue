@@ -167,7 +167,9 @@ const fileOrganization = ref('');
 const fileDescription = ref('');
 let projectDocument: Record<string, unknown> | null = null;
 let phonemizerData: PhonemizerData | null = null;
+let mixedSamplesCache: Int16Array | null = null;
 const instrumentSoloSamples = new Map<number, Float64Array>();
+const waveformVersion = ref(0);
 const staffSvgRef = ref<SVGSVGElement | null>(null);
 const lyric = ref('');
 const language = ref('chinese');
@@ -335,7 +337,7 @@ const pitchPath = computed(() => {
   const row = activeRow.value;
   if (!row || row.notes.length === 0) return '';
   const notes = row.notes;
-  const midiAt = (beat: number): number => {
+  const baseMidiAt = (beat: number): number => {
     let idx = 0;
     for (let i = 0; i < notes.length; i += 1) {
       if (beat >= notes[i].startBeats) idx = i;
@@ -355,9 +357,62 @@ const pitchPath = computed(() => {
     }
     return cur.midi;
   };
+  const midiAt = (beat: number): number => {
+    let midi = baseMidiAt(beat);
+    for (const technique of row.techniques) {
+      if (beat < technique.start || beat >= technique.end) continue;
+      if (technique.type === 'frequency') {
+        const semis = technique.peak * 4 * (technique.increase ? 1 : -1);
+        const peakRaw = technique.peakAt !== 0 ? technique.peakAt : technique.start;
+        const peak = Math.max(
+          technique.start + 1e-6,
+          Math.min(technique.end - 1e-6, peakRaw),
+        );
+        const x =
+          beat < peak
+            ? (beat - technique.start) / (peak - technique.start)
+            : (technique.end - beat) / (technique.end - peak);
+        const clamped = Math.max(0, Math.min(1, x));
+        const sharp = technique.sharp;
+        const useCos = !(sharp > 0) || Math.abs(sharp - 1) < 1e-9;
+        const shape = useCos
+          ? (1 - Math.cos(Math.PI * clamped)) / 2
+          : Math.pow(clamped, sharp > 0 ? sharp : 1);
+        midi += semis * shape;
+      } else if (technique.type === 'trill' && technique.sineRatio < 1) {
+        const peakRaw = technique.peakAt !== 0 ? technique.peakAt : technique.start;
+        let dome = 1;
+        if (technique.end > peakRaw) {
+          let x: number;
+          if (beat <= technique.start) x = 0;
+          else if (beat <= peakRaw) {
+            x =
+              (beat - technique.start) /
+              (peakRaw - technique.start !== 0 ? peakRaw - technique.start : 1e-9);
+          } else {
+            x =
+              (technique.end - beat) /
+              (technique.end - peakRaw !== 0 ? technique.end - peakRaw : 1e-9);
+          }
+          x = Math.max(0, Math.min(1, x));
+          dome = Math.pow(Math.sin((Math.PI * x) / 2), 5 * technique.sharp);
+        }
+        const localSeconds = (beat - technique.start) * row.beatSeconds;
+        const phase = technique.rate * localSeconds * 8.8 + technique.phase;
+        const sine = Math.sin(2 * Math.PI * phase);
+        const hash = Math.sin((beat - technique.start) * 12345.6789 + technique.phase * 97.1) * 43758.5453;
+        const unit = (hash - Math.floor(hash)) * 2 - 1;
+        const wobble = technique.sineRatio * sine + (1 - technique.sineRatio) * unit;
+        const amp = 0.22 * Math.pow(Math.max(0, technique.peak), 1.75) * dome;
+        const factor = 1 + amp * wobble;
+        if (factor > 0) midi += 12 * Math.log2(factor);
+      }
+    }
+    return midi;
+  };
   const parts: string[] = [];
   const width = staffWidth.value;
-  for (let x = 0; x <= width; x += 2) {
+  for (let x = 0; x <= width; x += 1) {
     const y = pitchToStaffYFloat(midiAt(x / PX_PER_BEAT));
     parts.push(`${x === 0 ? 'M' : 'L'}${x},${y.toFixed(2)}`);
   }
@@ -640,6 +695,52 @@ const techniqueControls = computed<TechniqueControl[]>(() => {
     }
   }
   return out;
+});
+
+function rowWaveformSamples(row: RowView): { samples: Int16Array | Float64Array; scale: number } | null {
+  if (row.pureMusic) {
+    const solo = instrumentSoloSamples.get(row.index);
+    if (solo && solo.length > 1) return { samples: solo, scale: 1 };
+  }
+  if (!mixedSamplesCache || mixedSamplesCache.length <= 1) return null;
+  const start = Math.max(0, Math.round(row.startSeconds * 16000));
+  const end = Math.min(mixedSamplesCache.length, Math.round(row.endSeconds * 16000));
+  if (end - start <= 1) return null;
+  return { samples: mixedSamplesCache.subarray(start, end), scale: 1 / 32767 };
+}
+
+const techniqueWaveformPath = computed(() => {
+  const version = waveformVersion.value;
+  if (version < 0 || techniqueView.value !== 'waveform') return '';
+  const row = activeRow.value;
+  if (!row) return '';
+  const wave = rowWaveformSamples(row);
+  if (!wave) return '';
+  const height = techniqueHeight.value;
+  const total = wave.samples.length;
+  const width = Math.max(1, Math.round((total / 16000 / row.beatSeconds) * PX_PER_BEAT));
+  const center = height / 2;
+  const half = (height - 2) / 2;
+  const yAt = (value: number): string =>
+    (half + half * Math.max(-1, Math.min(1, value))).toFixed(2);
+  const parts: string[] = [];
+  for (let x = 0; x < width; x += 1) {
+    const i0 = Math.floor(((total - 1) * x) / width);
+    const i1 = Math.min(total - 1, Math.floor(((total - 1) * (x + 1)) / width));
+    let min = 0;
+    let max = 0;
+    if (i0 <= i1) {
+      min = wave.samples[i0] * wave.scale;
+      max = min;
+      for (let i = i0 + 1; i <= i1; i += 1) {
+        const value = wave.samples[i] * wave.scale;
+        if (value < min) min = value;
+        if (value > max) max = value;
+      }
+    }
+    parts.push(`M${x},${center}L${x},${yAt(min)}M${x},${center}L${x},${yAt(max)}`);
+  }
+  return parts.join('');
 });
 
 const techThumbTop = computed(() => {
@@ -1124,6 +1225,8 @@ function clearExport() {
   convertedRows.value = {};
   rowConverting.value = null;
   instrumentSoloSamples.clear();
+  mixedSamplesCache = null;
+  waveformVersion.value += 1;
   decodedBuffer = null;
   if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
   exportUrl.value = null;
@@ -1353,6 +1456,8 @@ async function ensureSynthesized() {
           instrumentLanes,
           plan.value.totalSamples,
         );
+  mixedSamplesCache = mixed;
+  waveformVersion.value += 1;
   const wav = encodeWavPcm16(mixed, sampleRate);
   const blob = new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' });
   if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
@@ -1363,6 +1468,25 @@ async function ensureSynthesized() {
   statusText.value = synthInfo.value;
   await nextTick();
 }
+
+watch(techniqueView, (value) => {
+  if (value !== 'waveform') return;
+  if (!plan.value || exportBlob.value || busy.value || converting.value || rowConverting.value !== null) {
+    return;
+  }
+  const run = ++synthRun;
+  busy.value = true;
+  statusText.value = t('status.synthesizing');
+  ensureSynthesized()
+    .catch((error) => {
+      if (run !== synthRun) return;
+      statusText.value = '';
+      openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
+    })
+    .finally(() => {
+      if (run === synthRun) busy.value = false;
+    });
+});
 
 async function playAll() {
   if (!plan.value) {
@@ -2067,6 +2191,7 @@ onMounted(() => {
               version="1.1"
             >
               <line
+                v-if="techniqueView !== 'waveform'"
                 x1="0"
                 :y1="techniqueHeight / 2"
                 :x2="staffWidth"
@@ -2075,13 +2200,22 @@ onMounted(() => {
                 stroke-width="1"
               />
               <path
-                v-for="(d, i) in techniqueGuidePaths"
-                :key="`guide-${i}`"
-                :d="d"
+                v-if="techniqueView === 'waveform' && techniqueWaveformPath"
+                :d="techniqueWaveformPath"
                 fill="none"
-                stroke="rgba(144, 65, 45, 0.07)"
+                stroke="rgba(0,25,100,0.5)"
                 stroke-width="1"
               />
+              <template v-if="techniqueView !== 'waveform'">
+                <path
+                  v-for="(d, i) in techniqueGuidePaths"
+                  :key="`guide-${i}`"
+                  :d="d"
+                  fill="none"
+                  stroke="rgba(144, 65, 45, 0.07)"
+                  stroke-width="1"
+                />
+              </template>
               <path
                 v-for="curve in techniqueEventPaths"
                 :key="curve.key"

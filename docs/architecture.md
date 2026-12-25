@@ -50,7 +50,7 @@ SuperCharm-Frontend/
 │  │  └─ assets.ts             # browser loader for public/data G2P assets
 │  ├─ i18n/
 │  │  ├─ index.ts              # locale state, switching, lookup
-│  │  └─ locales/              # one message catalog per language: zh-CN.ts, zh-TW.ts, en-US.ts
+│  │  └─ locales/              # one message catalog per language: zh-CN.ts, zh-TW.ts, en-US.ts, ja-JP.ts, ko-KR.ts
 │  └─ styles/legacy.css
 ├─ tests/                      # Vitest: phonemizer, dsc golden, wav
 ├─ docs/architecture.md

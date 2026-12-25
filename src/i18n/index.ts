@@ -2,14 +2,18 @@ import { computed, ref } from 'vue';
 import zhCN from './locales/zh-CN';
 import zhTW from './locales/zh-TW';
 import enUS from './locales/en-US';
+import jaJP from './locales/ja-JP';
+import koKR from './locales/ko-KR';
 
 export type MessageKey = keyof typeof zhCN;
-export type Locale = 'zh-CN' | 'zh-TW' | 'en-US';
+export type Locale = 'zh-CN' | 'zh-TW' | 'en-US' | 'ja-JP' | 'ko-KR';
 
 const catalogs: Record<Locale, Record<MessageKey, string>> = {
   'zh-CN': zhCN,
   'zh-TW': zhTW,
   'en-US': enUS,
+  'ja-JP': jaJP,
+  'ko-KR': koKR,
 };
 
 const STORAGE_KEY = 'supercharm.locale';
@@ -22,6 +26,8 @@ function normalizeLocale(value: string | null | undefined): Locale | null {
   }
   if (lowered.startsWith('zh')) return 'zh-CN';
   if (lowered.startsWith('en')) return 'en-US';
+  if (lowered.startsWith('ja')) return 'ja-JP';
+  if (lowered.startsWith('ko')) return 'ko-KR';
   return null;
 }
 

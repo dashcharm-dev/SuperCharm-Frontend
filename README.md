@@ -45,7 +45,7 @@ Environment variables:
 
 ## Status
 
-- M0 editor shell: classic Dashichang main layout rebuilt with the original static assets, welcome overlay, note preview, background switcher, and toolbar with a language selector. Interface strings live in one catalog per language under `src/i18n/locales/` (`zh-CN`, `zh-TW`, `en-US`); switching languages updates the UI without a reload.
+- M0 editor shell: classic Dashichang main layout rebuilt with the original static assets, welcome overlay, note preview, background switcher, and toolbar with a language selector. Interface strings live in one catalog per language under `src/i18n/locales/` (`zh-CN`, `zh-TW`, `en-US`, `ja-JP`, `ko-KR`); switching languages updates the UI without a reload.
 - M1/M2 first slice: `.dsc` import, G2P (`src/core/phonemizer.ts`), standard request assembly (`src/core/dsc.ts`, verified against the backend test-side interpreter), synthesis through `SuperCharm.exe --client`, multi-lane mixing, playback, and WAV export.
 - Next: `.dsc` saving/export, timeline/editing interactions, syllable and stage editing, timbre curves, and SF2/MIDI instrumental rendering.
 

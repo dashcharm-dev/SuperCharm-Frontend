@@ -4,38 +4,38 @@
     {
       "format": "supercharm-synthesis-request-v1",
       "sample_rate": 16000,
-      "total_seconds": 1.6,
+      "total_seconds": 1,
       "notes": [
         {
-          "id": "r0_n0",
+          "id": "n0",
           "lyric": "花",
-          "midi": 60.0,
-          "start_seconds": 0.0,
+          "midi": 60,
+          "start_seconds": 0,
           "end_seconds": 0.5,
-          "transition_left_seconds": 0.0,
-          "transition_right_seconds": 0.09375,
-          "attack_seconds": 0.09375,
-          "release_seconds": 0.09375,
-          "put_clear_in_previous_note": false,
+          "transition_left_seconds": 0,
+          "transition_right_seconds": 0.046875,
+          "attack_seconds": 0.046875,
+          "release_seconds": 0.046875,
+          "put_clear_in_previous_note": true,
           "coda_stage": false
         },
         {
-          "id": "r0_n2",
+          "id": "n2",
           "lyric": "环",
-          "midi": 64.0,
+          "midi": 64,
           "start_seconds": 0.75,
-          "end_seconds": 1.0,
-          "transition_left_seconds": 0.0,
-          "transition_right_seconds": 0.0,
-          "attack_seconds": 0.09375,
-          "release_seconds": 0.09375,
+          "end_seconds": 1,
+          "transition_left_seconds": 0,
+          "transition_right_seconds": 0,
+          "attack_seconds": 0.046875,
+          "release_seconds": 0.046875,
           "put_clear_in_previous_note": true,
           "coda_stage": true,
-          "early_end_seconds": 0.05
+          "early_end_seconds": 0.025
         }
       ],
       "voice": {
-        "formant_width": 3.0,
+        "formant_width": 3,
         "high_formant_shift": -0.2,
         "height": 150.1,
         "preserve_low_harmonics": true,
@@ -45,35 +45,35 @@
       },
       "timbre": {
         "amplitude": {
-          "min_value": 0.0,
-          "max_value": 1.0,
+          "min_value": 0,
+          "max_value": 1,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.5
             },
             {
-              "harmonic": 20.0,
+              "harmonic": 20,
               "value": 0.3
             }
           ]
         },
         "amplitude_speed": {
-          "min_value": 0.0,
-          "max_value": 10.0,
+          "min_value": 0,
+          "max_value": 10,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.2
             }
           ]
         },
         "amplitude_random": {
-          "min_value": -1.0,
-          "max_value": 1.0,
+          "min_value": -1,
+          "max_value": 1,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.5
             }
           ]
@@ -83,28 +83,28 @@
           "max_value": 0.15,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "min_value": -0.01,
               "max_value": 0.01
             }
           ]
         },
         "frequency_speed": {
-          "min_value": 0.0,
-          "max_value": 10.0,
+          "min_value": 0,
+          "max_value": 10,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.2
             }
           ]
         },
         "frequency_random": {
-          "min_value": -1.0,
-          "max_value": 1.0,
+          "min_value": -1,
+          "max_value": 1,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.5
             }
           ]
@@ -114,9 +114,9 @@
         "harmonic": true,
         "points": [
           {
-            "start_x": 0.0,
-            "peak_x": 1000.0,
-            "end_x": 3000.0,
+            "start_x": 0,
+            "peak_x": 1000,
+            "end_x": 3000,
             "left_sharp": 0.5,
             "right_sharp": 0.4,
             "peak": 0.3,
@@ -132,17 +132,25 @@
           "peak": 0.5,
           "rate": 5.5,
           "phase": 0.25,
-          "sharp": 1.0,
+          "sharp": 1,
           "peak_at": 0.15,
           "increase": true,
-          "sine_ratio": 0.2
+          "sine_ratio": 0.2,
+          "strength_increase": null,
+          "rate_gradient": 0,
+          "echo_delay_seconds": 0,
+          "echo_duration_seconds": 0,
+          "echo_start_freq": 0,
+          "echo_end_freq": -1,
+          "echo_shape": 0,
+          "beat_seconds": 0.5
         }
       ],
-      "clear_consonant_gain": 1.0,
+      "clear_consonant_gain": 1,
       "following_transitions": {
-        "r0_n0": {
+        "n0": {
           "enabled": true,
-          "duration": 120.0,
+          "duration": 120,
           "continues_from_left": false,
           "continues_to_right": true,
           "start_key": "a",
@@ -150,58 +158,58 @@
         }
       },
       "core_continuations": {
-        "r0_n0": {
+        "n0": {
           "from_left": false,
           "to_right": true
         },
-        "r0_n2": {
+        "n2": {
           "from_left": true,
           "to_right": false
         }
       },
       "baked_stages": {
-        "r0_n0": {
+        "n0": {
           "core": [
             {
               "start_key": "x",
               "end_key": "ua",
               "type": "clear_fricative",
-              "duration": 300.0,
+              "duration": 300,
               "continues": false,
               "to_continue": false,
-              "clear_duration": 320.0,
+              "clear_duration": 320,
               "start_control_time": 0.3,
               "start_control_freq": -0.3,
               "end_control_time": -0.3,
               "end_control_freq": 0.3,
-              "start_influence": 0.0,
-              "end_influence": 0.0,
+              "start_influence": 0,
+              "end_influence": 0,
               "start_influencer": "",
               "end_influencer": "",
               "volume_envelope": [
                 {
-                  "x": 0.0,
-                  "y": 0.0,
-                  "left_dx": 0.0,
-                  "left_dy": 0.0,
+                  "x": 0,
+                  "y": 0,
+                  "left_dx": 0,
+                  "left_dy": 0,
                   "right_dx": 0.1,
                   "right_dy": 0.2
                 },
                 {
                   "x": 0.5,
-                  "y": 1.0,
+                  "y": 1,
                   "left_dx": -0.1,
-                  "left_dy": 0.0,
+                  "left_dy": 0,
                   "right_dx": 0.1,
-                  "right_dy": 0.0
+                  "right_dy": 0
                 },
                 {
-                  "x": 1.0,
-                  "y": 0.0,
+                  "x": 1,
+                  "y": 0,
                   "left_dx": -0.1,
                   "left_dy": -0.2,
-                  "right_dx": 0.0,
-                  "right_dy": 0.0
+                  "right_dx": 0,
+                  "right_dy": 0
                 }
               ]
             },
@@ -209,19 +217,19 @@
               "start_key": "a",
               "end_key": "a",
               "type": "voiced_core",
-              "duration": 900.0,
+              "duration": 900,
               "continues": false,
               "to_continue": true
             }
           ]
         },
-        "r0_n2": {
+        "n2": {
           "core": [
             {
               "start_key": "h",
               "end_key": "uan",
               "type": "voiced_core",
-              "duration": 700.0,
+              "duration": 700,
               "continues": true,
               "to_continue": false
             }
@@ -229,50 +237,50 @@
         }
       },
       "phoneme_specs": {
-        "r0_n0": [
+        "n0": [
           {
             "sym": "x",
             "role": "O",
             "natural": 0.07,
-            "stretch": 0.0
+            "stretch": 0
           },
           {
             "sym": "u",
             "role": "N",
             "natural": 0.1,
-            "stretch": 1.0
+            "stretch": 1
           },
           {
             "sym": "a",
             "role": "N",
             "natural": 0.1,
-            "stretch": 1.0
+            "stretch": 1
           }
         ],
-        "r0_n2": [
+        "n2": [
           {
             "sym": "x",
             "role": "O",
             "natural": 0.07,
-            "stretch": 0.0
+            "stretch": 0
           },
           {
             "sym": "u",
             "role": "N",
             "natural": 0.1,
-            "stretch": 1.0
+            "stretch": 1
           },
           {
             "sym": "a",
             "role": "N",
             "natural": 0.1,
-            "stretch": 1.0
+            "stretch": 1
           },
           {
             "sym": "n",
             "role": "C",
             "natural": 0.07,
-            "stretch": 0.0
+            "stretch": 0
           }
         ]
       }
@@ -280,24 +288,24 @@
     {
       "format": "supercharm-synthesis-request-v1",
       "sample_rate": 16000,
-      "total_seconds": 1.6,
+      "total_seconds": 0.5,
       "notes": [
         {
-          "id": "r1_n0",
+          "id": "n0",
           "lyric": "la",
-          "midi": 67.0,
-          "start_seconds": 0.0,
+          "midi": 67,
+          "start_seconds": 0,
           "end_seconds": 0.5,
-          "transition_left_seconds": 0.0,
-          "transition_right_seconds": 0.0,
-          "attack_seconds": 0.09375,
-          "release_seconds": 0.09375,
-          "put_clear_in_previous_note": false,
+          "transition_left_seconds": 0,
+          "transition_right_seconds": 0,
+          "attack_seconds": 0.046875,
+          "release_seconds": 0.046875,
+          "put_clear_in_previous_note": true,
           "coda_stage": false
         }
       ],
       "voice": {
-        "formant_width": 3.0,
+        "formant_width": 3,
         "high_formant_shift": -0.2,
         "height": 150.1,
         "preserve_low_harmonics": true,
@@ -307,35 +315,35 @@
       },
       "timbre": {
         "amplitude": {
-          "min_value": 0.0,
-          "max_value": 1.0,
+          "min_value": 0,
+          "max_value": 1,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.5
             },
             {
-              "harmonic": 20.0,
+              "harmonic": 20,
               "value": 0.3
             }
           ]
         },
         "amplitude_speed": {
-          "min_value": 0.0,
-          "max_value": 10.0,
+          "min_value": 0,
+          "max_value": 10,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.2
             }
           ]
         },
         "amplitude_random": {
-          "min_value": -1.0,
-          "max_value": 1.0,
+          "min_value": -1,
+          "max_value": 1,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.5
             }
           ]
@@ -345,28 +353,28 @@
           "max_value": 0.15,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "min_value": -0.01,
               "max_value": 0.01
             }
           ]
         },
         "frequency_speed": {
-          "min_value": 0.0,
-          "max_value": 10.0,
+          "min_value": 0,
+          "max_value": 10,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.2
             }
           ]
         },
         "frequency_random": {
-          "min_value": -1.0,
-          "max_value": 1.0,
+          "min_value": -1,
+          "max_value": 1,
           "points": [
             {
-              "harmonic": 1.0,
+              "harmonic": 1,
               "value": 0.5
             }
           ]
@@ -376,9 +384,9 @@
         "harmonic": true,
         "points": [
           {
-            "start_x": 0.0,
-            "peak_x": 1000.0,
-            "end_x": 3000.0,
+            "start_x": 0,
+            "peak_x": 1000,
+            "end_x": 3000,
             "left_sharp": 0.5,
             "right_sharp": 0.4,
             "peak": 0.3,
@@ -387,23 +395,23 @@
         ]
       },
       "techniques": [],
-      "clear_consonant_gain": 1.0,
+      "clear_consonant_gain": 1,
       "following_transitions": {},
       "core_continuations": {},
       "baked_stages": {},
       "phoneme_specs": {
-        "r1_n0": [
+        "n0": [
           {
             "sym": "l",
             "role": "O",
             "natural": 0.07,
-            "stretch": 0.0
+            "stretch": 0
           },
           {
             "sym": "a",
             "role": "N",
             "natural": 0.1,
-            "stretch": 1.0
+            "stretch": 1
           }
         ]
       }

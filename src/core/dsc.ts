@@ -7,6 +7,9 @@ import type {
   InstrumentRowPlan,
   PhonemeSpec,
   PhonemizerData,
+  RowLanePlan,
+  StageTemplate,
+  StageTemplateStage,
   SynthesisNote,
   SynthesisPlan,
   SynthesisRequest,
@@ -24,7 +27,6 @@ type Dict = Record<string, unknown>;
 const SAMPLE_RATE = 16000;
 const DEFAULT_BPM = 120;
 const DEFAULT_EDGE_SECONDS = 0.09375;
-const FALLBACK_TIMBRE_KEY = '__fallback_timbre__';
 
 export const STAGE_TYPE_NAMES: Record<string, string> = {
   普通声带音: 'voiced_core',
@@ -85,34 +87,6 @@ function textOrEmpty(value: unknown): string {
 
 function stageTypeName(value: string): string {
   return STAGE_TYPE_NAMES[value] ?? value;
-}
-
-function stableValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stableValue);
-  if (isDict(value)) {
-    const out: Dict = {};
-    for (const key of Object.keys(value).sort()) {
-      out[key] = stableValue(value[key] === undefined ? null : value[key]);
-    }
-    return out;
-  }
-  return value;
-}
-
-function toneSignature(tone: Dict): string {
-  const payload: Dict = {
-    名称: tone['名称'] ?? null,
-    身高: tone['身高'] ?? null,
-    共振峰宽度: tone['共振峰宽度'] ?? null,
-    高阶共振峰频谱位置: tone['高阶共振峰频谱位置'] ?? null,
-    保留低倍频: tone['保留低倍频'] ?? null,
-    第一倍频振幅: tone['第一倍频振幅'] ?? null,
-    第二倍频振幅: tone['第二倍频振幅'] ?? null,
-    滤波跟随频率: tone['滤波跟随频率'] ?? null,
-    滤波: tone['滤波'] ?? null,
-    音色: tone['音色'] ?? null,
-  };
-  return JSON.stringify(stableValue(payload));
 }
 
 function convertTimbreCurves(raw: Dict): TimbreCurves {
@@ -345,6 +319,86 @@ function bakedSegment(segment: Dict): BakedStageSegment {
   return result;
 }
 
+function templateBakedSegment(stage: StageTemplateStage): BakedStageSegment {
+  const segment: BakedStageSegment = {
+    start_key: textOrEmpty(stage.startKey),
+    end_key: textOrEmpty(stage.endKey),
+    type: stageTypeName(textOrEmpty(stage.stageType)),
+    duration: num(stage.geo),
+    continues: truthy(stage.cfl),
+    to_continue: truthy(stage.ctr),
+    clear_duration: num(stage.cfGeo),
+    pre_voiced_duration: num(stage.preVoicedGeo),
+    start_control_time: num(stage.sct),
+    start_control_freq: num(stage.scf),
+    end_control_time: num(stage.ect),
+    end_control_freq: num(stage.ecf),
+  };
+  if (Array.isArray(stage.vol) && stage.vol.length > 0) {
+    segment.volume_envelope = stage.vol.map((anchor) => ({
+      x: num(anchor.X),
+      y: num(anchor.Y),
+      left_dx: num(anchor.LeftDx),
+      left_dy: num(anchor.LeftDy),
+      right_dx: num(anchor.RightDx),
+      right_dy: num(anchor.RightDy),
+    }));
+  }
+  return segment;
+}
+
+function templateForNote(
+  lyric: string,
+  syllable: Dict,
+  frontendData: PhonemizerData,
+): StageTemplate | null {
+  const templates = frontendData.stageTemplates;
+  if (!templates) return null;
+  const native = textOrEmpty(syllable['原生表音法的音节'])
+    .trim()
+    .replace(/[0-9]/g, '')
+    .replaceAll('v', 'ü');
+  if (native && templates[native]) return templates[native];
+  const entry = frontendData.lexicon[lyric];
+  if (Array.isArray(entry) && entry.length > 0 && typeof entry[0] === 'string') {
+    const pinyin = entry[0].trim().replace(/[0-9]/g, '').replaceAll('v', 'ü');
+    if (pinyin && pinyin !== 'null' && templates[pinyin]) return templates[pinyin];
+  }
+  return null;
+}
+
+function templateContinuation(template: StageTemplate): CoreContinuation {
+  const coreStage =
+    template.stages.find((stage) => stage.stageType === '普通声带音') ?? template.stages[0];
+  return {
+    from_left: truthy(coreStage?.cfl),
+    to_right: truthy(coreStage?.ctr),
+  };
+}
+
+function fallbackCoreStage(nucleus: string): BakedStageSegment {
+  const key = nucleus.replaceAll('𓍱', '') || 'a';
+  return {
+    start_key: key,
+    end_key: key,
+    type: 'voiced_core',
+    duration: 1000,
+    continues: true,
+    to_continue: false,
+    clear_duration: 0,
+    pre_voiced_duration: 0,
+    start_control_time: 0.3,
+    start_control_freq: -0.1,
+    end_control_time: -0.3,
+    end_control_freq: 0.1,
+    volume_envelope: [
+      { x: 0, y: 0, left_dx: 0, left_dy: 0, right_dx: 0.2, right_dy: 0.2 },
+      { x: 0.5, y: 0.3, left_dx: -0.2, left_dy: 0, right_dx: 0.2, right_dy: 0 },
+      { x: 1, y: 0, left_dx: -0.2, left_dy: 0.2, right_dx: 0, right_dy: 0 },
+    ],
+  };
+}
+
 interface RowNotesResult {
   notes: SynthesisNote[];
   following: Record<string, FollowingTransition>;
@@ -369,7 +423,7 @@ function rowNotes(
   if (!Array.isArray(notes)) {
     return { notes: notesOut, following, coreContinuations, bakedStages, phonemeSpecs };
   }
-  const putClear = truthy(row['当前音节开始的清擦音放在前面的音节']);
+  const putClear = row['当前音节开始的清擦音放在前面的音节'] !== false;
   let cursor = 0;
   for (let noteIndex = 0; noteIndex < notes.length; noteIndex += 1) {
     const note = notes[noteIndex];
@@ -383,21 +437,23 @@ function rowNotes(
     const isRest = truthy(syllable['休止符']) || truthy(note['休止符']);
     const lyric = noteLyric(note, syllable);
     if (isRest || !lyric || durationSeconds <= 0) continue;
-    const noteId = `r${rowIndex}_n${noteIndex}`;
+    const noteId = `n${noteIndex}`;
     const parsedNote: SynthesisNote = {
       id: noteId,
       lyric,
       midi: num(note['音高'], 60.0),
       start_seconds: startSeconds,
       end_seconds: startSeconds + durationSeconds,
-      transition_left_seconds: Math.max(0, num(note['左侧过度时长'])),
-      transition_right_seconds: Math.max(0, num(note['右侧过度时长'])),
-      attack_seconds: Math.max(0, num(note['左侧吐字建立耗时'], DEFAULT_EDGE_SECONDS)),
-      release_seconds: Math.max(0, num(note['右侧吐字消失耗时'], DEFAULT_EDGE_SECONDS)),
-      put_clear_in_previous_note: putClear && notesOut.length > 0,
+      transition_left_seconds: Math.max(0, num(note['左侧过度时长'])) * beatSeconds,
+      transition_right_seconds: Math.max(0, num(note['右侧过度时长'])) * beatSeconds,
+      attack_seconds:
+        Math.max(0, num(note['左侧吐字建立耗时'], DEFAULT_EDGE_SECONDS)) * beatSeconds,
+      release_seconds:
+        Math.max(0, num(note['右侧吐字消失耗时'], DEFAULT_EDGE_SECONDS)) * beatSeconds,
+      put_clear_in_previous_note: putClear,
       coda_stage: Boolean(textOrEmpty(syllable['右核心辅音'])),
     };
-    const earlyEndSeconds = Math.max(0, num(note['右侧吐字提前结束']));
+    const earlyEndSeconds = Math.max(0, num(note['右侧吐字提前结束'])) * beatSeconds;
     if (earlyEndSeconds > 0) parsedNote.early_end_seconds = earlyEndSeconds;
     notesOut.push(parsedNote);
     const fields = {
@@ -441,6 +497,18 @@ function rowNotes(
           end_key: textOrEmpty(transition['结束音标']),
         };
       }
+    } else if (frontendData.stageTemplates) {
+      const template = templateForNote(lyric, syllable, frontendData);
+      if (template && template.stages.length > 0) {
+        bakedStages[noteId] = {
+          core: template.stages.map(templateBakedSegment),
+        };
+        coreContinuations[noteId] = templateContinuation(template);
+      } else {
+        const fallback = fallbackCoreStage(textOrEmpty(fields.nucleus));
+        bakedStages[noteId] = { core: [fallback] };
+        coreContinuations[noteId] = { from_left: true, to_right: false };
+      }
     }
   }
   return { notes: notesOut, following, coreContinuations, bakedStages, phonemeSpecs };
@@ -458,10 +526,13 @@ function rowTechniques(
     if (!isDict(technique)) continue;
     const kind = textOrEmpty(technique['类型']);
     if (!kind) continue;
-    let increase = technique['频率增加'];
-    if (increase === null || increase === undefined) increase = technique['强度增加'];
-    let peakBeats = technique['峰的时间'];
-    if (peakBeats === null || peakBeats === undefined) peakBeats = technique['开始'];
+    const strengthRaw = technique['强度增加'];
+    const strengthIncrease =
+      strengthRaw === undefined || strengthRaw === null ? null : truthy(strengthRaw);
+    const peakBeats =
+      technique['峰的时间'] === null || technique['峰的时间'] === undefined
+        ? technique['开始']
+        : technique['峰的时间'];
     out.push({
       type: kind,
       start: rowStartSeconds + num(technique['开始']) * beatSeconds,
@@ -471,8 +542,19 @@ function rowTechniques(
       phase: num(technique['颤音相位']),
       sharp: num(technique['峰尖锐']),
       peak_at: rowStartSeconds + num(peakBeats) * beatSeconds,
-      increase: truthy(increase),
+      increase: technique['频率增加'] === true,
       sine_ratio: Math.max(0, Math.min(1, num(technique['颤音正弦比例']))),
+      strength_increase: strengthIncrease,
+      rate_gradient: num(technique['颤音速度渐变']),
+      echo_delay_seconds: num(technique['回音延迟']) * beatSeconds,
+      echo_duration_seconds: num(technique['回音持续']) * beatSeconds,
+      echo_start_freq: num(technique['回音开始频率']),
+      echo_end_freq:
+        technique['回音结束频率'] === null || technique['回音结束频率'] === undefined
+          ? -1
+          : num(technique['回音结束频率']),
+      echo_shape: num(technique['回音形状']),
+      beat_seconds: beatSeconds,
     });
   }
   return out;
@@ -542,21 +624,6 @@ export function parseDscText(text: string): Dict {
   return parsed;
 }
 
-interface Lane {
-  signature: string;
-  toneName: string;
-  voice: VoiceParams;
-  timbre: TimbreCurves;
-  timbreFilter: TimbreFilterValue;
-  notes: SynthesisNote[];
-  techniques: TechniqueEvent[];
-  followingTransitions: Record<string, FollowingTransition>;
-  coreContinuations: Record<string, CoreContinuation>;
-  bakedStages: Record<string, { core: BakedStageSegment[] }>;
-  phonemeSpecs: Record<string, PhonemeSpec[]>;
-  endSeconds: number;
-}
-
 interface RowInfo {
   index: number;
   row: Dict;
@@ -609,19 +676,17 @@ export function interpretProject(
     totalSamples = Math.min(totalSamples, totalSamplesLimit);
   }
   const totalSeconds = totalSamples / SAMPLE_RATE;
-  const lanes: Lane[] = [];
+  const requests: SynthesisRequest[] = [];
+  const rowLanes: RowLanePlan[] = [];
   for (const info of rowInfos) {
     const { row } = info;
     if (truthy(row['纯音乐'])) continue;
     const tone = resolveTone(project, row);
     let timbre: TimbreCurves;
     let voice: VoiceParams;
-    let signature: string;
-    let toneName = '';
     if (tone === null) {
       warnings.push(`row ${info.index}: no tone, using fallback timbre`);
       ({ timbre, voice } = fallbackTimbre());
-      signature = FALLBACK_TIMBRE_KEY;
     } else {
       const rawTimbre = tone['音色'];
       if (!isDict(rawTimbre)) {
@@ -629,49 +694,40 @@ export function interpretProject(
           `row ${info.index}: tone ${JSON.stringify(textOrEmpty(tone['名称']))} has no 音色 curves, using fallback`,
         );
         ({ timbre, voice } = fallbackTimbre());
-        signature = FALLBACK_TIMBRE_KEY;
-        toneName = textOrEmpty(tone['名称']);
       } else {
         timbre = convertTimbreCurves(rawTimbre);
         voice = voiceParams(tone);
-        signature = toneSignature(tone);
-        toneName = textOrEmpty(tone['名称']);
       }
     }
-    const startSeconds = info.startSamples / SAMPLE_RATE;
-    const rowResult = rowNotes(info.index, startSeconds, row, info.beatSeconds, frontendData);
+    const rowResult = rowNotes(info.index, 0, row, info.beatSeconds, frontendData);
     if (rowResult.notes.length === 0) continue;
-    const techniques = rowTechniques(startSeconds, row, info.beatSeconds);
-    const rowEndSeconds = startSeconds + info.rowSamples / SAMPLE_RATE;
-    let lane = lanes.find(
-      (candidate) =>
-        candidate.signature === signature &&
-        startSeconds >= candidate.endSeconds - 1e-9,
-    );
-    if (!lane) {
-      lane = {
-        signature,
-        toneName,
-        voice,
-        timbre,
-        timbreFilter: tone !== null ? timbreFilter(tone) : null,
-        notes: [],
-        techniques: [],
-        followingTransitions: {},
-        coreContinuations: {},
-        bakedStages: {},
-        phonemeSpecs: {},
-        endSeconds: rowEndSeconds,
-      };
-      lanes.push(lane);
-    }
-    lane.notes.push(...rowResult.notes);
-    lane.techniques.push(...techniques);
-    Object.assign(lane.followingTransitions, rowResult.following);
-    Object.assign(lane.coreContinuations, rowResult.coreContinuations);
-    Object.assign(lane.bakedStages, rowResult.bakedStages);
-    Object.assign(lane.phonemeSpecs, rowResult.phonemeSpecs);
-    lane.endSeconds = Math.max(lane.endSeconds, rowEndSeconds);
+    const techniques = rowTechniques(0, row, info.beatSeconds);
+    const notesSorted = [...rowResult.notes].sort((a, b) => a.start_seconds - b.start_seconds);
+    const requestIndex = requests.length;
+    requests.push({
+      format: 'supercharm-synthesis-request-v1',
+      sample_rate: SAMPLE_RATE,
+      total_seconds: info.rowSamples / SAMPLE_RATE,
+      notes: notesSorted,
+      voice,
+      timbre,
+      timbre_filter: tone !== null ? timbreFilter(tone) : null,
+      techniques,
+      clear_consonant_gain: Math.max(0, num(row['声乐曲清擦相对音量'], 1.0)),
+      following_transitions: rowResult.following,
+      core_continuations: rowResult.coreContinuations,
+      baked_stages: rowResult.bakedStages,
+      phoneme_specs: rowResult.phonemeSpecs,
+    });
+    rowLanes.push({
+      row_index: info.index,
+      request_index: requestIndex,
+      start_sample: info.startSamples,
+      start_seconds: info.startSamples / SAMPLE_RATE,
+      row_samples: info.rowSamples,
+      volume: Math.max(0, num(row['声乐曲音量'], 0.84)),
+      techniques,
+    });
   }
   const instruments: InstrumentRowPlan[] = [];
   for (const info of rowInfos) {
@@ -686,23 +742,5 @@ export function interpretProject(
       instruments.push(instrumentRow);
     }
   }
-  const requests: SynthesisRequest[] = lanes.map((lane) => {
-    const notesSorted = [...lane.notes].sort((a, b) => a.start_seconds - b.start_seconds);
-    return {
-      format: 'supercharm-synthesis-request-v1',
-      sample_rate: SAMPLE_RATE,
-      total_seconds: totalSeconds,
-      notes: notesSorted,
-      voice: lane.voice,
-      timbre: lane.timbre,
-      timbre_filter: lane.timbreFilter,
-      techniques: lane.techniques,
-      clear_consonant_gain: 1.0,
-      following_transitions: lane.followingTransitions,
-      core_continuations: lane.coreContinuations,
-      baked_stages: lane.bakedStages,
-      phoneme_specs: lane.phonemeSpecs,
-    };
-  });
-  return { totalSamples, totalSeconds, requests, instruments, warnings };
+  return { totalSamples, totalSeconds, requests, rowLanes, instruments, warnings };
 }

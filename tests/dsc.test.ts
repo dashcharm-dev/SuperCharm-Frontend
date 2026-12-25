@@ -44,7 +44,7 @@ describe('dsc standard-request conversion', () => {
     expect(plan.requests).toEqual(golden.requests);
   });
 
-  it('converts technique times from beats to absolute seconds and keeps row-start clear local', () => {
+  it('converts technique times from beats to absolute seconds and keeps row-local clear flags', () => {
     const data = loadData();
     const projectText = fs.readFileSync(
       path.join(ROOT, 'tests/fixtures/sample-project.json'),
@@ -52,7 +52,7 @@ describe('dsc standard-request conversion', () => {
     );
     const plan = interpretProject(parseDscText(projectText), data);
     const request = plan.requests[0];
-    expect(request.notes[0].put_clear_in_previous_note).toBe(false);
+    expect(request.notes[0].put_clear_in_previous_note).toBe(true);
     expect(request.notes[1].put_clear_in_previous_note).toBe(true);
     expect(request.techniques[0]).toMatchObject({
       type: 'trill',

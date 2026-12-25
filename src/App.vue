@@ -22,7 +22,8 @@ import {
 } from './core/rows';
 import type { RowTechniqueView, RowView } from './core/rows';
 import { mixInstrumentRow } from './core/midi';
-import { decodeWavPcm16, encodeWavPcm16, mixPcm16 } from './core/wav';
+import { decodeWavPcm16, encodeWavPcm16 } from './core/wav';
+import { applyAmplitudeEnvelope, applyEcho, softLimitSample } from './core/exportChain';
 import type { InstrumentRowPlan, PhonemizerData, SynthesisPlan } from './core/types';
 
 interface PanelState {
@@ -1882,45 +1883,52 @@ async function synthesizeInstruments(
   }));
 }
 
-function softLimitSample(value: number): number {
-  const knee = 0.95;
-  if (value > knee) {
-    const x = (value - knee) / (1 - knee);
-    return 1 - (1 - knee) * Math.exp(-x);
-  }
-  if (value < -knee) {
-    const x = (value + knee) / (1 - knee);
-    return -1 + (1 - knee) * Math.exp(x);
-  }
-  return value;
-}
-
-function mixWithInstruments(
-  vocalLanes: Int16Array[],
+function mixPlanAudio(
+  decoded: Array<{ sampleRate: number; channels: number; samples: Int16Array }>,
   instruments: Array<{ row: InstrumentRowPlan; samples: Float64Array }>,
-  totalSamples: number,
+  currentPlan: SynthesisPlan,
 ): Int16Array {
-  let length = Math.max(totalSamples, ...vocalLanes.map((lane) => lane.length));
+  const sampleRate = decoded[0]?.sampleRate ?? 16000;
+  let length = Math.max(currentPlan.totalSamples, 0);
   for (const instrument of instruments) {
-    const start = Math.round(instrument.row.start_seconds * 16000);
+    const start = Math.round(instrument.row.start_seconds * sampleRate);
     length = Math.max(length, start + instrument.samples.length);
   }
+  for (const lane of currentPlan.rowLanes) {
+    const wav = decoded[lane.request_index];
+    if (wav) length = Math.max(length, lane.start_sample + wav.samples.length);
+  }
   const sum = new Float64Array(length);
-  for (const lane of vocalLanes) {
-    for (let i = 0; i < lane.length; i += 1) sum[i] += lane[i] / 32767;
+  for (const lane of currentPlan.rowLanes) {
+    const wav = decoded[lane.request_index];
+    if (!wav) continue;
+    const channels = Math.max(1, wav.channels);
+    const frameCount = Math.floor(wav.samples.length / channels);
+    const rowSamples = new Float64Array(frameCount);
+    for (let index = 0; index < frameCount; index += 1) {
+      rowSamples[index] = (wav.samples[index * channels] / 32767) * lane.volume;
+    }
+    const withAmplitude = applyAmplitudeEnvelope(rowSamples, lane.techniques, wav.sampleRate);
+    const withEcho = applyEcho(withAmplitude, lane.techniques, wav.sampleRate);
+    const start = Math.round(lane.start_seconds * wav.sampleRate);
+    for (let index = 0; index < withEcho.length; index += 1) {
+      const target = start + index;
+      if (target >= length) break;
+      sum[target] += withEcho[index];
+    }
   }
   for (const instrument of instruments) {
-    const start = Math.round(instrument.row.start_seconds * 16000);
-    for (let i = 0; i < instrument.samples.length; i += 1) {
-      const index = start + i;
-      if (index >= length) break;
-      sum[index] += instrument.samples[i];
+    const start = Math.round(instrument.row.start_seconds * sampleRate);
+    for (let index = 0; index < instrument.samples.length; index += 1) {
+      const target = start + index;
+      if (target >= length) break;
+      sum[target] += instrument.samples[index];
     }
   }
   const mixed = new Int16Array(length);
-  for (let i = 0; i < length; i += 1) {
-    const sample = softLimitSample(sum[i]);
-    mixed[i] = Math.max(-32768, Math.min(32767, Math.round(sample * 32767)));
+  for (let index = 0; index < length; index += 1) {
+    const sample = softLimitSample(sum[index]);
+    mixed[index] = Math.max(-32768, Math.min(32767, Math.trunc(sample * 32767)));
   }
   return mixed;
 }
@@ -1943,14 +1951,7 @@ async function ensureSynthesized() {
     instrumentSoloSamples.set(lane.row.row_index, lane.samples);
   }
   const sampleRate = decoded[0]?.sampleRate ?? 16000;
-  const mixed =
-    instrumentLanes.length === 0
-      ? mixPcm16(decoded.map((lane) => lane.samples))
-      : mixWithInstruments(
-          decoded.map((lane) => lane.samples),
-          instrumentLanes,
-          plan.value.totalSamples,
-        );
+  const mixed = mixPlanAudio(decoded, instrumentLanes, plan.value);
   mixedSamplesCache = mixed;
   waveformVersion.value += 1;
   const wav = encodeWavPcm16(mixed, sampleRate);

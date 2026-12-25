@@ -1,5 +1,8 @@
 import { NOTE_AUTO_DEFAULTS, ROW_AUTO_DEFAULTS } from './autocompose';
-import type { PhonemizerData } from './types';
+import { isChineseChar, convertToPinyinStringArray, applyMandarinPhonemes } from './pinyin';
+import { createDefaultTimbre } from './defaultTimbre';
+import { segmentWords } from './wordSegment';
+import type { EnglishWordSyllable, PhonemizerData } from './types';
 
 type Dict = Record<string, unknown>;
 
@@ -17,10 +20,20 @@ interface LyricToken {
   wordEnd: boolean;
   auxDisplay: string;
   tieAfter: number;
+  duplicateSeq: number;
+  position: number;
 }
 
 const ENGLISH_LIKE = /^[a-zA-Z'.,\s-]+$/;
-const HAN_CHAR = /\p{Script=Han}/u;
+const KANA_CHAR = /^[\u30A0-\u30FF]$/;
+const ENGLISH_MARKER_R = '縟';
+const ENGLISH_MARKER_TR = '黜';
+const ENGLISH_MARKER_DR = '礎';
+const ENGLISH_MARKER_P = '鏷';
+const ENGLISH_MARKER_T = '鵜';
+const ENGLISH_MARKER_K = '錁';
+const ENGLISH_MARKER_TS = '嬨';
+const ENGLISH_MARKER_CH = '啓';
 const DEFAULT_TIMBRE = '女生1';
 const DEFAULT_KEY = 60;
 const DEFAULT_BPM = 88;
@@ -152,12 +165,18 @@ export function createBlankProject(
     采样频率: 16000,
     正在编辑的行的索引: 0,
     声乐曲: [createBlankRow(options.language ?? 'chinese', true, now)],
-    音色: [{ 名称: DEFAULT_TIMBRE }],
+    音色: [createDefaultTimbre()],
     打节拍: {},
     编曲: {},
     字典: {},
     谱曲: {},
-    全局音频: {},
+    全局音频: {
+      被人声滤波干湿比: 1,
+      音量: 1,
+      平移: 0,
+      文件名: null,
+      原始数据: '',
+    },
   };
 }
 
@@ -216,30 +235,11 @@ function pronunciationFor(lyric: string, data: PhonemizerData | null): Pronuncia
   return { native: rawPinyin, onset, nucleus, coda };
 }
 
-function makeSyllableToken(display: string, data: PhonemizerData | null): LyricToken {
-  const pron = pronunciationFor(display, data);
+function blankToken(): LyricToken {
   return {
     rest: false,
-    display,
-    origin: display,
-    native: pron.native,
-    onset: pron.onset,
-    nucleus: pron.nucleus,
-    coda: pron.coda,
-    leftAux: '',
-    rightAux: '',
-    continuation: 0,
-    wordEnd: true,
-    auxDisplay: '',
-    tieAfter: 0,
-  };
-}
-
-function makeRestToken(display: string): LyricToken {
-  return {
-    rest: true,
-    display,
-    origin: display,
+    display: '',
+    origin: '',
     native: '',
     onset: '',
     nucleus: '',
@@ -250,7 +250,30 @@ function makeRestToken(display: string): LyricToken {
     wordEnd: false,
     auxDisplay: '',
     tieAfter: 0,
+    duplicateSeq: 0,
+    position: 0,
   };
+}
+
+function makeSyllableToken(display: string, data: PhonemizerData | null): LyricToken {
+  const pron = pronunciationFor(display, data);
+  const token = blankToken();
+  token.display = display;
+  token.origin = display;
+  token.native = pron.native;
+  token.onset = pron.onset;
+  token.nucleus = pron.nucleus;
+  token.coda = pron.coda;
+  token.wordEnd = true;
+  return token;
+}
+
+function makeRestToken(display: string): LyricToken {
+  const token = blankToken();
+  token.rest = true;
+  token.display = display;
+  token.origin = display;
+  return token;
 }
 
 function isRestPunctuation(ch: string, language: string): boolean {
@@ -262,14 +285,138 @@ function isRestPunctuation(ch: string, language: string): boolean {
 function tokenizeChinese(group: string, data: PhonemizerData | null): LyricToken[] {
   const tokens: LyricToken[] = [];
   for (const ch of group) {
-    if (ch === ' ') continue;
-    if (isRestPunctuation(ch, 'chinese')) {
-      tokens.push(makeRestToken(ch));
-      continue;
+    const token = blankToken();
+    tokens.push(token);
+    if (ch === '，' || ch === '。') {
+      token.display = ch;
+      token.origin = ch;
+      token.rest = true;
     }
-    tokens.push(makeSyllableToken(ch, data));
   }
-  return tokens;
+  if (data?.pinyin) {
+    const results = convertToPinyinStringArray(group, data.pinyin);
+    for (const result of results) {
+      const token = tokens[result.old_string_index];
+      if (!token) continue;
+      const phonemes = applyMandarinPhonemes(result.pinyin);
+      token.native = result.pinyin;
+      if (phonemes) {
+        token.onset = phonemes.onset;
+        token.nucleus = phonemes.nucleus;
+        token.coda = phonemes.coda;
+      } else {
+        const fallback = pronunciationFor(group[result.old_string_index] ?? '', data);
+        token.onset = fallback.onset;
+        token.nucleus = fallback.nucleus;
+        token.coda = fallback.coda;
+      }
+      const char = group[result.old_string_index];
+      if (char) {
+        token.display = char;
+        token.origin = char;
+      }
+    }
+  } else {
+    for (let index = 0; index < group.length; index += 1) {
+      const char = group[index];
+      if (char === '，' || char === '。') continue;
+      if (!isChineseChar(char)) continue;
+      const token = tokens[index];
+      const pron = pronunciationFor(char, data);
+      token.native = pron.native;
+      token.onset = pron.onset;
+      token.nucleus = pron.nucleus;
+      token.coda = pron.coda;
+      token.display = char;
+      token.origin = char;
+    }
+  }
+
+  const markWordEnds = (segment: string, offset: number) => {
+    if (!segment) return;
+    const words = segmentWords(segment);
+    let accumulated = 0;
+    for (const word of words) {
+      accumulated += word.length;
+      const token = tokens[offset + accumulated - 1];
+      if (token) token.wordEnd = true;
+    }
+  };
+  let segment = '';
+  let segmentStart = 0;
+  for (let index = 0; index <= group.length; index += 1) {
+    const char = group[index];
+    if (index === group.length || char === ',' || char === '.' || char === '。' || char === '，') {
+      markWordEnds(segment, segmentStart);
+      segment = '';
+      segmentStart = index + 1;
+    } else {
+      segment += char;
+    }
+  }
+
+  return tokens.filter((token) => token.display.length > 0);
+}
+
+function cleanEnglishPhoneme(value: string): string {
+  let out = value;
+  out = out.replaceAll('__phonetic_symbol_28a_', '');
+  out = out.replaceAll('__phonetic_symbol_259_', '');
+  out = out.replaceAll('ː', ':');
+  out = out.replaceAll('u:', 'u');
+  out = out.replaceAll('i:', 'i');
+  out = out.replaceAll('__phonetic_symbol_254_:', 'ɔ');
+  out = out.replaceAll('__phonetic_symbol_251_:', 'ɑ');
+  out = out.replaceAll(':', '');
+  out = out.replaceAll('ɹ', 'r');
+  out = out.replaceAll('ɫ', 'l');
+  out = out.replaceAll('ɝ', 'ɜ');
+  out = out.replaceAll('ɚ', 'ә');
+  out = out.replaceAll('(r)', '');
+  out = out.replaceAll('dz', 'ʣ');
+  out = out.replaceAll('ts', 'ʦ');
+  out = out.replaceAll('dʒ', 'ʤ');
+  out = out.replaceAll('tʃ', 'ʧ');
+  out = out.replaceAll('ɡ', 'g');
+  out = out.replaceAll('e', 'ɛ');
+  out = out.replaceAll('ɛi', 'eɪ');
+  out = out.replaceAll('ɛɪ', 'eɪ');
+  return out;
+}
+
+function convertEnglishPhoneme(value: string): string {
+  let out = value;
+  out = out.replaceAll("'", '');
+  out = out.replaceAll('"', '');
+  out = out.replaceAll('ˈ', '');
+  out = out.replaceAll('.', '');
+  out = out.replaceAll('ˌ', '');
+  out = out.replaceAll(',', '');
+  out = cleanEnglishPhoneme(out);
+  out = out.replaceAll('tɹ̥ʷ', ENGLISH_MARKER_TR);
+  out = out.replaceAll('tr', ENGLISH_MARKER_TR);
+  out = out.replaceAll('dɹʷ', ENGLISH_MARKER_DR);
+  out = out.replaceAll('dr', ENGLISH_MARKER_DR);
+  out = out.replaceAll('r', ENGLISH_MARKER_R);
+  out = out.replaceAll('p', ENGLISH_MARKER_P);
+  out = out.replaceAll('t', ENGLISH_MARKER_T);
+  out = out.replaceAll('k', ENGLISH_MARKER_K);
+  out = out.replaceAll('ʦ', ENGLISH_MARKER_TS);
+  out = out.replaceAll('ʧ', ENGLISH_MARKER_CH);
+  out = out.replaceAll('b', 'p');
+  out = out.replaceAll('d', 't');
+  out = out.replaceAll('g', 'k');
+  out = out.replaceAll('ʣ', 'ʦ');
+  out = out.replaceAll('ʤ', 'ʧ');
+  out = out.replaceAll(ENGLISH_MARKER_TR, 'tɹ̥ʷʰ');
+  out = out.replaceAll(ENGLISH_MARKER_DR, 'tɹ̥ʷ');
+  out = out.replaceAll(ENGLISH_MARKER_R, 'ɹʷ');
+  out = out.replaceAll(ENGLISH_MARKER_P, 'pʰ');
+  out = out.replaceAll(ENGLISH_MARKER_T, 'tʰ');
+  out = out.replaceAll(ENGLISH_MARKER_K, 'kʰ');
+  out = out.replaceAll(ENGLISH_MARKER_TS, 'ʦʰ');
+  out = out.replaceAll(ENGLISH_MARKER_CH, 'ʧʰ');
+  return out;
 }
 
 function tokenizeJapanese(group: string, data: PhonemizerData | null): LyricToken[] {
@@ -280,39 +427,74 @@ function tokenizeJapanese(group: string, data: PhonemizerData | null): LyricToke
       tokens.push(makeRestToken(ch));
       continue;
     }
-    if (HAN_CHAR.test(ch)) {
-      tokens.push(makeSyllableToken(ch, data));
+    if (KANA_CHAR.test(ch)) {
+      const token = makeSyllableToken(ch, null);
+      token.native = ch;
+      token.wordEnd = true;
+      tokens.push(token);
       continue;
     }
-    tokens.push(makeSyllableToken(ch, null));
+    tokens.push(makeSyllableToken(ch, data));
   }
   return tokens;
 }
 
-function tokenizeEnglish(group: string): LyricToken[] {
+function tokenizeEnglish(group: string, data: PhonemizerData | null): LyricToken[] {
   const tokens: LyricToken[] = [];
   for (const rawPiece of group.split(' ')) {
     if (!rawPiece) continue;
-    let word = rawPiece;
-    let trailing = '';
-    if (word.length > 0 && (word.endsWith(',') || word.endsWith('.'))) {
-      trailing = word.slice(-1);
-      word = word.slice(0, -1);
+    const pieces: string[] = [];
+    if (rawPiece.endsWith(',') || rawPiece.endsWith('.')) {
+      pieces.push(rawPiece.slice(0, -1), rawPiece.slice(-1));
+    } else {
+      pieces.push(rawPiece);
     }
-    if (word) {
-      const token = makeSyllableToken(word, null);
-      token.native = word.toLowerCase();
-      token.wordEnd = true;
-      tokens.push(token);
+    for (const piece of pieces) {
+      if (!piece) continue;
+      if (piece === ',' || piece === '.') {
+        tokens.push(makeRestToken(piece));
+        continue;
+      }
+      const syllables = data?.englishWords?.get(piece) ?? data?.englishWords?.get(piece.toLowerCase());
+      if (!syllables || syllables.length === 0) {
+        const token = makeSyllableToken(piece, null);
+        token.native = piece.toLowerCase();
+        token.wordEnd = true;
+        tokens.push(token);
+        continue;
+      }
+      let offset = 0;
+      for (let index = 0; index < syllables.length; index += 1) {
+        const entry = syllables[index] as EnglishWordSyllable;
+        const token = blankToken();
+        const spellingLength = entry[0].length;
+        const onset = entry[2] ?? '';
+        let nucleus = entry[3] ?? '';
+        token.native = `${entry[1] ?? ''}${onset}${nucleus}${entry[4] ?? ''}${entry[5] ?? ''}`;
+        if (onset === 'f' && nucleus.startsWith('u')) {
+          nucleus = `ʋ${nucleus.slice(1)}`;
+        }
+        token.leftAux = convertEnglishPhoneme(entry[1] ?? '');
+        token.onset = convertEnglishPhoneme(onset);
+        token.nucleus = convertEnglishPhoneme(nucleus);
+        token.coda = convertEnglishPhoneme(entry[4] ?? '').replaceAll('l', 'ɫ');
+        token.rightAux = convertEnglishPhoneme(entry[5] ?? '');
+        token.display = piece.substr(offset, spellingLength);
+        offset += spellingLength;
+        token.origin = piece;
+        token.continuation = index;
+        token.wordEnd = index === syllables.length - 1;
+        token.auxDisplay = '';
+        tokens.push(token);
+      }
     }
-    if (trailing) tokens.push(makeRestToken(trailing));
   }
   return tokens;
 }
 
 function tokenizeGroup(group: string, language: string, data: PhonemizerData | null): LyricToken[] {
   if (!group.trim()) return [];
-  if (ENGLISH_LIKE.test(group)) return tokenizeEnglish(group);
+  if (ENGLISH_LIKE.test(group)) return tokenizeEnglish(group, data);
   if (language === 'japanese') return tokenizeJapanese(group, data);
   return tokenizeChinese(group, data);
 }
@@ -325,6 +507,73 @@ function mapPunctuationForGroup(ch: string, previousEnglish: boolean, language: 
     return language === 'japanese' ? '、' : '，';
   }
   return ch;
+}
+
+function isLastSegmentToken(tokens: LyricToken[], index: number): boolean {
+  return index + 1 >= tokens.length || tokens[index + 1].continuation === 0;
+}
+
+function assignDuplicateSequence(tokens: LyricToken[]): void {
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (!isLastSegmentToken(tokens, index)) continue;
+    const token = tokens[index];
+    if (token.duplicateSeq !== 0) continue;
+    let seq = 1;
+    for (let other = 0; other < tokens.length; other += 1) {
+      if (!isLastSegmentToken(tokens, other)) continue;
+      const candidate = tokens[other];
+      if (candidate.origin === token.origin) {
+        candidate.duplicateSeq = seq;
+        seq += 1;
+      }
+    }
+  }
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.continuation === 0 || token.duplicateSeq !== 0) continue;
+    const start = index - token.continuation;
+    if (start < 0) continue;
+    const root = tokens[start];
+    if (root.origin !== token.origin) continue;
+    for (let cursor = start; cursor <= index; cursor += 1) {
+      if (tokens[cursor].origin === token.origin) {
+        tokens[cursor].duplicateSeq = token.duplicateSeq;
+      }
+    }
+  }
+}
+
+function normalizePositionText(result: string, positions: number[]): string {
+  let index = result.length - 1;
+  for (; index >= 0; index -= 1) {
+    const ch = result[index];
+    if (ch !== '，' && ch !== '。' && ch !== '、' && ch !== '.' && ch !== ',') break;
+  }
+  if (index >= 0 && result[index] === ' ') {
+    for (let cursor = 0; cursor < positions.length; cursor += 1) {
+      if (positions[cursor] >= index) positions[cursor] -= 1;
+    }
+    return `${result.slice(0, index)}${result.slice(index + 1)}`;
+  }
+  return result;
+}
+
+function computePositions(tokens: LyricToken[]): void {
+  let result = '';
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index];
+    if (token.continuation !== 0) continue;
+    token.position = result.length;
+    const display = token.origin;
+    if (index !== 0 && ENGLISH_LIKE.test(display)) result += ' ';
+    result += display;
+    if (ENGLISH_LIKE.test(display)) result += ' ';
+  }
+  const positions = tokens.map((token) => token.position);
+  normalizePositionText(result, positions);
+  for (let index = 0; index < tokens.length; index += 1) {
+    tokens[index].position = positions[index];
+  }
 }
 
 function tokenizeLyric(text: string, language: string, data: PhonemizerData | null): LyricToken[] {
@@ -344,6 +593,8 @@ function tokenizeLyric(text: string, language: string, data: PhonemizerData | nu
   }
 
   const tokens = groups.flatMap((group) => tokenizeGroup(group, language, data));
+  assignDuplicateSequence(tokens);
+  computePositions(tokens);
   assignTies(tokens, text);
   return tokens;
 }
@@ -389,7 +640,7 @@ function assignTies(tokens: LyricToken[], text: string): void {
   }
 }
 
-function noteFromToken(token: LyricToken, position: number): Dict {
+function noteFromToken(token: LyricToken): Dict {
   const note = defaultNote();
   const auto = note['自动谱曲'] as Dict;
   auto['节拍结束'] = token.wordEnd;
@@ -406,19 +657,16 @@ function noteFromToken(token: LyricToken, position: number): Dict {
   syllable['辅助显示'] = token.auxDisplay;
   syllable['原文'] = token.origin;
   syllable['分身'] = token.continuation;
-  syllable['句子中的位置'] = position;
+  syllable['原文重复序号'] = token.duplicateSeq || 1;
+  syllable['句子中的位置'] = token.position;
   syllable['词的结束'] = token.wordEnd;
   return note;
 }
 
 function buildNotes(tokens: LyricToken[]): Dict[] {
   const notes: Dict[] = [];
-  let position = 0;
   for (const token of tokens) {
-    const note = noteFromToken(token, position);
-    notes.push(note);
-    position += token.display.length;
-    if (ENGLISH_LIKE.test(token.display)) position += 1;
+    notes.push(noteFromToken(token));
     for (let tie = 0; tie < token.tieAfter; tie += 1) {
       const tied = defaultNote();
       tied['连音'] = true;
@@ -546,6 +794,15 @@ function mergeOldNotes(newNotes: Dict[], oldNotes: Dict[]): void {
   }
 }
 
+export function attachLegacyPronunciation(notes: Dict[], language: string): void {
+  if (notes.length === 0) return;
+  const legacy = (globalThis as {
+    LegacyPronunciation?: { attachToRow?: (row: Dict) => void };
+  }).LegacyPronunciation;
+  if (!legacy || typeof legacy.attachToRow !== 'function') return;
+  legacy.attachToRow({ 语种: language, 音符: notes });
+}
+
 export function applyLyricToRow(
   row: Dict,
   rawText: string,
@@ -573,12 +830,14 @@ export function applyLyricToRow(
     syllable['休止符'] = true;
     syllable['音符显示'] = normalized;
     syllable['原文'] = normalized;
+    attachLegacyPronunciation([note], language);
     row['音符'] = [note];
     return [note];
   }
 
   const tokens = tokenizeLyric(normalized, language, phonemizerData);
   const newNotes = buildNotes(tokens);
+  attachLegacyPronunciation(newNotes, language);
   mergeOldNotes(newNotes, oldNotes);
   row['音符'] = newNotes;
   return newNotes;

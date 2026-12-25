@@ -1,5 +1,11 @@
 import { createPhonemizerData } from './phonemizer';
-import type { G2pTable, PhonemizerData } from './types';
+import type {
+  EnglishWordSyllable,
+  G2pTable,
+  PhonemizerData,
+  PinyinResources,
+  StageTemplate,
+} from './types';
 
 let cached: Promise<PhonemizerData> | null = null;
 
@@ -27,12 +33,44 @@ export async function loadPhonemizerData(base = '/data'): Promise<PhonemizerData
         throw new Error(`failed to load g2p table: HTTP ${g2pResponse.status}`);
       }
       const g2p = (await g2pResponse.json()) as G2pTable;
-      const lexiconRaw = await fetchMaybeGzipJson(`${base}/mandarin-lexicon.json.gz`);
+      const [
+        lexiconRaw,
+        templatesResponse,
+        pinyinDict,
+        pinyinPhrases,
+        chineseSimplified,
+        englishWordEntries,
+      ] = await Promise.all([
+        fetchMaybeGzipJson(`${base}/mandarin-lexicon.json.gz`),
+        fetch(`${base}/mandarin-stage-templates.json`),
+        fetchMaybeGzipJson(`${base}/pinyin-dict.json.gz`),
+        fetchMaybeGzipJson(`${base}/pinyin-phrases.json.gz`),
+        fetchMaybeGzipJson(`${base}/chinese-simplified.json.gz`),
+        fetchMaybeGzipJson(`${base}/english-word-map.json.gz`),
+      ]);
+      if (!templatesResponse.ok) {
+        throw new Error(`failed to load stage templates: HTTP ${templatesResponse.status}`);
+      }
+      const templatesRaw = (await templatesResponse.json()) as {
+        templates?: Record<string, StageTemplate>;
+      };
       const lexicon =
         typeof lexiconRaw === 'object' && lexiconRaw !== null
           ? (lexiconRaw as Record<string, unknown>)
           : {};
-      return createPhonemizerData(g2p, lexicon);
+      const data = createPhonemizerData(g2p, lexicon);
+      data.stageTemplates = templatesRaw.templates ?? {};
+      data.pinyin = {
+        pinyinDict: (pinyinDict as PinyinResources['pinyinDict']) ?? {},
+        pinyinPhrases: (pinyinPhrases as PinyinResources['pinyinPhrases']) ?? {},
+        chineseSimplified: (chineseSimplified as PinyinResources['chineseSimplified']) ?? {},
+      };
+      if (Array.isArray(englishWordEntries)) {
+        data.englishWords = new Map(
+          englishWordEntries as Array<[string, EnglishWordSyllable[]]>,
+        );
+      }
+      return data;
     })().catch((error) => {
       cached = null;
       throw error;

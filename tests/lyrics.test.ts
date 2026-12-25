@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -8,11 +9,49 @@ import { applyLyricToRow, createBlankProject, createBlankRow } from '../src/core
 import { buildRowViews } from '../src/core/rows';
 import { autoComposeProject } from '../src/core/autocompose';
 import { interpretProject } from '../src/core/dsc';
-import type { G2pTable, PhonemizerData } from '../src/core/types';
+import type { G2pTable, PhonemizerData, StageTemplate } from '../src/core/types';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+function readGzipJson<T>(relative: string): T {
+  return JSON.parse(
+    zlib.gunzipSync(fs.readFileSync(path.join(ROOT, 'public/data', relative))).toString('utf8'),
+  ) as T;
+}
+
+let segmentitLoaded = false;
+function loadSegmentit(): void {
+  if (segmentitLoaded) return;
+  const source = fs.readFileSync(path.join(ROOT, 'public/vendor/segmentit.js'), 'utf8');
+  const context: Record<string, unknown> = {};
+  context.self = context;
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  (globalThis as unknown as Record<string, unknown>).Segmentit = context.Segmentit;
+  segmentitLoaded = true;
+}
+
+let legacyPronunciationLoaded = false;
+function loadLegacyPronunciation(): void {
+  if (legacyPronunciationLoaded) return;
+  const source = fs.readFileSync(
+    path.join(ROOT, 'public/vendor/legacy-pronunciation.js'),
+    'utf8',
+  );
+  const context: Record<string, unknown> = { console };
+  context.self = context;
+  context.window = context;
+  context.globalThis = context;
+  vm.createContext(context);
+  vm.runInContext(source, context);
+  (globalThis as unknown as Record<string, unknown>).LegacyPronunciation =
+    context.LegacyPronunciation;
+  legacyPronunciationLoaded = true;
+}
+
 function loadData(): PhonemizerData {
+  loadSegmentit();
+  loadLegacyPronunciation();
   const g2p = JSON.parse(
     fs.readFileSync(path.join(ROOT, 'public/data/mandarin-g2p.json'), 'utf8'),
   ) as G2pTable;
@@ -21,7 +60,21 @@ function loadData(): PhonemizerData {
       .gunzipSync(fs.readFileSync(path.join(ROOT, 'public/data/mandarin-lexicon.json.gz')))
       .toString('utf8'),
   ) as Record<string, unknown>;
-  return createPhonemizerData(g2p, lexicon);
+  const data = createPhonemizerData(g2p, lexicon);
+  const templates = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'public/data/mandarin-stage-templates.json'), 'utf8'),
+  ) as { templates?: Record<string, StageTemplate> };
+  data.stageTemplates = templates.templates;
+  data.pinyin = {
+    pinyinDict: readGzipJson('pinyin-dict.json.gz'),
+    pinyinPhrases: readGzipJson('pinyin-phrases.json.gz'),
+    chineseSimplified: readGzipJson('chinese-simplified.json.gz'),
+  };
+  const englishEntries = readGzipJson<Array<[string, import('../src/core/types').EnglishWordSyllable[]]>>(
+    'english-word-map.json.gz',
+  );
+  data.englishWords = new Map(englishEntries);
+  return data;
 }
 
 describe('lyric input parsing', () => {
@@ -74,15 +127,24 @@ describe('lyric input parsing', () => {
       expect(note['右侧吐字自动']).toBe(true);
     }
     const first = notes[0]['音节发音'] as Record<string, unknown>;
-    expect(first['原生表音法的音节']).toBe('jin');
+    expect(first['发音详细参数']).toBeTruthy();
+    expect(first['原生表音法的音节']).toBe('jin1');
     expect(first['左核心辅音']).toBe('tɕ');
     expect(first['核心元音']).toBe('i');
     expect(first['右核心辅音']).toBe('n');
     expect(first['原文']).toBe('今');
+    expect(first['词的结束']).toBe(false);
+    expect((notes[1]['音节发音'] as Record<string, unknown>)['词的结束']).toBe(true);
+    expect((notes[1]['音节发音'] as Record<string, unknown>)['原文重复序号']).toBe(1);
+    expect((notes[11]['音节发音'] as Record<string, unknown>)['原文重复序号']).toBe(2);
+    expect((notes[2]['音节发音'] as Record<string, unknown>)['词的结束']).toBe(true);
+    expect((notes[3]['音节发音'] as Record<string, unknown>)['词的结束']).toBe(false);
+    expect((notes[4]['音节发音'] as Record<string, unknown>)['词的结束']).toBe(true);
     const rest = notes[7]['音节发音'] as Record<string, unknown>;
     expect(rest['音符显示']).toBe('，');
     expect(rest['原文']).toBe('，');
     expect(rest['左核心辅音']).toBe('');
+    expect(notes[7]['自动谱曲']).toMatchObject({ 节拍结束: false });
   });
 
   it('clears notes for empty lyrics and handles punctuation-only lyrics', () => {
@@ -152,8 +214,14 @@ describe('lyric input parsing', () => {
     const row = createBlankRow('english', true, 0);
     applyLyricToRow(row, 'hello world', 'english', data);
     let notes = row['音符'] as Array<Record<string, unknown>>;
-    expect(notes).toHaveLength(2);
+    expect(notes).toHaveLength(3);
     expect(notes.map((note) => (note['音节发音'] as Record<string, unknown>)['音符显示'])).toEqual([
+      'hel',
+      'lo',
+      'world',
+    ]);
+    expect(notes.map((note) => (note['音节发音'] as Record<string, unknown>)['原文'])).toEqual([
+      'hello',
       'hello',
       'world',
     ]);
@@ -163,6 +231,67 @@ describe('lyric input parsing', () => {
     notes = row['音符'] as Array<Record<string, unknown>>;
     expect(notes).toHaveLength(5);
     expect(row['语种']).toBe('japanese');
+  });
+
+  it('matches the original English syllable fields from the genuine fixture', () => {
+    const fixture = JSON.parse(
+      zlib
+        .gunzipSync(
+          fs.readFileSync(path.join(ROOT, 'tests/fixtures/autocompose/genuine-try.input.json.gz')),
+        )
+        .toString('utf8'),
+    ) as { 声乐曲: Array<Record<string, unknown>> };
+    const expectedNotes = fixture['声乐曲'][0]['音符'] as Array<Record<string, unknown>>;
+    const row = createBlankRow('english', true, 0);
+    applyLyricToRow(row, 'Would you, just give it a chance', 'english', data);
+    const actualNotes = row['音符'] as Array<Record<string, unknown>>;
+    expect(actualNotes).toHaveLength(expectedNotes.length);
+    for (let index = 0; index < expectedNotes.length; index += 1) {
+      const actual = actualNotes[index]['音节发音'] as Record<string, unknown>;
+      const expected = expectedNotes[index]['音节发音'] as Record<string, unknown>;
+      for (const key of [
+        '休止符',
+        '左附属辅音',
+        '左核心辅音',
+        '核心元音',
+        '右核心辅音',
+        '右附属辅音',
+        '原生表音法的音节',
+        '音符显示',
+        '辅助显示',
+        '原文',
+        '分身',
+        '原文重复序号',
+        '句子中的位置',
+        '词的结束',
+      ]) {
+        expect(actual[key], `note ${index} ${key}`).toEqual(expected[key]);
+      }
+    }
+  });
+
+  it('regenerates the original detailed pronunciation parameters from a stripped fixture', () => {
+    const fixture = JSON.parse(
+      zlib
+        .gunzipSync(
+          fs.readFileSync(path.join(ROOT, 'tests/fixtures/autocompose/genuine-try.expected.json.gz')),
+        )
+        .toString('utf8'),
+    ) as { 声乐曲: Array<Record<string, unknown>> };
+    const stripped = JSON.parse(JSON.stringify(fixture)) as { 声乐曲: Array<Record<string, unknown>> };
+    for (const row of stripped['声乐曲']) {
+      for (const note of (row['音符'] as Array<Record<string, unknown>>) ?? []) {
+        const syllable = note['音节发音'] as Record<string, unknown>;
+        delete syllable['发音详细参数'];
+      }
+    }
+    const legacy = (globalThis as unknown as {
+      LegacyPronunciation: { attachToRow: (row: Record<string, unknown>) => void };
+    }).LegacyPronunciation;
+    for (const row of stripped['声乐曲']) legacy.attachToRow(row);
+    expect(stripped['声乐曲'].map((row) => row['音符'])).toEqual(
+      fixture['声乐曲'].map((row) => row['音符']),
+    );
   });
 
   it('produces a renderable and synthesizable project after lyric commit', () => {
@@ -180,6 +309,16 @@ describe('lyric input parsing', () => {
     expect(plan.requests).toHaveLength(1);
     expect(plan.requests[0].notes).toHaveLength(11);
     expect(plan.totalSeconds).toBeGreaterThan(0);
+    const baked = plan.requests[0].baked_stages;
+    expect(Object.keys(baked)).toHaveLength(11);
+    expect(baked['n0'].core.map((segment) => segment.type)).toEqual([
+      'clear_fricative',
+      'voiced_consonant_after_voiceless',
+      'voiced_core',
+      'voiced_consonant',
+    ]);
+    expect(baked['n0'].core.every((segment) => segment.duration > 0)).toBe(true);
+    expect(baked['n0'].core[0].volume_envelope?.length).toBe(3);
 
     const composed = autoComposeProject(project, 0);
     expect(composed.warnings).toEqual([]);

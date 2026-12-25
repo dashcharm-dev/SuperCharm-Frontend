@@ -28,12 +28,57 @@ export interface G2pTable {
   [key: string]: unknown;
 }
 
+export interface StageTemplateAnchor {
+  X?: number;
+  Y?: number;
+  LeftDx?: number;
+  LeftDy?: number;
+  RightDx?: number;
+  RightDy?: number;
+}
+
+export interface StageTemplateStage {
+  key: string;
+  stageType: string;
+  geo: number;
+  cfGeo?: number;
+  preVoicedGeo?: number;
+  placement?: string;
+  idx?: number;
+  startKey: string;
+  endKey: string;
+  cfl?: boolean;
+  ctr?: boolean;
+  ift?: boolean;
+  sct?: number;
+  ect?: number;
+  scf?: number;
+  ecf?: number;
+  vol?: StageTemplateAnchor[];
+}
+
+export interface StageTemplate {
+  stages: StageTemplateStage[];
+  totalGeo?: number;
+}
+
+export interface PinyinResources {
+  pinyinDict: Record<string, string>;
+  pinyinPhrases: Record<string, string>;
+  chineseSimplified: Record<string, string>;
+}
+
+export type EnglishWordSyllable = [string, string, string, string, string, string];
+
 export interface PhonemizerData {
   g2p: G2pTable;
   lexicon: Record<string, unknown>;
   symbolNatural: Record<string, number>;
   symbolStretch: Record<string, number>;
   alphabet: string[];
+  stageTemplates?: Record<string, StageTemplate>;
+  pinyin?: PinyinResources;
+  englishWords?: Map<string, EnglishWordSyllable[]>;
 }
 
 export interface TimbreValuePoint {
@@ -119,6 +164,14 @@ export interface TechniqueEvent {
   peak_at: number;
   increase: boolean;
   sine_ratio: number;
+  strength_increase?: boolean | null;
+  rate_gradient?: number;
+  echo_delay_seconds?: number;
+  echo_duration_seconds?: number;
+  echo_start_freq?: number;
+  echo_end_freq?: number;
+  echo_shape?: number;
+  beat_seconds?: number;
 }
 
 export interface VolumeEnvelopeAnchor {
@@ -219,10 +272,21 @@ export interface InstrumentRowPlan {
   techniques: InstrumentTechniquePlan[];
 }
 
+export interface RowLanePlan {
+  row_index: number;
+  request_index: number;
+  start_sample: number;
+  start_seconds: number;
+  row_samples: number;
+  volume: number;
+  techniques: TechniqueEvent[];
+}
+
 export interface SynthesisPlan {
   totalSamples: number;
   totalSeconds: number;
   requests: SynthesisRequest[];
+  rowLanes: RowLanePlan[];
   instruments: InstrumentRowPlan[];
   warnings: string[];
 }

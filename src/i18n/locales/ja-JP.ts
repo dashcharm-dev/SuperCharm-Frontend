@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     'すべて再生（選択なし）\n選択部分を再生（選択あり）\nCtrl Alt または Shift を押しながらで前回の再生範囲を繰り返す',
   'toolbar.play': '再生',
+  'toolbar.stopTitle': '再生を停止',
+  'toolbar.stop': '停止',
   'toolbar.expandTitle': '再生時に楽譜を自動展開',
   'toolbar.expand': '展開',
   'toolbar.exportTitle': '声楽曲をエクスポート',
@@ -92,6 +94,9 @@ export default {
   'editor.pasteScore': '楽譜を貼り付け',
   'editor.mark': 'マーク',
   'editor.rowComment': '行コメント',
+  'editor.collapseRow': '上に収納',
+  'editor.emptyRow': '（空の行）',
+  'editor.pureMusicRow': '（純音楽）',
   'editor.rulerWhole': '長線=♩',
   'editor.rulerQuarter': '長線=1/4 四分音符',
   'editor.brand': 'SuperCharm',

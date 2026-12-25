@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     '播放全部（沒有選取）\n播放選取部分（有選取）\n按住 Ctrl Alt 或 Shift 重複上次的播放範圍',
   'toolbar.play': '播放',
+  'toolbar.stopTitle': '停止播放',
+  'toolbar.stop': '停止',
   'toolbar.expandTitle': '播放時，自動展開樂譜',
   'toolbar.expand': '展開',
   'toolbar.exportTitle': '匯出聲樂曲',
@@ -92,6 +94,9 @@ export default {
   'editor.pasteScore': '貼上歌譜',
   'editor.mark': '做標記',
   'editor.rowComment': '行註解',
+  'editor.collapseRow': '向上收起',
+  'editor.emptyRow': '（空白行）',
+  'editor.pureMusicRow': '（純音樂）',
   'editor.rulerWhole': '長線=♩',
   'editor.rulerQuarter': '長線=1/4 四分音符',
   'editor.brand': '超市唱 SuperCharm',

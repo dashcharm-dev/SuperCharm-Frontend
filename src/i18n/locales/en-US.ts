@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     'Play all (no selection)\nPlay selection (if selected)\nHold Ctrl Alt or Shift to repeat the last playback range',
   'toolbar.play': 'Play',
+  'toolbar.stopTitle': 'Stop playback',
+  'toolbar.stop': 'Stop',
   'toolbar.expandTitle': 'Automatically expand score during playback',
   'toolbar.expand': 'Expand',
   'toolbar.exportTitle': 'Export vocal music',
@@ -93,6 +95,9 @@ export default {
   'editor.pasteScore': 'Paste score',
   'editor.mark': 'Mark',
   'editor.rowComment': 'Row comment',
+  'editor.collapseRow': 'Collapse upward',
+  'editor.emptyRow': '(Empty row)',
+  'editor.pureMusicRow': '(Instrumental)',
   'editor.rulerWhole': 'Long line = ♩',
   'editor.rulerQuarter': 'Long line = 1/4 quarter note',
   'editor.brand': 'SuperCharm',

@@ -15,6 +15,8 @@ export default {
   'toolbar.playTitle':
     '전체 재생(선택 없음)\n선택 부분 재생(선택 있음)\nCtrl Alt 또는 Shift를 누르면 마지막 재생 범위 반복',
   'toolbar.play': '재생',
+  'toolbar.stopTitle': '재생 정지',
+  'toolbar.stop': '정지',
   'toolbar.expandTitle': '재생 시 악보 자동 펼치기',
   'toolbar.expand': '펼치기',
   'toolbar.exportTitle': '성악곡(聲樂曲) 내보내기',
@@ -92,6 +94,9 @@ export default {
   'editor.pasteScore': '악보 붙여넣기',
   'editor.mark': '표시하기',
   'editor.rowComment': '행 주석',
+  'editor.collapseRow': '위로 접기',
+  'editor.emptyRow': '(빈 행)',
+  'editor.pureMusicRow': '(순음악)',
   'editor.rulerWhole': '긴 선=♩',
   'editor.rulerQuarter': '긴 선=1/4 사분음표(四分音符)',
   'editor.brand': 'SuperCharm',

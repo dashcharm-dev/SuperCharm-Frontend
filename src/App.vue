@@ -5,6 +5,16 @@ import type { Locale, MessageKey } from './i18n';
 import { requestHealth, requestSynthesis } from './bridge/api';
 import { loadPhonemizerData } from './core/assets';
 import { interpretProject, parseDscText } from './core/dsc';
+import {
+  STAFF_BOTTOM_PITCH,
+  STAFF_HEIGHT,
+  STAFF_TOP_PITCH,
+  buildRowViews,
+  karaokeProgress,
+  pitchToStaffY,
+  pitchToStaffYFloat,
+} from './core/rows';
+import type { RowView } from './core/rows';
 import { decodeWavPcm16, encodeWavPcm16, mixPcm16 } from './core/wav';
 import type { SynthesisPlan } from './core/types';
 
@@ -13,14 +23,41 @@ interface PanelState {
   body: string;
 }
 
-interface NoteRect {
+interface RulerTick {
+  key: string;
+  x: number;
+  y1: number;
+  y2: number;
+  major: boolean;
+  label?: number;
+}
+
+interface StaffLine {
+  pitch: number;
+  y: number;
+  stroke: string;
+}
+
+interface StaffNote {
   key: string;
   x: number;
   y: number;
-  width: number;
-  height: number;
-  fill: string;
-  lyric: string;
+  boxX: number;
+  boxY: number;
+  boxW: number;
+  boxH: number;
+  endX: number;
+  restAfter: boolean;
+  display: string;
+}
+
+interface PianoKey {
+  pitch: number;
+  name: string;
+  solfege: number;
+  dots: number;
+  dotsBelow: boolean;
+  hasBlackBelow: boolean;
 }
 
 const BACKGROUND_OPTIONS: { value: string; labelKey: MessageKey }[] = [
@@ -59,6 +96,48 @@ const TECHNIQUE_ITEMS: { key: string; icon: string; labelKey: MessageKey }[] = [
   { key: 'overdrive', icon: '/_734.png', labelKey: 'technique.overdrive' },
 ];
 
+const PX_PER_BEAT = 184;
+const SUB_TICK = 23;
+const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11]);
+const SOLFEGE: Record<number, number> = { 0: 1, 2: 2, 4: 3, 5: 4, 7: 5, 9: 6, 11: 7 };
+const KEY_LETTER: Record<number, string> = { 0: 'C', 2: 'D', 4: 'E', 5: 'F', 7: 'G', 9: 'A', 11: 'B' };
+const ROW_COLORS = [
+  'rgb(190, 60, 60)',
+  'rgb(45, 105, 195)',
+  'rgb(40, 145, 80)',
+  'rgb(155, 80, 185)',
+  'rgb(190, 115, 25)',
+];
+const TECHNIQUE_COLORS: Record<string, string> = {
+  frequency: 'rgba(0, 120, 200, 0.45)',
+  amplitude: 'rgba(200, 80, 40, 0.45)',
+  trill: 'rgba(140, 60, 190, 0.45)',
+  echo: 'rgba(40, 150, 90, 0.45)',
+  overdrive: 'rgba(180, 120, 20, 0.45)',
+};
+
+function buildPianoKeys(): PianoKey[] {
+  const whitePitches: number[] = [];
+  for (let pitch = STAFF_TOP_PITCH; pitch >= STAFF_BOTTOM_PITCH; pitch -= 1) {
+    if (WHITE_SEMITONES.has(((pitch % 12) + 12) % 12)) whitePitches.push(pitch);
+  }
+  return whitePitches.map((pitch, i) => {
+    const pc = ((pitch % 12) + 12) % 12;
+    const octave = Math.floor(pitch / 12) - 1;
+    const next = whitePitches[i + 1];
+    return {
+      pitch,
+      name: `${KEY_LETTER[pc]}${octave !== 4 ? octave : ''}`,
+      solfege: SOLFEGE[pc] ?? 1,
+      dots: octave > 4 ? octave - 4 : octave < 4 ? 4 - octave : 0,
+      dotsBelow: octave < 4,
+      hasBlackBelow: next !== undefined && pitch - next === 2,
+    };
+  });
+}
+
+const PIANO_KEYS = buildPianoKeys();
+
 const panel = ref<PanelState | null>(null);
 const welcomeDismissed = ref(false);
 const welcomeError = ref(false);
@@ -75,9 +154,13 @@ const backendStatus = ref<'checking' | 'online' | 'offline'>('checking');
 const backendDetail = ref('');
 const openFileName = ref('');
 const lyricInput = ref<HTMLInputElement | null>(null);
-const audioPlayer = ref<HTMLAudioElement | null>(null);
 
 const plan = ref<SynthesisPlan | null>(null);
+const rows = ref<RowView[]>([]);
+const activeRowIndex = ref(0);
+const autoExpand = ref(false);
+const isPlaying = ref(false);
+const currentTime = ref(0);
 const busy = ref(false);
 const statusText = ref('');
 const exportUrl = ref<string | null>(null);
@@ -85,11 +168,55 @@ const exportBlob = ref<Blob | null>(null);
 const exportName = ref('supercharm.wav');
 const synthInfo = ref('');
 
+let monitorHandle: number | null = null;
+let audioContext: AudioContext | null = null;
+let decodedBuffer: AudioBuffer | null = null;
+let sourceNode: AudioBufferSourceNode | null = null;
+let playbackContextStart = 0;
+
 const overlayColor = computed(() =>
   background.value.startsWith('stretch@') ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.8)',
 );
 
-const showScore = computed(() => lyric.value.trim().length > 0 || plan.value !== null);
+const activeRow = computed<RowView | null>(() => {
+  if (activeRowIndex.value < 0) return null;
+  return rows.value[activeRowIndex.value] ?? null;
+});
+
+const activeRowLyric = computed({
+  get: () => (rows.value.length > 0 ? activeRow.value?.summary ?? '' : lyric.value),
+  set: (value: string) => {
+    if (rows.value.length > 0 && activeRow.value) {
+      activeRow.value.summary = value;
+    } else {
+      lyric.value = value;
+    }
+  },
+});
+
+const showLyricsBlock = computed(() => rows.value.length === 0 || activeRowIndex.value !== -1);
+
+const showScore = computed(() => {
+  if (rows.value.length > 0) {
+    if (!activeRow.value) return false;
+    return activeRow.value.notes.length > 0 || activeRow.value.summary.trim().length > 0;
+  }
+  return lyric.value.trim().length > 0;
+});
+
+const rowsBefore = computed(() =>
+  activeRowIndex.value === -1 ? rows.value : rows.value.slice(0, activeRowIndex.value),
+);
+
+const rowsAfter = computed(() =>
+  activeRowIndex.value === -1 ? [] : rows.value.slice(activeRowIndex.value + 1),
+);
+
+const staffWidth = computed(() => {
+  const row = activeRow.value;
+  if (!row) return 1000;
+  return Math.max(400, Math.round((row.totalBeats + 2) * PX_PER_BEAT));
+});
 
 const progressBarStyle = computed(() => {
   const margin = 3;
@@ -110,31 +237,211 @@ const progressBarStyle = computed(() => {
   };
 });
 
-const noteRects = computed<NoteRect[]>(() => {
-  if (!plan.value) return [];
-  const total = Math.max(0.001, plan.value.totalSeconds);
-  const colors = ['#d23b3b', '#2f6fdb', '#2c8c4a', '#a35cc4', '#c47c1a'];
-  const rects: NoteRect[] = [];
-  plan.value.requests.forEach((request, laneIndex) => {
-    const fill = colors[laneIndex % colors.length];
-    for (const note of request.notes) {
-      const x = (note.start_seconds / total) * 1000;
-      const width = Math.max(2, ((note.end_seconds - note.start_seconds) / total) * 1000);
-      const midi = Math.max(24, Math.min(96, note.midi));
-      const y = 14 + ((96 - midi) / 72) * 360;
-      rects.push({
-        key: `${laneIndex}-${note.id}`,
-        x,
-        y,
-        width,
-        height: 10,
-        fill,
-        lyric: width > 18 ? note.lyric : '',
+const rulerTicks = computed<RulerTick[]>(() => {
+  const width = staffWidth.value;
+  const ticks: RulerTick[] = [];
+  const beats = Math.floor(width / PX_PER_BEAT);
+  for (let beat = 0; beat <= beats; beat += 1) {
+    const x = beat * PX_PER_BEAT;
+    if (x <= width) ticks.push({ key: `b${beat}`, x, y1: 0, y2: 40, major: true, label: beat + 1 });
+    for (let sub = 1; sub < 8; sub += 1) {
+      const sx = x + sub * SUB_TICK;
+      if (sx > width) break;
+      const y1 = sub === 4 ? 10 : sub === 2 || sub === 6 ? 20 : 30;
+      ticks.push({ key: `b${beat}s${sub}`, x: sx, y1, y2: 40, major: false });
+    }
+  }
+  return ticks;
+});
+
+const staffLines = computed<StaffLine[]>(() => {
+  const lines: StaffLine[] = [];
+  for (let pitch = STAFF_BOTTOM_PITCH; pitch <= STAFF_TOP_PITCH; pitch += 1) {
+    const white = WHITE_SEMITONES.has(((pitch % 12) + 12) % 12);
+    lines.push({
+      pitch,
+      y: pitchToStaffY(pitch),
+      stroke: white ? 'rgba(0,0,200,0.2)' : 'rgba(0,0,200,0.1)',
+    });
+  }
+  return lines;
+});
+
+function displayTextWidth(text: string): number {
+  let width = 0;
+  for (const ch of text) {
+    width += (ch.codePointAt(0) ?? 0) > 255 ? 16 : 11;
+  }
+  return Math.max(11, width);
+}
+
+const staffNotes = computed<StaffNote[]>(() => {
+  const row = activeRow.value;
+  if (!row) return [];
+  return row.notes.map((note, i) => {
+    const x = (note.startBeats + note.durationBeats / 2) * PX_PER_BEAT;
+    const y = pitchToStaffY(note.midi) + 2;
+    const boxW = displayTextWidth(note.display) + 2;
+    const boxH = 24;
+    return {
+      key: note.id,
+      x,
+      y,
+      boxX: x - boxW / 2,
+      boxY: y - 14.66,
+      boxW,
+      boxH,
+      endX: note.endBeats * PX_PER_BEAT,
+      restAfter: row.notes[i + 1]?.rest ?? false,
+      display: note.display,
+    };
+  });
+});
+
+const pitchPath = computed(() => {
+  const row = activeRow.value;
+  if (!row || row.notes.length === 0) return '';
+  const notes = row.notes;
+  const midiAt = (beat: number): number => {
+    let idx = 0;
+    for (let i = 0; i < notes.length; i += 1) {
+      if (beat >= notes[i].startBeats) idx = i;
+    }
+    const cur = notes[idx];
+    const next = notes[idx + 1];
+    if (next) {
+      const boundary = cur.endBeats;
+      const transBeats =
+        ((cur.transitionRightSeconds + next.transitionLeftSeconds) * 0.5) / row.beatSeconds;
+      const half = Math.max(0.035, Math.min(0.45, transBeats));
+      if (beat > boundary - half) {
+        const raw = Math.min(1, Math.max(0, (beat - (boundary - half)) / (2 * half)));
+        const smooth = raw * raw * (3 - 2 * raw);
+        return cur.midi + (next.midi - cur.midi) * smooth;
+      }
+    }
+    return cur.midi;
+  };
+  const parts: string[] = [];
+  const width = staffWidth.value;
+  for (let x = 0; x <= width; x += 2) {
+    const y = pitchToStaffYFloat(midiAt(x / PX_PER_BEAT));
+    parts.push(`${x === 0 ? 'M' : 'L'}${x},${y.toFixed(2)}`);
+  }
+  return parts.join(' ');
+});
+
+function polylinePath(points: [number, number][]): string {
+  return points
+    .map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`)
+    .join(' ');
+}
+
+const techniqueGuidePaths = computed<string[]>(() => {
+  const row = activeRow.value;
+  if (!row) return [];
+  const paths: string[] = [];
+  for (const note of row.notes) {
+    const sx = note.startBeats * PX_PER_BEAT;
+    const ex = note.endBeats * PX_PER_BEAT;
+    const span = ex - sx;
+    if (span <= 2) continue;
+    const q = Math.min(span * 0.25, 22);
+    const rise: [number, number][] = [];
+    const fall: [number, number][] = [];
+    for (let i = 0; i <= 8; i += 1) {
+      const t = i / 8;
+      rise.push([sx + q * t, 95 - 90 * Math.sin((Math.PI / 2) * t)]);
+      fall.push([ex - q + q * t, 5 + 90 * Math.sin((Math.PI / 2) * t)]);
+    }
+    paths.push(polylinePath(rise), polylinePath(fall));
+  }
+  return paths;
+});
+
+const techniqueEventPaths = computed<{ d: string; stroke: string }[]>(() => {
+  const row = activeRow.value;
+  if (!row) return [];
+  const out: { d: string; stroke: string }[] = [];
+  for (const event of row.techniques) {
+    if (!(event.end > event.start)) continue;
+    const x1 = (event.start / row.beatSeconds) * PX_PER_BEAT;
+    const x2 = (event.end / row.beatSeconds) * PX_PER_BEAT;
+    const xp = (event.peakAt / row.beatSeconds) * PX_PER_BEAT;
+    const amp = 45 * Math.max(0.05, Math.min(1, event.peak || 0.5));
+    const steps = Math.max(8, Math.min(60, Math.round((x2 - x1) / 4)));
+    const pts: [number, number][] = [];
+    if (event.type === 'trill') {
+      for (let i = 0; i <= steps; i += 1) {
+        const t = i / steps;
+        const env = Math.sin(Math.PI * t);
+        pts.push([x1 + (x2 - x1) * t, 50 - amp * env * Math.sin(t * Math.PI * 8)]);
+      }
+    } else {
+      const center = Math.max(0, Math.min(1, (xp - x1) / Math.max(1, x2 - x1)));
+      const distance = Math.max(center, 1 - center, 0.15);
+      for (let i = 0; i <= steps; i += 1) {
+        const t = i / steps;
+        const env = Math.max(0, 1 - Math.abs(t - center) / distance);
+        pts.push([x1 + (x2 - x1) * t, 50 - amp * env]);
+      }
+    }
+    if (pts.length) {
+      out.push({
+        d: polylinePath(pts),
+        stroke: TECHNIQUE_COLORS[event.type] ?? 'rgba(90,90,90,0.35)',
       });
     }
-  });
-  return rects;
+  }
+  return out;
 });
+
+const playheadX = computed<number | null>(() => {
+  const row = activeRow.value;
+  if (!row || !isPlaying.value) return null;
+  const time = currentTime.value;
+  if (time < row.startSeconds || time > row.endSeconds) return null;
+  return ((time - row.startSeconds) / row.beatSeconds) * PX_PER_BEAT;
+});
+
+const playingRowIndices = computed<Set<number>>(() => {
+  const set = new Set<number>();
+  if (!isPlaying.value) return set;
+  const time = currentTime.value;
+  for (const row of rows.value) {
+    if (!row.pureMusic && time >= row.startSeconds && time < row.endSeconds) set.add(row.index);
+  }
+  return set;
+});
+
+const karaokeRows = computed(() => {
+  if (!isPlaying.value) return [];
+  const time = currentTime.value;
+  const active = rows.value
+    .filter((row) => !row.pureMusic && row.summary && time >= row.startSeconds && time < row.endSeconds)
+    .slice(0, 5);
+  return active.map((row) => ({
+    row,
+    progress: karaokeProgress(row, time),
+  }));
+});
+
+function rowPlaybackColor(index: number): string {
+  return ROW_COLORS[index % ROW_COLORS.length];
+}
+
+function rowText(row: RowView): string {
+  if (row.pureMusic) return t('editor.pureMusicRow');
+  return row.summary || t('editor.emptyRow');
+}
+
+function selectRow(index: number) {
+  activeRowIndex.value = index;
+}
+
+function collapseRow() {
+  activeRowIndex.value = -1;
+}
 
 function applyBodyBackground() {
   if (typeof document === 'undefined') return;
@@ -225,12 +532,74 @@ function focusLyric() {
 }
 
 function insertLyric(text: string) {
-  lyric.value += text;
+  activeRowLyric.value += text;
   focusLyric();
 }
 
 function onLocaleChange(event: Event) {
   setLocale((event.target as HTMLSelectElement).value as Locale);
+}
+
+function stopMonitor() {
+  if (monitorHandle !== null) {
+    cancelAnimationFrame(monitorHandle);
+    monitorHandle = null;
+  }
+}
+
+function ensureAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (!audioContext) {
+    const Ctor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!Ctor) return null;
+    audioContext = new Ctor();
+  }
+  if (audioContext.state === 'suspended') void audioContext.resume();
+  return audioContext;
+}
+
+function startMonitor() {
+  stopMonitor();
+  const step = () => {
+    if (audioContext) {
+      const elapsed = audioContext.currentTime - playbackContextStart;
+      const duration = plan.value?.totalSeconds ?? Number.POSITIVE_INFINITY;
+      currentTime.value = Math.max(0, Math.min(duration, elapsed));
+    }
+    if (isPlaying.value) monitorHandle = requestAnimationFrame(step);
+  };
+  monitorHandle = requestAnimationFrame(step);
+}
+
+function stopSource() {
+  if (!sourceNode) return;
+  const node = sourceNode;
+  sourceNode = null;
+  node.onended = null;
+  try {
+    node.stop();
+  } catch {
+    // already stopped
+  }
+  node.disconnect();
+}
+
+function stopPlayback() {
+  stopMonitor();
+  stopSource();
+  isPlaying.value = false;
+  currentTime.value = 0;
+}
+
+function clearExport() {
+  stopPlayback();
+  decodedBuffer = null;
+  if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
+  exportUrl.value = null;
+  exportBlob.value = null;
+  synthInfo.value = '';
 }
 
 async function onPickFile(event: Event) {
@@ -245,6 +614,11 @@ async function onPickFile(event: Event) {
     if (typeof title === 'string' && title.trim()) songTitle.value = title;
     const data = await loadPhonemizerData();
     const result = interpretProject(project, data);
+    const rowDoc = buildRowViews(project);
+    clearExport();
+    rows.value = rowDoc.rows;
+    activeRowIndex.value = rowDoc.rows.length === 0 ? 0 : rowDoc.editingIndex;
+    lyric.value = rowDoc.rows[0]?.summary ?? '';
     plan.value = result;
     openFileName.value = file.name;
     exportName.value = `${file.name.replace(/\.dsc$/i, '')}.wav`;
@@ -257,36 +631,62 @@ async function onPickFile(event: Event) {
   }
 }
 
+async function ensureSynthesized() {
+  if (!plan.value) throw new Error(t('panel.playHint'));
+  if (exportBlob.value && exportUrl.value) return;
+  const decoded = await Promise.all(
+    plan.value.requests.map(async (request) => {
+      const blob = await requestSynthesis(request);
+      return decodeWavPcm16(await blob.arrayBuffer());
+    }),
+  );
+  if (decoded.length === 0) throw new Error(t('panel.emptyLanes'));
+  const mixed = mixPcm16(decoded.map((lane) => lane.samples));
+  const wav = encodeWavPcm16(mixed, decoded[0].sampleRate);
+  const blob = new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' });
+  if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
+  exportBlob.value = blob;
+  exportUrl.value = URL.createObjectURL(blob);
+  synthInfo.value = `${t('status.synthesized')} ${decoded.length} ${t('status.lane')} / ${mixed.length} ${t('status.sample')} / ${(mixed.length / decoded[0].sampleRate).toFixed(2)} ${t('status.second')}`;
+  statusText.value = synthInfo.value;
+  await nextTick();
+}
+
 async function playAll() {
   if (!plan.value) {
     openPanel(t('panel.play'), t('panel.playHint'));
     return;
   }
   if (busy.value) return;
+  const context = ensureAudioContext();
   busy.value = true;
   statusText.value = t('status.synthesizing');
   try {
-    const decoded = await Promise.all(
-      plan.value.requests.map(async (request) => {
-        const blob = await requestSynthesis(request);
-        return decodeWavPcm16(await blob.arrayBuffer());
-      }),
-    );
-    if (decoded.length === 0) throw new Error(t('panel.emptyLanes'));
-    const mixed = mixPcm16(decoded.map((lane) => lane.samples));
-    const wav = encodeWavPcm16(mixed, decoded[0].sampleRate);
-    const blob = new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' });
-    if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
-    exportUrl.value = URL.createObjectURL(blob);
-    exportBlob.value = blob;
-    synthInfo.value = `${t('status.synthesized')} ${decoded.length} ${t('status.lane')} / ${mixed.length} ${t('status.sample')} / ${(mixed.length / decoded[0].sampleRate).toFixed(2)} ${t('status.second')}`;
-    statusText.value = synthInfo.value;
-    await nextTick();
-    try {
-      await audioPlayer.value?.play();
-    } catch {
-      // autoplay may be blocked; the audio control stays available for a manual click
+    await ensureSynthesized();
+    if (!context) throw new Error('AudioContext is not available');
+    if (context.state === 'suspended') await context.resume();
+    if (!decodedBuffer && exportBlob.value) {
+      const data = await exportBlob.value.arrayBuffer();
+      decodedBuffer = await context.decodeAudioData(data.slice(0));
     }
+    if (!decodedBuffer) throw new Error(t('panel.emptyLanes'));
+    stopSource();
+    stopMonitor();
+    if (autoExpand.value && activeRowIndex.value === -1 && rows.value.length > 0) {
+      activeRowIndex.value = 0;
+    }
+    const node = context.createBufferSource();
+    node.buffer = decodedBuffer;
+    node.connect(context.destination);
+    sourceNode = node;
+    node.onended = () => {
+      if (sourceNode === node) stopPlayback();
+    };
+    playbackContextStart = context.currentTime;
+    currentTime.value = 0;
+    isPlaying.value = true;
+    node.start(0);
+    startMonitor();
   } catch (error) {
     statusText.value = '';
     openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
@@ -305,12 +705,23 @@ function downloadWav() {
   link.remove();
 }
 
-function exportWav() {
-  if (exportBlob.value) {
-    downloadWav();
+async function exportWav() {
+  if (!plan.value) {
+    openPanel(t('panel.export'), t('panel.exportHint'));
     return;
   }
-  openPanel(t('panel.export'), t('panel.exportHint'));
+  if (busy.value) return;
+  busy.value = true;
+  statusText.value = t('status.synthesizing');
+  try {
+    await ensureSynthesized();
+    downloadWav();
+  } catch (error) {
+    statusText.value = '';
+    openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
+  } finally {
+    busy.value = false;
+  }
 }
 
 async function checkBackend() {
@@ -368,13 +779,22 @@ onMounted(() => {
           </span>
         </span>
 
-        <span class="tool-item play-item" :title="t('toolbar.playTitle')" @click="playAll">
+        <span
+          v-if="!isPlaying"
+          class="tool-item play-item"
+          :title="t('toolbar.playTitle')"
+          @click="playAll"
+        >
           <img src="/_480.png" alt="" /><br />
           <span>{{ t('toolbar.play') }}</span>
           <span class="expand-box" :title="t('toolbar.expandTitle')" @click.stop>
             <span class="expand-label">{{ t('toolbar.expand') }}</span><br />
-            <input type="checkbox" />
+            <input v-model="autoExpand" type="checkbox" />
           </span>
+        </span>
+        <span v-else class="tool-item" :title="t('toolbar.stopTitle')" @click="stopPlayback">
+          <img src="/_298.png" alt="" /><br />
+          <span>{{ t('toolbar.stop') }}</span>
         </span>
 
         <span class="tool-item" :title="t('toolbar.exportTitle')" @click="exportWav">
@@ -400,7 +820,7 @@ onMounted(() => {
           <span>{{ t('toolbar.online') }}</span>
         </span>
 
-        <span class="tool-item" :title="t('toolbar.uploadTitle')" @click="placeholderAction('toolbar.new')">
+        <span class="tool-item" :title="t('toolbar.new')" @click="placeholderAction('toolbar.new')">
           <img src="/_33.png" alt="" /><br />
           <span>{{ t('toolbar.new') }}</span>
         </span>
@@ -549,14 +969,26 @@ onMounted(() => {
     </div>
     <br />
 
-    <div class="section-spacer"></div>
+    <div id="_111" class="rows-list" :class="{ centered: activeRowIndex === -1 }">
+      <div
+        v-for="(row, idx) in rowsBefore"
+        :key="row.index"
+        class="row-line"
+      >
+        <span
+          class="row-lyric"
+          :class="{ 'row-playing': playingRowIndices.has(row.index) }"
+          @click="selectRow(idx)"
+        >{{ rowText(row) }}</span>
+      </div>
+    </div>
     <br />
 
-    <div class="lyrics-block">
+    <div v-show="showLyricsBlock" class="lyrics-block">
       <div class="section-label lyric-label" @click="focusLyric">{{ t('editor.lyricLabel') }}</div>
       <input
         ref="lyricInput"
-        v-model="lyric"
+        v-model="activeRowLyric"
         class="lyric-input"
         :placeholder="t('editor.lyricPlaceholder')"
         @focus="editingLyric = true"
@@ -576,7 +1008,7 @@ onMounted(() => {
         &nbsp;&nbsp;&nbsp;
         <span class="clickable" @click="insertLyric(',')">{{ t('editor.insertRest') }}</span>
       </div>
-      <div v-if="statusText" class="status-line">{{ statusText }}</div>
+      <div class="visually-hidden" aria-live="polite">{{ statusText }} {{ synthInfo }}</div>
       <br /><br />
 
       <template v-if="showScore">
@@ -612,34 +1044,181 @@ onMounted(() => {
           />&nbsp;
         </div>
 
-        <svg class="ruler-svg" viewBox="0 0 1000 40" xmlns="http://www.w3.org/2000/svg"></svg>
-        <span class="legend">
-          <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerWhole') }}&nbsp;</span><br />
-          <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerQuarter') }}&nbsp;</span>
-        </span>
+        <div class="score-strip">
+          <div class="ruler-line">
+            <svg
+              class="ruler-svg"
+              :width="staffWidth"
+              :height="40"
+              :viewBox="`0 0 ${staffWidth} 40`"
+              xmlns="http://www.w3.org/2000/svg"
+              version="1.1"
+            >
+              <template v-for="tick in rulerTicks" :key="tick.key">
+                <line
+                  v-if="!tick.major"
+                  :x1="tick.x"
+                  :y1="tick.y1"
+                  :x2="tick.x"
+                  :y2="tick.y2"
+                  stroke="rgb(0,0,0)"
+                  stroke-width="1"
+                />
+                <template v-else>
+                  <line
+                    :x1="tick.x"
+                    y1="0"
+                    :x2="tick.x"
+                    y2="40"
+                    stroke="rgb(0,0,0)"
+                    stroke-width="1"
+                  />
+                  <text
+                    :x="tick.x + 2"
+                    y="0"
+                    text-anchor="start"
+                    dominant-baseline="text-before-edge"
+                    font-size="small"
+                    fill="rgb(0 0 100 / 0.3)"
+                  >{{ tick.label }}</text>
+                </template>
+              </template>
+            </svg>
+            <span class="legend">
+              <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerWhole') }}&nbsp;</span><br />
+              <span>&nbsp;&nbsp;&nbsp;{{ t('editor.rulerQuarter') }}&nbsp;</span>
+            </span>
+          </div>
 
-        <div class="score-area">
-          <svg class="score-svg" viewBox="0 0 1000 393" xmlns="http://www.w3.org/2000/svg">
-            <g v-for="rect in noteRects" :key="rect.key">
-              <rect
-                :x="rect.x"
-                :y="rect.y"
-                :width="rect.width"
-                :height="rect.height"
-                :fill="rect.fill"
-                fill-opacity="0.7"
-                stroke="#00000055"
+          <div class="staff-line">
+            <svg
+              class="score-svg"
+              :width="staffWidth"
+              :height="STAFF_HEIGHT"
+              :viewBox="`0 0 ${staffWidth} ${STAFF_HEIGHT}`"
+              xmlns="http://www.w3.org/2000/svg"
+              version="1.1"
+            >
+              <line
+                v-for="line in staffLines"
+                :key="`line-${line.pitch}`"
+                x1="0"
+                :y1="line.y"
+                :x2="staffWidth"
+                :y2="line.y"
+                :stroke="line.stroke"
+                stroke-width="1"
               />
-              <text v-if="rect.lyric" :x="rect.x + 2" :y="rect.y - 2" font-size="10" fill="#000">
-                {{ rect.lyric }}
-              </text>
-            </g>
-          </svg>
-        </div>
+              <path
+                v-if="pitchPath"
+                :d="pitchPath"
+                fill="none"
+                stroke="rgb(0 0 255 / 0.6)"
+                stroke-width="1"
+              />
+              <path
+                v-if="pitchPath"
+                :d="pitchPath"
+                fill="none"
+                stroke="rgb(0 0 0 / 0.55)"
+                stroke-width="1"
+              />
+              <template v-for="note in staffNotes" :key="note.key">
+                <rect
+                  :x="note.boxX"
+                  :y="note.boxY"
+                  :width="note.boxW"
+                  :height="note.boxH"
+                  fill="rgba(255, 180, 0, 0.6)"
+                  stroke="rgba(255, 180, 0, 1)"
+                  stroke-width="1"
+                />
+                <text
+                  :x="note.x"
+                  :y="note.y"
+                  text-anchor="middle"
+                  dominant-baseline="middle"
+                  font-size="16"
+                  fill="#000000"
+                >{{ note.display }}</text>
+                <line
+                  :x1="note.endX"
+                  y1="0"
+                  :x2="note.endX"
+                  :y2="STAFF_HEIGHT"
+                  stroke="rgb(0,180,0)"
+                  stroke-width="1"
+                />
+              </template>
+              <line
+                v-if="playheadX !== null"
+                :x1="playheadX"
+                y1="0"
+                :x2="playheadX"
+                :y2="STAFF_HEIGHT"
+                stroke="rgb(255 106 161)"
+                stroke-width="3"
+              />
+            </svg>
 
-        <div class="technique-row">
-          <svg class="technique-svg" viewBox="0 0 1000 100" xmlns="http://www.w3.org/2000/svg"></svg>
-          <span class="tech-height-label">{{ t('editor.techniqueHeight') }}</span>
+            <div class="keyboard">
+              <div v-for="key in PIANO_KEYS" :key="key.pitch" class="piano-key">
+                <span class="key-name">{{ key.name }}</span>
+                <span class="key-solfege">
+                  {{ key.solfege }}<span
+                    v-if="key.dots"
+                    :class="key.dotsBelow ? 'key-dots dots-below' : 'key-dots dots-above'"
+                  >{{ '•'.repeat(key.dots) }}</span>
+                </span>
+                <span v-if="key.hasBlackBelow" class="black-key"></span>
+              </div>
+            </div>
+
+            <div class="staff-scrollbar">
+              <img src="/_279.png" class="scrollbar-cap" alt="" />
+              <img src="/_278.png" class="scrollbar-track" alt="" />
+              <img src="/_277.png" class="scrollbar-cap" alt="" />
+              <img src="/_280.png" class="scrollbar-thumb" alt="" />
+            </div>
+          </div>
+
+          <div class="technique-line">
+            <svg
+              class="technique-svg"
+              :width="staffWidth"
+              :height="100"
+              :viewBox="`0 0 ${staffWidth} 100`"
+              xmlns="http://www.w3.org/2000/svg"
+              version="1.1"
+            >
+              <line x1="0" y1="50" :x2="staffWidth" y2="50" stroke="rgb(100,100,100)" stroke-width="1" />
+              <path
+                v-for="(d, i) in techniqueGuidePaths"
+                :key="`guide-${i}`"
+                :d="d"
+                fill="none"
+                stroke="rgba(144, 65, 45, 0.07)"
+                stroke-width="1"
+              />
+              <path
+                v-for="(curve, i) in techniqueEventPaths"
+                :key="`event-${i}`"
+                :d="curve.d"
+                fill="none"
+                :stroke="curve.stroke"
+                stroke-width="1"
+              />
+            </svg>
+            <div class="tech-height-control">
+              <div class="tech-mini-scroll">
+                <img src="/_279.png" class="mini-cap" alt="" />
+                <img src="/_278.png" class="mini-track" alt="" />
+                <img src="/_277.png" class="mini-cap" alt="" />
+                <img src="/_280.png" class="mini-thumb" alt="" />
+              </div>
+              <span class="tech-height-label">{{ t('editor.techniqueHeight') }}</span>
+            </div>
+          </div>
         </div>
 
         <div class="technique-toolbar">
@@ -658,13 +1237,41 @@ onMounted(() => {
             <span>{{ t(tech.labelKey) }}</span>
           </span>
         </div>
+
+        <div v-if="rows.length > 0" class="row-actions">
+          <span class="row-action" @click="collapseRow">
+            <img src="/_35.png" alt="" /><br />
+            <span>{{ t('editor.collapseRow') }}</span>
+          </span>
+        </div>
       </template>
     </div>
 
-    <div v-if="exportUrl" class="audio-bar">
-      <audio ref="audioPlayer" :src="exportUrl" controls></audio>
-      <button class="retro-button" @click="downloadWav">{{ t('action.downloadWav') }}</button>
-      <span class="audio-info">{{ synthInfo }}</span>
+    <div id="_248" class="rows-list rows-after">
+      <div
+        v-for="(row, idx) in rowsAfter"
+        :key="row.index"
+        class="row-line"
+      >
+        <span
+          class="row-lyric"
+          :class="{ 'row-playing': playingRowIndices.has(row.index) }"
+          @click="selectRow(activeRowIndex + 1 + idx)"
+        >{{ rowText(row) }}</span>
+      </div>
+    </div>
+
+    <div v-if="isPlaying" class="playback-bar">
+      <div class="playback-lines">
+        <div v-for="item in karaokeRows" :key="item.row.index" class="playback-line">
+          <span class="karaoke-base">{{ item.row.summary }}</span>
+          <span
+            class="karaoke-fill"
+            :style="{ width: `${item.progress * 100}%`, color: rowPlaybackColor(item.row.index) }"
+          >{{ item.row.summary }}</span>
+        </div>
+        <div v-if="karaokeRows.length === 0" class="playback-line playback-empty">&nbsp;</div>
+      </div>
     </div>
 
     <div v-if="!welcomeDismissed" class="welcome-overlay">
@@ -885,13 +1492,30 @@ onMounted(() => {
   background-color: rgb(0 0 0 / 0);
 }
 
-.section-spacer {
-  height: 0;
-}
-
 .section-label {
   font-weight: bold;
   font-size: large;
+}
+
+.rows-list.centered {
+  text-align: center;
+}
+
+.rows-after {
+  margin-top: 16px;
+}
+
+.row-line {
+  line-height: normal;
+}
+
+.row-lyric {
+  cursor: pointer;
+  color: inherit;
+}
+
+.row-lyric.row-playing {
+  background-color: rgba(255, 117, 226, 0.4);
 }
 
 .lyric-label {
@@ -917,11 +1541,13 @@ onMounted(() => {
   font-size: 14px;
 }
 
-.status-line {
-  font-size: 13px;
-  color: #2b4a7a;
-  min-height: 19px;
-  padding-top: 4px;
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }
 
 .clickable {
@@ -943,50 +1569,177 @@ onMounted(() => {
   transform: rotate(180deg);
 }
 
+.score-strip {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.ruler-line,
+.staff-line,
+.technique-line {
+  display: flex;
+  align-items: flex-start;
+  width: max-content;
+  white-space: nowrap;
+}
+
 .ruler-svg {
-  width: min(1000px, 100%);
-  height: 40px;
+  flex: none;
   background-color: rgb(0 0 0 / 0.1);
-  vertical-align: bottom;
   display: block;
 }
 
 .legend {
   background-color: rgb(0 0 0 / 0.1);
   display: inline-block;
-  position: relative;
-  left: -5px;
-  margin-top: -4px;
-}
-
-.score-area {
-  position: relative;
-  width: min(1000px, 100%);
+  text-align: center;
+  white-space: nowrap;
+  padding: 4px 4px 0 4px;
+  box-sizing: border-box;
+  line-height: 1.3;
 }
 
 .score-svg {
-  width: 100%;
-  height: 393px;
+  flex: none;
   background-color: rgb(0 0 255 / 0.03);
-  vertical-align: top;
   display: block;
 }
 
-.technique-row {
+.keyboard {
+  width: 130px;
+  height: 393px;
+  flex: none;
+  font-size: 0;
+  overflow: hidden;
+  background-color: rgba(0, 0, 0, 0.03);
+}
+
+.piano-key {
   position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 4px;
-  background-color: rgb(100 0 100 / 0.05);
-  width: min(1000px, 100%);
+  display: block;
+  width: 120px;
+  height: 28px;
+  margin-left: 5px;
+  box-sizing: border-box;
+  border-style: outset;
+  border-width: 3px;
+  border-color: rgb(250 250 250);
+  background-color: rgb(215 215 215);
+  font-size: 0;
+  line-height: 22px;
+  white-space: nowrap;
+}
+
+.key-name {
+  font-size: 18px;
+  padding-left: 4px;
+}
+
+.key-solfege {
+  font-size: 15px;
+  margin-left: 14px;
+  position: relative;
+  top: 1px;
+}
+
+.key-dots {
+  font-size: 12px;
+  margin-left: 1px;
+}
+
+.dots-above {
+  vertical-align: super;
+}
+
+.dots-below {
+  vertical-align: sub;
+}
+
+.black-key {
+  position: absolute;
+  right: 1px;
+  bottom: -8px;
+  width: 48px;
+  height: 14px;
+  box-sizing: border-box;
+  background-color: rgb(45, 45, 45);
+  border: 2px outset rgb(110, 110, 110);
+  z-index: 2;
+}
+
+.staff-scrollbar {
+  position: relative;
+  width: 20px;
+  height: 393px;
+  flex: none;
+  overflow: hidden;
+}
+
+.staff-scrollbar img {
+  display: block;
+  width: 20px;
+}
+
+.scrollbar-cap {
+  height: 20px;
+}
+
+.scrollbar-track {
+  height: 353px;
+}
+
+.scrollbar-thumb {
+  position: absolute;
+  left: 0;
+  top: 172px;
+  width: 25px;
+  height: 57px;
+  opacity: 0.5;
 }
 
 .technique-svg {
-  width: 100%;
-  flex: 1;
+  flex: none;
   height: 100px;
   background-color: rgb(100 0 100 / 0.05);
   display: block;
+}
+
+.tech-height-control {
+  display: inline-flex;
+  align-items: flex-start;
+  background-color: rgb(100 0 100 / 0.05);
+  height: 100px;
+}
+
+.tech-mini-scroll {
+  position: relative;
+  width: 20px;
+  height: 100px;
+  flex: none;
+  overflow: hidden;
+}
+
+.tech-mini-scroll img {
+  display: block;
+  width: 20px;
+}
+
+.mini-cap {
+  height: 20px;
+}
+
+.mini-track {
+  height: 60px;
+}
+
+.mini-thumb {
+  position: absolute;
+  left: 0;
+  top: 30px;
+  width: 20px;
+  height: 34px;
+  opacity: 0.8;
 }
 
 .tech-height-label {
@@ -997,21 +1750,20 @@ onMounted(() => {
 }
 
 .technique-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12px;
+  display: inline-block;
   background-color: rgb(100 0 100 / 0.07);
-  padding: 6px 8px;
-  width: min(1000px, 100%);
+  padding: 4px 8px;
+  width: 100%;
   box-sizing: border-box;
 }
 
 .tech-radio,
 .technique-item {
   display: inline-block;
+  vertical-align: top;
   text-align: center;
-  font-size: 13px;
+  font-size: 16px;
+  margin-right: 8px;
 }
 
 .tech-radio img,
@@ -1026,41 +1778,74 @@ onMounted(() => {
   height: 32px;
 }
 
-.audio-bar {
-  position: fixed;
-  left: 50%;
-  bottom: 10px;
-  transform: translateX(-50%);
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  background-color: rgb(236 233 216 / 0.95);
-  border: 2px outset #d8d8d8;
-  padding: 6px 10px;
-  z-index: 10001;
-  max-width: calc(100vw - 24px);
-  box-sizing: border-box;
+.row-actions {
+  text-align: right;
+  padding-top: 5px;
+  padding-bottom: 5px;
 }
 
-.audio-bar audio {
+.row-action {
+  display: inline-block;
+  cursor: pointer;
+  width: 80px;
+  text-align: center;
+}
+
+.row-action img {
+  width: 32px;
   height: 32px;
 }
 
-.audio-info {
-  font-size: 12px;
+.playback-bar {
+  position: fixed;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 100px;
+  box-sizing: border-box;
+  border-width: 2px;
+  border-style: outset;
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+  white-space: nowrap;
+  text-align: center;
+  z-index: 10001;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.playback-lines {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+}
+
+.playback-line {
+  position: relative;
+  display: inline-block;
+  font-size: xx-large;
+  line-height: 1.25;
   white-space: nowrap;
 }
 
-.retro-button {
-  font-size: 14px;
-  padding: 2px 12px;
-  border: 2px outset #d8d8d8;
-  background: #d4d0c8;
-  cursor: pointer;
+.karaoke-base {
+  color: gray;
 }
 
-.retro-button:active {
-  border-style: inset;
+.karaoke-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-shadow: rgb(50 50 50) 0 0 3px;
+}
+
+.playback-empty {
+  min-width: 45px;
 }
 
 .welcome-overlay {

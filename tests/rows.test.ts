@@ -1,0 +1,43 @@
+import { describe, expect, it } from 'vitest';
+import {
+  STAFF_HEIGHT,
+  buildRowViews,
+  karaokeProgress,
+  pitchToStaffY,
+  pitchToStaffYFloat,
+} from '../src/core/rows';
+import { parseDscText } from '../src/core/dsc';
+import sampleProject from './fixtures/sample-project.json';
+
+describe('rows view model', () => {
+  it('builds one entry per vocal row with notes and timing', () => {
+    const project = parseDscText(JSON.stringify(sampleProject));
+    const doc = buildRowViews(project);
+    expect(doc.rows.length).toBeGreaterThan(0);
+    const row = doc.rows[0];
+    expect(row.notes.length).toBeGreaterThan(0);
+    expect(row.summary.length).toBeGreaterThan(0);
+    expect(row.endSeconds).toBeGreaterThan(row.startSeconds);
+    expect(row.notes[0].startSeconds).toBeGreaterThanOrEqual(row.startSeconds);
+    expect(row.notes[row.notes.length - 1].endSeconds).toBeLessThanOrEqual(row.endSeconds + 1e-9);
+  });
+
+  it('maps pitches to the original 14px staff rows', () => {
+    expect(pitchToStaffY(76)).toBe(14);
+    expect(pitchToStaffY(59)).toBe(294);
+    expect(pitchToStaffY(53)).toBe(378);
+    expect(pitchToStaffYFloat(59.5)).toBeLessThan(pitchToStaffY(59));
+    expect(pitchToStaffYFloat(59.5)).toBeGreaterThan(pitchToStaffY(60));
+    expect(pitchToStaffY(90)).toBe(pitchToStaffY(76));
+    expect(pitchToStaffY(30)).toBe(pitchToStaffY(53));
+    expect(STAFF_HEIGHT).toBe(393);
+  });
+
+  it('advances karaoke progress across notes', () => {
+    const project = parseDscText(JSON.stringify(sampleProject));
+    const row = buildRowViews(project).rows[0];
+    expect(karaokeProgress(row, row.startSeconds)).toBe(0);
+    expect(karaokeProgress(row, row.endSeconds)).toBe(1);
+    expect(karaokeProgress(row, (row.startSeconds + row.endSeconds) / 2)).toBeGreaterThan(0);
+  });
+});

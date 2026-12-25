@@ -1,4 +1,6 @@
 // Auto-compose works on the raw .dsc JSON tree, which contains many open-ended fields.
+import { DEFAULT_BEAT_CONFIG } from './defaultBeatConfig';
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Raw = Record<string, any>;
 
@@ -1378,6 +1380,160 @@ function applySlideRule(notes: InternalNote[], rowAuto: Raw) {
   }
 }
 
+function parseIntLike(value: unknown): number {
+  return Number.parseInt(String(value), 10);
+}
+
+function parseFloatLike(value: unknown): number {
+  return Number.parseFloat(String(value));
+}
+
+function normalizeArrangement(project: Raw) {
+  const raw = project['编曲'];
+  let source: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      source = JSON.parse(raw);
+    } catch {
+      return;
+    }
+  }
+  if (!isRecord(source)) return;
+  if (Object.keys(source).length === 0) return;
+  const out: Raw = {};
+  const trackCountRaw = source['musica_array_length'];
+  const trackCount = trackCountRaw === undefined ? 0 : parseIntLike(trackCountRaw);
+  out['musica_array_length'] = trackCount;
+  for (let i = 0; i < trackCount; i += 1) {
+    const prefix = `musica_${i}`;
+    const get = (suffix: string) => source[`${prefix}_${suffix}`];
+    const sheetType = get('music_sheet_type');
+    out[`${prefix}_music_sheet_type`] = sheetType ? sheetType : 'user_edit';
+
+    const userDefine = `${prefix}_user_define`;
+    const instrumentCountRaw = source[`${userDefine}_instrument_count`];
+    const instruments: Array<{ index: unknown; red: unknown; green: unknown; blue: unknown }> = [];
+    if (instrumentCountRaw === undefined) {
+      instruments.push({ index: '0', red: 255, green: 0, blue: 0 });
+    } else {
+      const instrumentCount = parseIntLike(instrumentCountRaw);
+      for (let j = 0; j < instrumentCount; j += 1) {
+        const read = (suffix: string) => source[`${userDefine}_${suffix}_${j}`];
+        instruments.push({
+          index: read('instrument') === undefined ? '0' : read('instrument'),
+          red: read('instrument_red') === undefined ? 255 : read('instrument_red'),
+          green: read('instrument_green') === undefined ? 0 : read('instrument_green'),
+          blue: read('instrument_blue') === undefined ? 0 : read('instrument_blue'),
+        });
+      }
+    }
+    out[`${userDefine}_instrument_count`] = instruments.length;
+    instruments.forEach((instrument, j) => {
+      out[`${userDefine}_instrument_${j}`] = instrument.index;
+      out[`${userDefine}_instrument_red_${j}`] = instrument.red;
+      out[`${userDefine}_instrument_green_${j}`] = instrument.green;
+      out[`${userDefine}_instrument_blue_${j}`] = instrument.blue;
+    });
+    out[`${userDefine}_volume`] =
+      source[`${userDefine}_volume`] === undefined ? 1 : parseFloatLike(source[`${userDefine}_volume`]);
+    out[`${userDefine}_align_point`] =
+      source[`${userDefine}_align_point`] === undefined
+        ? 0
+        : parseFloatLike(source[`${userDefine}_align_point`]);
+    const sheetLengthRaw = source[`${userDefine}_music_sheet_length`];
+    const sheetLength = sheetLengthRaw === undefined ? 0 : parseIntLike(sheetLengthRaw);
+    out[`${userDefine}_music_sheet_length`] = sheetLength;
+    for (let k = 0; k < sheetLength; k += 1) {
+      const sheetPrefix = `${userDefine}_music_sheet_${k}`;
+      const read = (suffix: string) => source[`${sheetPrefix}_${suffix}`];
+      out[`${sheetPrefix}_instrument_index`] =
+        read('instrument_index') === undefined ? 0 : parseIntLike(read('instrument_index'));
+      out[`${sheetPrefix}_pitch`] = read('pitch') === undefined ? 60 : parseIntLike(read('pitch'));
+      out[`${sheetPrefix}_start`] = read('start') === undefined ? 0 : parseFloatLike(read('start'));
+      out[`${sheetPrefix}_duration`] =
+        read('duration') === undefined ? 0 : parseFloatLike(read('duration'));
+      out[`${sheetPrefix}_strength`] =
+        read('strength') === undefined ? 0 : parseFloatLike(read('strength'));
+    }
+
+    out[`${prefix}_echo_instrument`] = get('echo_instrument') === undefined ? '0' : get('echo_instrument');
+    out[`${prefix}_echo_volume`] =
+      get('echo_volume') === undefined ? 1 : parseFloatLike(get('echo_volume'));
+    out[`${prefix}_name`] = get('name') === undefined ? '未命名' : get('name');
+    out[`${prefix}_note`] = get('note') === undefined ? '在这里添加编曲的注释' : get('note');
+    out[`${prefix}_color`] = get('color') === undefined ? 'blue' : get('color');
+    out[`${prefix}_type`] = get('type') === undefined ? '' : get('type');
+    out[`${prefix}_align`] = get('align') === undefined ? 'left' : get('align');
+  }
+  project['编曲'] = out;
+}
+
+function normalizeBeatConfig(project: Raw) {
+  const raw = project['打节拍'];
+  let value: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      value = undefined;
+    }
+  }
+  const isModern =
+    isRecord(value) &&
+    ('旋律乐器' in value || '鼓乐器' in value || '打节拍' in value);
+  if (isRecord(value) && Object.keys(value).length === 0) return;
+  if (!isModern) {
+    project['打节拍'] = cloneJson(DEFAULT_BEAT_CONFIG as Raw);
+  } else if (value !== raw) {
+    project['打节拍'] = value;
+  }
+}
+
+function normalizeTimbreList(project: Raw) {
+  let value: unknown = project['音色'];
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return;
+    }
+    project['音色'] = value;
+  }
+  if (!Array.isArray(value)) return;
+  for (const timbre of value) {
+    if (
+      isRecord(timbre) &&
+      timbre['注释'] === undefined &&
+      Object.keys(timbre).some((key) => key !== '名称')
+    ) {
+      timbre['注释'] = '在这里输入音色的注释。';
+    }
+  }
+}
+
+function normalizeScoreConfig(project: Raw) {
+  let value: unknown = project['谱曲'];
+  if (typeof value === 'string') {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return;
+    }
+    project['谱曲'] = value;
+  }
+  if (!isRecord(value)) return;
+  const eyes = value['眼睛'];
+  if (!Array.isArray(eyes)) return;
+  eyes.forEach((eye, index) => {
+    if (!isRecord(eye)) return;
+    if (eye['注释'] === undefined) {
+      eye['注释'] =
+        index < DEFAULT_EYES.length ? DEFAULT_EYES[index].comment : '在这里添加眼睛曲线的注释';
+    }
+    if (eye['辅助数组'] === undefined) eye['辅助数组'] = [];
+  });
+}
+
 export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeResult {
   const warnings: string[] = [];
   const rows = Array.isArray(project['声乐曲']) ? (project['声乐曲'] as Raw[]) : [];
@@ -1821,6 +1977,10 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
     }
     delete globalAudio['被人声滤波'];
   }
+  normalizeArrangement(project);
+  normalizeBeatConfig(project);
+  normalizeTimbreList(project);
+  normalizeScoreConfig(project);
 
   return { success: warnings.length === 0, warnings };
 }

@@ -2128,20 +2128,24 @@ onMounted(() => {
   cursor: pointer;
 }
 
+.legacy-shell .toolbar {
+  font-size: 15px;
+}
+
 .legacy-shell.locale-zh-TW .toolbar {
   font-size: 15px;
 }
 
 .legacy-shell.locale-en-US .toolbar {
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .legacy-shell.locale-ja-JP .toolbar {
-  font-size: 13px;
+  font-size: 10px;
 }
 
 .legacy-shell.locale-ko-KR .toolbar {
-  font-size: 13px;
+  font-size: 11px;
 }
 
 .lyric-label {

@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { locale, localeOptions, setLocale, t } from './i18n';
 import type { Locale, MessageKey } from './i18n';
-import { requestHealth, requestSynthesis } from './bridge/api';
+import { requestHealth, requestMidiSynthesis, requestSynthesis } from './bridge/api';
 import { loadPhonemizerData } from './core/assets';
 import { interpretProject, parseDscText } from './core/dsc';
 import {
@@ -15,8 +15,9 @@ import {
   pitchToStaffYFloat,
 } from './core/rows';
 import type { RowView } from './core/rows';
+import { mixInstrumentRow } from './core/midi';
 import { decodeWavPcm16, encodeWavPcm16, mixPcm16 } from './core/wav';
-import type { SynthesisPlan } from './core/types';
+import type { InstrumentRowPlan, SynthesisPlan } from './core/types';
 
 interface PanelState {
   title: string;
@@ -455,7 +456,8 @@ const playingRowIndices = computed<Set<number>>(() => {
   }
   const time = currentTime.value;
   for (const row of rows.value) {
-    if (!row.pureMusic && time >= row.startSeconds && time < row.endSeconds) set.add(row.index);
+    if (row.endSeconds <= row.startSeconds) continue;
+    if (time >= row.startSeconds && time < row.endSeconds) set.add(row.index);
   }
   return set;
 });
@@ -491,7 +493,7 @@ const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; pe
 );
 
 function rowWaiting(row: RowView): boolean {
-  return (busy.value || converting.value) && !row.pureMusic && row.notes.length > 0;
+  return (busy.value || converting.value) && row.notes.length > 0;
 }
 
 const activeRowWaiting = computed(() => !!activeRow.value && rowWaiting(activeRow.value));
@@ -505,11 +507,19 @@ const karaokeRows = computed(() => {
     return [{ row, progress: row.summary ? karaokeProgress(row, time) : 0 }];
   }
   const active = rows.value
-    .filter((row) => !row.pureMusic && row.summary && time >= row.startSeconds && time < row.endSeconds)
+    .filter(
+      (row) =>
+        (row.summary || row.pureMusic) &&
+        row.endSeconds > row.startSeconds &&
+        time >= row.startSeconds &&
+        time < row.endSeconds,
+    )
     .slice(0, 5);
   return active.map((row) => ({
     row,
-    progress: karaokeProgress(row, time),
+    progress: row.pureMusic
+      ? (time - row.startSeconds) / (row.endSeconds - row.startSeconds)
+      : karaokeProgress(row, time),
   }));
 });
 
@@ -843,23 +853,117 @@ async function onPickFile(event: Event) {
   }
 }
 
+async function synthesizeInstruments(
+  instrumentRows: InstrumentRowPlan[],
+): Promise<Array<{ row: InstrumentRowPlan; samples: Float64Array }>> {
+  if (instrumentRows.length === 0) return [];
+  const rawByRow = instrumentRows.map(() => new Array<Int16Array | null>(5).fill(null));
+  const tasks: Array<{
+    rowPos: number;
+    row: InstrumentRowPlan;
+    slot: InstrumentRowPlan['slots'][number];
+  }> = [];
+  instrumentRows.forEach((row, rowPos) => {
+    for (const slot of row.slots) tasks.push({ rowPos, row, slot });
+  });
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < tasks.length) {
+      const task = tasks[cursor++];
+      const raw = await requestMidiSynthesis({
+        format: 'supercharm-midi-request-v1',
+        bpm: task.row.bpm,
+        program: task.slot.program,
+        pitch_override: task.slot.pitch_override,
+        notes: task.row.notes.map((note) => ({
+          midi: note.midi,
+          duration_beats: note.duration_beats,
+          rest: note.rest,
+          early_end_beats: note.early_end_beats,
+        })),
+      });
+      rawByRow[task.rowPos][task.slot.slot_index] = raw;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(2, tasks.length) }, () => worker()));
+  return instrumentRows.map((row, rowPos) => ({
+    row,
+    samples: mixInstrumentRow(row, rawByRow[rowPos]),
+  }));
+}
+
+function softLimitSample(value: number): number {
+  const knee = 0.95;
+  if (value > knee) {
+    const x = (value - knee) / (1 - knee);
+    return 1 - (1 - knee) * Math.exp(-x);
+  }
+  if (value < -knee) {
+    const x = (value + knee) / (1 - knee);
+    return -1 + (1 - knee) * Math.exp(x);
+  }
+  return value;
+}
+
+function mixWithInstruments(
+  vocalLanes: Int16Array[],
+  instruments: Array<{ row: InstrumentRowPlan; samples: Float64Array }>,
+  totalSamples: number,
+): Int16Array {
+  let length = Math.max(totalSamples, ...vocalLanes.map((lane) => lane.length));
+  for (const instrument of instruments) {
+    const start = Math.round(instrument.row.start_seconds * 16000);
+    length = Math.max(length, start + instrument.samples.length);
+  }
+  const sum = new Float64Array(length);
+  for (const lane of vocalLanes) {
+    for (let i = 0; i < lane.length; i += 1) sum[i] += lane[i] / 32767;
+  }
+  for (const instrument of instruments) {
+    const start = Math.round(instrument.row.start_seconds * 16000);
+    for (let i = 0; i < instrument.samples.length; i += 1) {
+      const index = start + i;
+      if (index >= length) break;
+      sum[index] += instrument.samples[i];
+    }
+  }
+  const mixed = new Int16Array(length);
+  for (let i = 0; i < length; i += 1) {
+    const sample = softLimitSample(sum[i]);
+    mixed[i] = Math.max(-32768, Math.min(32767, Math.round(sample * 32767)));
+  }
+  return mixed;
+}
+
 async function ensureSynthesized() {
   if (!plan.value) throw new Error(t('panel.playHint'));
   if (exportBlob.value && exportUrl.value) return;
-  const decoded = await Promise.all(
-    plan.value.requests.map(async (request) => {
-      const blob = await requestSynthesis(request);
-      return decodeWavPcm16(await blob.arrayBuffer());
-    }),
-  );
-  if (decoded.length === 0) throw new Error(t('panel.emptyLanes'));
-  const mixed = mixPcm16(decoded.map((lane) => lane.samples));
-  const wav = encodeWavPcm16(mixed, decoded[0].sampleRate);
+  const [decoded, instrumentLanes] = await Promise.all([
+    Promise.all(
+      plan.value.requests.map(async (request) => {
+        const blob = await requestSynthesis(request);
+        return decodeWavPcm16(await blob.arrayBuffer());
+      }),
+    ),
+    synthesizeInstruments(plan.value.instruments ?? []),
+  ]);
+  if (decoded.length === 0 && instrumentLanes.length === 0) throw new Error(t('panel.emptyLanes'));
+  const sampleRate = decoded[0]?.sampleRate ?? 16000;
+  const mixed =
+    instrumentLanes.length === 0
+      ? mixPcm16(decoded.map((lane) => lane.samples))
+      : mixWithInstruments(
+          decoded.map((lane) => lane.samples),
+          instrumentLanes,
+          plan.value.totalSamples,
+        );
+  const wav = encodeWavPcm16(mixed, sampleRate);
   const blob = new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' });
   if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
   exportBlob.value = blob;
   exportUrl.value = URL.createObjectURL(blob);
-  synthInfo.value = `${t('status.synthesized')} ${decoded.length} ${t('status.lane')} / ${mixed.length} ${t('status.sample')} / ${(mixed.length / decoded[0].sampleRate).toFixed(2)} ${t('status.second')}`;
+  const laneCount = decoded.length + instrumentLanes.length;
+  synthInfo.value = `${t('status.synthesized')} ${laneCount} ${t('status.lane')} / ${mixed.length} ${t('status.sample')} / ${(mixed.length / sampleRate).toFixed(2)} ${t('status.second')}`;
   statusText.value = synthInfo.value;
   await nextTick();
 }
@@ -1942,10 +2046,12 @@ onMounted(() => {
 .play-item {
   position: relative;
   width: 61px;
+  text-align: left;
 }
 
 .play-button {
   display: inline-block;
+  width: 32px;
   cursor: pointer;
   text-align: center;
 }

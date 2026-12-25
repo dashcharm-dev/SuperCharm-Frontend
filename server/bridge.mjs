@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { synthesizeMidiRequest } from './midi.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
@@ -115,6 +116,42 @@ export async function handleBridge(req, res, config) {
         'Cache-Control': 'no-store',
       });
       res.end(health.body);
+    } catch (error) {
+      sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return true;
+  }
+
+  if (url.pathname === '/api/midi-synthesize') {
+    if (req.method !== 'POST') {
+      sendJson(res, 405, { error: 'use POST for /api/midi-synthesize' });
+      return true;
+    }
+    let body;
+    try {
+      body = await readBody(req);
+    } catch (error) {
+      sendJson(res, 413, { error: error instanceof Error ? error.message : String(error) });
+      return true;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(body.toString('utf8'));
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      sendJson(res, 400, { error: `request body must be JSON: ${detail}` });
+      return true;
+    }
+    try {
+      const raw = await synthesizeMidiRequest(parsed);
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': raw.length,
+        'X-Sample-Rate': '16000',
+        'X-Format': 's16le-mono',
+        'Cache-Control': 'no-store',
+      });
+      res.end(raw);
     } catch (error) {
       sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
     }

@@ -180,9 +180,49 @@ export interface SynthesisRequest {
   phoneme_specs: Record<string, PhonemeSpec[]>;
 }
 
+export interface InstrumentSlotPlan {
+  slot_index: number;
+  program: number;
+  pitch_override: number | null;
+}
+
+export interface InstrumentNotePlan {
+  midi: number;
+  duration_beats: number;
+  rest: boolean;
+  early_end_beats: number;
+}
+
+export interface InstrumentTechniquePlan {
+  type: string;
+  start: number;
+  peak_at: number;
+  end: number;
+  peak: number;
+  sharp: number;
+  strength_increase: boolean | null;
+  echo_delay_seconds: number;
+  echo_duration_seconds: number;
+  echo_start_freq: number;
+  echo_end_freq: number;
+  echo_shape: number;
+}
+
+export interface InstrumentRowPlan {
+  row_index: number;
+  start_seconds: number;
+  total_seconds: number;
+  bpm: number;
+  volume: number;
+  slots: InstrumentSlotPlan[];
+  notes: InstrumentNotePlan[];
+  techniques: InstrumentTechniquePlan[];
+}
+
 export interface SynthesisPlan {
   totalSamples: number;
   totalSeconds: number;
   requests: SynthesisRequest[];
+  instruments: InstrumentRowPlan[];
   warnings: string[];
 }

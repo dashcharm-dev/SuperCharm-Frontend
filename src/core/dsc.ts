@@ -1,8 +1,10 @@
 import { phonemeSpecsForNote } from './phonemizer';
+import { instrumentRowFromRaw } from './midi';
 import type {
   BakedStageSegment,
   CoreContinuation,
   FollowingTransition,
+  InstrumentRowPlan,
   PhonemeSpec,
   PhonemizerData,
   SynthesisNote,
@@ -670,6 +672,19 @@ export function interpretProject(
     Object.assign(lane.phonemeSpecs, rowResult.phonemeSpecs);
     lane.endSeconds = Math.max(lane.endSeconds, rowEndSeconds);
   }
+  const instruments: InstrumentRowPlan[] = [];
+  for (const info of rowInfos) {
+    if (!truthy(info.row['纯音乐'])) continue;
+    const instrumentRow = instrumentRowFromRaw(
+      info.row,
+      info.index,
+      info.startSamples / SAMPLE_RATE,
+      info.rowSamples / SAMPLE_RATE,
+    );
+    if (instrumentRow && instrumentRow.notes.some((note) => !note.rest)) {
+      instruments.push(instrumentRow);
+    }
+  }
   const requests: SynthesisRequest[] = lanes.map((lane) => {
     const notesSorted = [...lane.notes].sort((a, b) => a.start_seconds - b.start_seconds);
     return {
@@ -688,5 +703,5 @@ export function interpretProject(
       phoneme_specs: lane.phonemeSpecs,
     };
   });
-  return { totalSamples, totalSeconds, requests, warnings };
+  return { totalSamples, totalSeconds, requests, instruments, warnings };
 }

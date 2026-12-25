@@ -154,11 +154,12 @@ const backendStatus = ref<'checking' | 'online' | 'offline'>('checking');
 const backendDetail = ref('');
 const openFileName = ref('');
 const lyricInput = ref<HTMLInputElement | null>(null);
+const lyricsBlockRef = ref<HTMLElement | null>(null);
 
 const plan = ref<SynthesisPlan | null>(null);
 const rows = ref<RowView[]>([]);
 const activeRowIndex = ref(0);
-const autoExpand = ref(false);
+const autoExpand = ref(true);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
 const converting = ref(false);
@@ -684,6 +685,33 @@ function ensureAudioContext(): AudioContext | null {
   return audioContext;
 }
 
+function scrollToEditorBlock() {
+  const element = lyricsBlockRef.value;
+  if (!element) return;
+  const rect = element.getBoundingClientRect();
+  const top = Math.max(0, window.scrollY + rect.top);
+  window.scrollTo(0, top);
+}
+
+function autoExpandIfNeeded(time: number) {
+  if (!autoExpand.value || !isPlaying.value) return;
+  let first = -1;
+  let last = -1;
+  for (let i = 0; i < rows.value.length; i += 1) {
+    const row = rows.value[i];
+    if (row.pureMusic || row.notes.length === 0) continue;
+    if (time >= row.startSeconds && time < row.endSeconds) {
+      if (first === -1) first = i;
+      last = i;
+    }
+  }
+  if (first === -1) return;
+  if (activeRowIndex.value < first || activeRowIndex.value > last) {
+    activeRowIndex.value = first;
+    void nextTick(() => scrollToEditorBlock());
+  }
+}
+
 function startMonitor() {
   stopMonitor();
   const step = () => {
@@ -691,6 +719,7 @@ function startMonitor() {
       const elapsed = audioContext.currentTime - playbackContextStart;
       const duration = plan.value?.totalSeconds ?? Number.POSITIVE_INFINITY;
       currentTime.value = Math.max(0, Math.min(duration, elapsed));
+      autoExpandIfNeeded(currentTime.value);
     }
     if (isPlaying.value) monitorHandle = requestAnimationFrame(step);
   };
@@ -862,8 +891,9 @@ async function playAll() {
     if (!decodedBuffer) throw new Error(t('panel.emptyLanes'));
     stopSource();
     stopMonitor();
-    if (autoExpand.value && activeRowIndex.value === -1 && rows.value.length > 0) {
-      activeRowIndex.value = 0;
+    if (autoExpand.value && activeRowIndex.value !== -1) {
+      await nextTick();
+      scrollToEditorBlock();
     }
     const node = context.createBufferSource();
     node.buffer = decodedBuffer;
@@ -969,22 +999,29 @@ onMounted(() => {
           </span>
         </span>
 
-        <span
-          v-if="!isPlaying"
-          class="tool-item play-item"
-          :title="t('toolbar.playTitle')"
-          @click="playAll"
-        >
-          <img src="/_480.png" alt="" /><br />
-          <span>{{ t('toolbar.play') }}</span>
+        <span class="tool-item play-item">
+          <span
+            v-if="!isPlaying"
+            class="play-button"
+            :title="t('toolbar.playTitle')"
+            @click="playAll"
+          >
+            <img src="/_480.png" alt="" /><br />
+            <span>{{ t('toolbar.play') }}</span>
+          </span>
+          <span
+            v-else
+            class="play-button"
+            :title="t('toolbar.stopTitle')"
+            @click="stopPlayback"
+          >
+            <img src="/_298.png" alt="" /><br />
+            <span>{{ t('toolbar.stop') }}</span>
+          </span>
           <span class="expand-box" :title="t('toolbar.expandTitle')" @click.stop>
             <span class="expand-label">{{ t('toolbar.expand') }}</span><br />
             <input v-model="autoExpand" type="checkbox" />
           </span>
-        </span>
-        <span v-else class="tool-item" :title="t('toolbar.stopTitle')" @click="stopPlayback">
-          <img src="/_298.png" alt="" /><br />
-          <span>{{ t('toolbar.stop') }}</span>
         </span>
 
         <span class="tool-item" :title="t('toolbar.exportTitle')" @click="exportWav">
@@ -1199,7 +1236,7 @@ onMounted(() => {
     </div>
     <br />
 
-    <div v-show="showLyricsBlock" class="lyrics-block">
+    <div v-show="showLyricsBlock" ref="lyricsBlockRef" class="lyrics-block">
       <div class="section-label lyric-label" @click="focusLyric">{{ t('editor.lyricLabel') }}</div>
       <input
         ref="lyricInput"
@@ -1830,6 +1867,13 @@ onMounted(() => {
 
 .play-item {
   position: relative;
+  width: 61px;
+}
+
+.play-button {
+  display: inline-block;
+  cursor: pointer;
+  text-align: center;
 }
 
 .expand-box {

@@ -627,7 +627,7 @@ onMounted(() => {
     </div>
 
     <div class="status-corner">
-      SuperCharm-Frontend · {{ t('footer.tag') }}
+      SuperCharm-Frontend
       <template v-if="openFileName"> · {{ openFileName }}</template>
     </div>
   </div>

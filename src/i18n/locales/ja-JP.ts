@@ -128,5 +128,4 @@ export default {
   'welcome.offline': 'バックエンドサービスに接続されていません',
   'welcome.confirm': '確定',
   'welcome.footer': 'SuperCharm · 超市唱',
-  'footer.tag': '修旧如旧',
 } as const;

@@ -1,0 +1,54 @@
+[![EN](https://img.shields.io/badge/lang-EN-red.svg)](README.md)
+[![简体中文](https://img.shields.io/badge/lang-简体中文-blue.svg)](README.zh-CN.md)
+[![繁體中文](https://img.shields.io/badge/lang-繁體中文-green.svg)](README.zh-TW.md)
+
+# SuperCharm Frontend（超市唱前端）
+
+**SuperCharm-Frontend** 是 **SuperCharm（超市唱）** 的網頁編輯器前端。超市唱是大市唱（AllSing / Dashichang）歌聲合成引擎與本地後端的徹底重建和最佳化專案，「超市唱」是「超級大市唱」的簡寫。
+
+編輯器表面上沿用原版大市唱的經典外觀，底層使用 TypeScript + Vue 3 + Vite 的現代技術棧。
+
+## 與後端的關係
+
+- 後端倉庫：[SuperCharm](https://github.com/dashcharm-dev/SuperCharm)
+- 後端 daemon 預設監聽 `127.0.0.1:8693`，接收 `supercharm-synthesis-request-v1` 標準請求並回傳人聲 WAV。
+- 本前端預設在 `http://127.0.0.1:8694` 提供本地編輯器頁面。
+- 頁面本身不直接向後端 daemon 發 POST 請求；本地前端服務透過 `SuperCharm.exe --client` 用戶端形態轉發合成請求。
+- 前端負責 `.dsc` 工程解析/儲存、歌詞轉音素（G2P）、音節模板展開（`phoneme_specs` 與 `baked_stages`）、標準請求組裝、編輯/播放/WAV 匯出，以及樂器與伴奏渲染；後端不解析 `.dsc`，也不讀取 G2P、詞典或音節模板。
+
+## 開發
+
+需要 Node.js 20 或更高版本、npm，以及用於合成橋的已編譯 SuperCharm 後端可執行檔。
+
+```bash
+npm install
+npm run dev
+```
+
+開啟 `http://127.0.0.1:8694`（Vite 開發伺服器與合成橋共用同一連接埠）。
+
+```bash
+npm run lint
+npm run typecheck
+npm test
+npm run build
+npm run serve
+```
+
+環境變數：
+
+- `SUPERCHARM_EXE`：`SuperCharm.exe` / `SuperCharm` 路徑（預設在 `../SuperCharm/build-release/bin` 等建置目錄中尋找）
+- `SUPERCHARM_HOST`：後端 daemon 主機（預設 `127.0.0.1`）
+- `SUPERCHARM_PORT`：後端 daemon 連接埠（預設 `8693`）
+- `FRONTEND_PORT`：本地頁面/橋連接埠（預設 `8694`）
+- `FRONTEND_HOST`：`npm run serve` 的監聽位址（預設 `127.0.0.1`）
+
+## 目前狀態
+
+- M0（編輯器介面殼）：用原版靜態資產重建經典大市唱主介面、背景切換、工具列，並搭好 8694 本地服務與 `/api/health`、`/api/synthesize` 合成橋。
+- 後續：`.dsc` 解析/儲存、G2P 與音節模板、標準請求組裝、合成播放/匯出、編輯器互動，以及 SF2/MIDI 樂器渲染。
+
+## 文件
+
+- [`docs/architecture.md`](docs/architecture.md)：前端架構、模組邊界與里程碑計畫。
+- [SuperCharm 標準請求格式](https://github.com/dashcharm-dev/SuperCharm/blob/main/docs/standard-request.md)。

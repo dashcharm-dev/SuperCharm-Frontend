@@ -578,7 +578,7 @@ const rowConverting = ref<number | null>(null);
 const copiedRow = ref<Record<string, unknown> | null>(null);
 const canUndo = ref(false);
 const canRedo = ref(false);
-const iframePanel = ref<'help' | 'api' | null>(null);
+const iframePanel = ref<'help' | 'github' | null>(null);
 const commentHover = ref(false);
 const commentVersion = ref(0);
 const projectHistory = new ProjectHistory();
@@ -3785,12 +3785,12 @@ function closeHelpPanel() {
   if (iframePanel.value === 'help') iframePanel.value = null;
 }
 
-function openApiPanel() {
-  iframePanel.value = 'api';
+function openGithubPanel() {
+  iframePanel.value = 'github';
 }
 
-function closeApiPanel() {
-  if (iframePanel.value === 'api') iframePanel.value = null;
+function closeGithubPanel() {
+  if (iframePanel.value === 'github') iframePanel.value = null;
 }
 
 function openFileInfo() {
@@ -4625,7 +4625,7 @@ async function checkBackend() {
 onMounted(() => {
   const legacyWindow = window as unknown as Record<string, unknown>;
   legacyWindow.closeHelpPanel = closeHelpPanel;
-  legacyWindow.closeApiPanel = closeApiPanel;
+  legacyWindow.closeGithubPanel = closeGithubPanel;
   void runStartup();
   const syncModifierKeys = (event: KeyboardEvent | MouseEvent) => {
     modifierKeys.value = {
@@ -4918,9 +4918,9 @@ onMounted(() => {
           <img src="/_506.png" alt="" /><br />
           <span>{{ t('toolbar.help') }}</span>
         </span>
-        <span class="tool-item" :title="t('toolbar.api')" @click="openApiPanel">
-          <img src="/_9.png" alt="" /><br />
-          <span>{{ t('toolbar.api') }}</span>
+        <span class="tool-item" :title="t('toolbar.github')" @click="openGithubPanel">
+          <img src="/github.svg" alt="" /><br />
+          <span>{{ t('toolbar.github') }}</span>
         </span>
       </div>
     </div>
@@ -6740,10 +6740,10 @@ onMounted(() => {
       title="help"
     ></iframe>
     <iframe
-      v-else-if="iframePanel === 'api'"
+      v-else-if="iframePanel === 'github'"
       class="legacy-panel-iframe"
-      src="/api.htm"
-      title="API"
+      src="/github.htm"
+      title="Github"
     ></iframe>
 
     <div v-if="panel" class="welcome-overlay message-overlay">

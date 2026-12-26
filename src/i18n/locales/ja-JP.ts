@@ -209,7 +209,7 @@ export default {
   'background.beauty4': '美女4',
   'toolbar.helpTitle': 'ヘルプ',
   'toolbar.help': 'ヘルプ',
-  'toolbar.api': 'API',
+  'toolbar.github': 'Github',
   'editor.songTitlePlaceholder': '（ここに曲名を入力）',
   'editor.lyricLabel': '歌詞：',
   'editor.lyricPlaceholder': '（ここに歌詞を入力）',

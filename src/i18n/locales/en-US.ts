@@ -210,7 +210,7 @@ export default {
   'background.beauty4': 'Beauty 4',
   'toolbar.helpTitle': 'Help',
   'toolbar.help': 'Help',
-  'toolbar.api': 'API',
+  'toolbar.github': 'Github',
   'editor.songTitlePlaceholder': '(Enter the song name here)',
   'editor.lyricLabel': 'Lyrics:',
   'editor.lyricPlaceholder': '(Enter lyrics here)',

@@ -442,14 +442,16 @@ function rowNotes(
       const previous = notesOut[notesOut.length - 1];
       if (previous && durationSeconds > 0) {
         const tiedEnd = startSeconds + durationSeconds;
-        const tiedRight = Math.max(0, num(note['右侧过度时长'])) * beatSeconds;
+        const tiedRight =
+          Math.max(0, num(note['右侧过度时长'], DEFAULT_EDGE_SECONDS)) * beatSeconds;
         previous.end_seconds = Math.max(previous.end_seconds, tiedEnd);
         previous.transition_right_seconds = tiedRight;
         pitchNotes.push({
           midi: num(note['音高'], 60.0),
           start_seconds: startSeconds,
           end_seconds: tiedEnd,
-          transition_left_seconds: Math.max(0, num(note['左侧过度时长'])) * beatSeconds,
+          transition_left_seconds:
+            Math.max(0, num(note['左侧过度时长'], DEFAULT_EDGE_SECONDS)) * beatSeconds,
           transition_right_seconds: tiedRight,
         });
       }
@@ -467,8 +469,10 @@ function rowNotes(
       midi: num(note['音高'], 60.0),
       start_seconds: startSeconds,
       end_seconds: startSeconds + durationSeconds,
-      transition_left_seconds: Math.max(0, num(note['左侧过度时长'])) * beatSeconds,
-      transition_right_seconds: Math.max(0, num(note['右侧过度时长'])) * beatSeconds,
+      transition_left_seconds:
+        Math.max(0, num(note['左侧过度时长'], DEFAULT_EDGE_SECONDS)) * beatSeconds,
+      transition_right_seconds:
+        Math.max(0, num(note['右侧过度时长'], DEFAULT_EDGE_SECONDS)) * beatSeconds,
       attack_seconds:
         Math.max(0, num(note['左侧吐字建立耗时'], DEFAULT_EDGE_SECONDS)) * beatSeconds,
       release_seconds:

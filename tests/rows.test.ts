@@ -53,6 +53,35 @@ describe('rows view model', () => {
     expect(viewYToPitch(14, 76)).toBe(43);
   });
 
+  it('defaults missing note transitions to 0.09375 beats but keeps explicit zeros', () => {
+    const project = parseDscText(
+      JSON.stringify({
+        声乐曲: [
+          {
+            每分钟拍数: 120,
+            音符: [
+              { 音高: 60, 时长: 1, 连音: false, 休止符: false, 歌词: '就' },
+              {
+                音高: 62,
+                时长: 1,
+                连音: false,
+                休止符: false,
+                歌词: '是',
+                左侧过度时长: 0,
+                右侧过度时长: 0,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const notes = buildRowViews(project).rows[0].notes;
+    expect(notes[0].transitionLeftSeconds).toBeCloseTo(0.09375, 12);
+    expect(notes[0].transitionRightSeconds).toBeCloseTo(0.09375, 12);
+    expect(notes[1].transitionLeftSeconds).toBe(0);
+    expect(notes[1].transitionRightSeconds).toBe(0);
+  });
+
   it('masks pure music lyrics with X while keeping punctuation', () => {
     const project = parseDscText(
       JSON.stringify({

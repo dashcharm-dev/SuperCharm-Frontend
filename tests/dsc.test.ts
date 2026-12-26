@@ -155,3 +155,43 @@ it('extends a tied syllable across following tie notes and keeps their pitch tra
     },
   ]);
 });
+
+it('defaults missing transition durations to 0.09375 beats in the request', () => {
+  const project = {
+    声乐曲: [
+      {
+        每分钟拍数: 120,
+        音符: [
+          {
+            音高: 60,
+            时长: 1,
+            连音: false,
+            歌词: '就',
+            音节发音: {
+              休止符: false,
+              音符显示: '就',
+              核心元音: 'o',
+              发音详细参数: {
+                核心发音小段数组: [
+                  {
+                    类型: '普通声带音',
+                    开始音标: 'o',
+                    结束音标: 'o',
+                    持续时间: 1000,
+                    继续: true,
+                    待续: false,
+                  },
+                ],
+                后面的音节过度发音小段: null,
+              },
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const request = interpretProject(project, loadData()).requests[0];
+  expect(request.notes[0].transition_left_seconds).toBeCloseTo(0.046875, 12);
+  expect(request.notes[0].transition_right_seconds).toBeCloseTo(0.046875, 12);
+});
+

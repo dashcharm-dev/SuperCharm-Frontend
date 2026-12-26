@@ -2,6 +2,7 @@ type Dict = Record<string, unknown>;
 
 const SAMPLE_RATE = 16000;
 const DEFAULT_BPM = 120;
+const DEFAULT_TRANSITION_BEATS = 0.09375;
 const ENGLISH_SUMMARY_LIKE = /^[a-zA-Z'.,\s-]+$/;
 
 function isDict(value: unknown): value is Dict {
@@ -286,8 +287,8 @@ export function buildRowViews(project: Dict): RowDocument {
         endBeats: beatCursor + durationBeats,
         startSeconds: startSeconds + relStartSeconds,
         endSeconds: startSeconds + relEndSeconds,
-        transitionLeftSeconds: Math.max(0, num(note['左侧过度时长'])),
-        transitionRightSeconds: Math.max(0, num(note['右侧过度时长'])),
+        transitionLeftSeconds: Math.max(0, num(note['左侧过度时长'], DEFAULT_TRANSITION_BEATS)),
+        transitionRightSeconds: Math.max(0, num(note['右侧过度时长'], DEFAULT_TRANSITION_BEATS)),
         summaryStart,
         summaryEnd,
       });

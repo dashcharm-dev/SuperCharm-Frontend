@@ -2,7 +2,10 @@ import { NOTE_AUTO_DEFAULTS, ROW_AUTO_DEFAULTS } from './autocompose';
 import { isChineseChar, convertToPinyinStringArray, applyMandarinPhonemes } from './pinyin';
 import { createDefaultTimbre } from './defaultTimbre';
 import { segmentWords } from './wordSegment';
+import { getJapaneseTokenizer, tokenizeJapaneseText } from './japaneseTokenizer';
+import { tokenizeCantoneseText } from './cantonese';
 import type { EnglishWordSyllable, PhonemizerData } from './types';
+import type { G2PSyllable } from './g2p/types';
 
 type Dict = Record<string, unknown>;
 
@@ -25,7 +28,6 @@ interface LyricToken {
 }
 
 const ENGLISH_LIKE = /^[a-zA-Z'.,\s-]+$/;
-const KANA_CHAR = /^[\u30A0-\u30FF]$/;
 const ENGLISH_MARKER_R = '縟';
 const ENGLISH_MARKER_TR = '黜';
 const ENGLISH_MARKER_DR = '礎';
@@ -255,31 +257,12 @@ function blankToken(): LyricToken {
   };
 }
 
-function makeSyllableToken(display: string, data: PhonemizerData | null): LyricToken {
-  const pron = pronunciationFor(display, data);
-  const token = blankToken();
-  token.display = display;
-  token.origin = display;
-  token.native = pron.native;
-  token.onset = pron.onset;
-  token.nucleus = pron.nucleus;
-  token.coda = pron.coda;
-  token.wordEnd = true;
-  return token;
-}
-
 function makeRestToken(display: string): LyricToken {
   const token = blankToken();
   token.rest = true;
   token.display = display;
   token.origin = display;
   return token;
-}
-
-function isRestPunctuation(ch: string, language: string): boolean {
-  if (ch === '，' || ch === '。' || ch === ',' || ch === '.') return true;
-  if (ch === '、' && (language === 'japanese' || language === 'cantonese')) return true;
-  return false;
 }
 
 function tokenizeChinese(group: string, data: PhonemizerData | null): LyricToken[] {
@@ -420,23 +403,241 @@ function convertEnglishPhoneme(value: string): string {
 }
 
 function tokenizeJapanese(group: string, data: PhonemizerData | null): LyricToken[] {
+  void data;
+  const parts = tokenizeJapaneseText(group, getJapaneseTokenizer());
   const tokens: LyricToken[] = [];
-  for (const ch of group) {
-    if (ch === ' ') continue;
-    if (isRestPunctuation(ch, 'japanese')) {
-      tokens.push(makeRestToken(ch));
-      continue;
-    }
-    if (KANA_CHAR.test(ch)) {
-      const token = makeSyllableToken(ch, null);
-      token.native = ch;
-      token.wordEnd = true;
-      tokens.push(token);
-      continue;
-    }
-    tokens.push(makeSyllableToken(ch, data));
+  for (const part of parts) {
+    const token = blankToken();
+    token.display = part.display;
+    token.origin = part.origin;
+    token.native = part.native;
+    token.onset = part.onset;
+    token.nucleus = part.nucleus;
+    token.coda = '';
+    token.rest = part.rest;
+    token.wordEnd = part.wordEnd;
+    token.continuation = part.continuation;
+    token.auxDisplay = part.auxDisplay;
+    tokens.push(token);
   }
   return tokens;
+}
+
+function tokenizeCantonese(group: string, data: PhonemizerData | null): LyricToken[] {
+  const parts = tokenizeCantoneseText(group, data);
+  const tokens: LyricToken[] = [];
+  for (const part of parts) {
+    const token = blankToken();
+    token.display = part.display;
+    token.origin = part.origin;
+    token.native = part.native;
+    token.onset = part.onset;
+    token.nucleus = part.nucleus;
+    token.coda = part.coda;
+    token.rest = part.rest;
+    token.wordEnd = part.wordEnd;
+    token.continuation = part.continuation;
+    tokens.push(token);
+  }
+  return tokens;
+}
+
+function lookupEnglishWord(
+  word: string,
+  data: PhonemizerData | null,
+): EnglishWordSyllable[] | null {
+  const words = data?.englishWords;
+  if (!words) return null;
+  const entries = words.get(word) ?? words.get(word.toLowerCase());
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const spellingLength = entries.reduce(
+    (sum, entry) => sum + (typeof entry[0] === 'string' ? entry[0].length : 0),
+    0,
+  );
+  if (spellingLength !== word.length) return null;
+  return entries;
+}
+
+function resolveEnglishSyllables(
+  piece: string,
+  data: PhonemizerData | null,
+): EnglishWordSyllable[] {
+  const direct = lookupEnglishWord(piece, data);
+  if (direct) return direct;
+  if (data?.englishWords) {
+    for (let split = piece.length - 2; split >= 2; split -= 1) {
+      const left = lookupEnglishWord(piece.slice(0, split), data);
+      if (!left) continue;
+      const right = lookupEnglishWord(piece.slice(split), data);
+      if (right) return [...left, ...right];
+    }
+  }
+  return synthesizeEnglishFallback(piece);
+}
+
+const FALLBACK_VOWELS: Record<string, string> = {
+  a: 'æ',
+  e: 'e',
+  i: 'i',
+  o: 'ɒ',
+  u: 'ʌ',
+  y: 'i',
+};
+
+const FALLBACK_LONG_VOWELS: Record<string, string> = {
+  a: 'ei',
+  e: 'i',
+  i: 'ai',
+  o: 'əu',
+  u: 'ju',
+  y: 'ai',
+};
+
+const FALLBACK_VOWEL_GROUPS: Record<string, string> = {
+  ee: 'i',
+  ea: 'i',
+  ie: 'i',
+  oo: 'u',
+  ou: 'au',
+  ow: 'au',
+  ai: 'ei',
+  ay: 'ei',
+  oi: 'ɒi',
+  oy: 'ɒi',
+  oa: 'əu',
+  oe: 'əu',
+  au: 'ɒ',
+  aw: 'ɒ',
+  ue: 'u',
+  ui: 'u',
+  ey: 'ei',
+};
+
+const FALLBACK_CONSONANT_GROUPS: Record<string, string> = {
+  th: 'θ',
+  sh: 'ʃ',
+  ch: 'ʧ',
+  ph: 'f',
+  wh: 'w',
+  ck: 'k',
+  ng: 'ŋ',
+  gh: '',
+  kn: 'n',
+  wr: 'r',
+  qu: 'kw',
+  dg: 'ʤ',
+  tch: 'ʧ',
+  sch: 'sk',
+};
+
+const FALLBACK_CONSONANTS: Record<string, string> = {
+  b: 'b',
+  c: 'k',
+  d: 'd',
+  f: 'f',
+  g: 'g',
+  h: 'h',
+  j: 'ʤ',
+  k: 'k',
+  l: 'l',
+  m: 'm',
+  n: 'n',
+  p: 'p',
+  q: 'k',
+  r: 'r',
+  s: 's',
+  t: 't',
+  v: 'v',
+  w: 'w',
+  x: 'ks',
+  y: 'j',
+  z: 'z',
+};
+
+function fallbackConsonants(letters: string): string {
+  let out = '';
+  let index = 0;
+  while (index < letters.length) {
+    const tri = letters.slice(index, index + 3);
+    const pair = letters.slice(index, index + 2);
+    const ch = letters[index];
+    if (FALLBACK_CONSONANT_GROUPS[tri] !== undefined) {
+      out += FALLBACK_CONSONANT_GROUPS[tri];
+      index += 3;
+      continue;
+    }
+    if (FALLBACK_CONSONANT_GROUPS[pair] !== undefined) {
+      out += FALLBACK_CONSONANT_GROUPS[pair];
+      index += 2;
+      continue;
+    }
+    if (ch === 'c' && /[eiy]/.test(letters[index + 1] ?? '')) {
+      out += 's';
+    } else if (ch === 'g' && /[eiy]/.test(letters[index + 1] ?? '')) {
+      out += 'ʤ';
+    } else {
+      out += FALLBACK_CONSONANTS[ch] ?? '';
+    }
+    index += 1;
+  }
+  return out;
+}
+
+function fallbackVowel(group: string, long: boolean): string {
+  if (group.length === 1 && long) return FALLBACK_LONG_VOWELS[group] ?? FALLBACK_VOWELS[group];
+  return FALLBACK_VOWEL_GROUPS[group] ?? FALLBACK_VOWELS[group[0]] ?? 'ə';
+}
+
+function synthesizeEnglishFallback(word: string): EnglishWordSyllable[] {
+  const lower = word.toLowerCase();
+  const letters = [...lower];
+  const isVowelAt = (index: number): boolean => {
+    const ch = letters[index];
+    if (ch === undefined) return false;
+    if (ch === 'y') return index > 0 && !/[aeiou]/.test(letters[index - 1] ?? '');
+    return /[aeiou]/.test(ch);
+  };
+  const groups: Array<{ start: number; end: number }> = [];
+  for (let index = 0; index < letters.length; index += 1) {
+    if (!isVowelAt(index)) continue;
+    let end = index + 1;
+    while (end < letters.length && isVowelAt(end)) end += 1;
+    groups.push({ start: index, end });
+    index = end - 1;
+  }
+  if (groups.length === 0) {
+    return [[word, '', fallbackConsonants(lower), 'ə', '', '']];
+  }
+  const magicE =
+    letters.length > 2 &&
+    letters[letters.length - 1] === 'e' &&
+    groups.length >= 2 &&
+    groups[groups.length - 1].start === letters.length - 1;
+  if (magicE) groups.pop();
+  const entries: EnglishWordSyllable[] = [];
+  let cursor = 0;
+  for (let index = 0; index < groups.length; index += 1) {
+    const group = groups[index];
+    const nextStart = index + 1 < groups.length ? groups[index + 1].start : word.length;
+    const chunkEnd = nextStart;
+    const chunk = word.slice(cursor, chunkEnd);
+    const groupStart = group.start - cursor;
+    const groupEnd = group.end - cursor;
+    const onset = fallbackConsonants(chunk.slice(0, groupStart).toLowerCase());
+    const nucleus = fallbackVowel(
+      chunk.slice(groupStart, groupEnd).toLowerCase(),
+      magicE && index === groups.length - 1,
+    );
+    let codaLetters = chunk.slice(groupEnd).toLowerCase();
+    if (magicE && index === groups.length - 1) codaLetters = codaLetters.replace(/e$/, '');
+    const coda = fallbackConsonants(codaLetters);
+    entries.push([chunk, '', onset, nucleus, '', coda]);
+    cursor = chunkEnd;
+  }
+  if (cursor < word.length) {
+    entries.push([word.slice(cursor), '', fallbackConsonants(lower.slice(cursor)), 'ə', '', '']);
+  }
+  return entries;
 }
 
 function tokenizeEnglish(group: string, data: PhonemizerData | null): LyricToken[] {
@@ -455,14 +656,7 @@ function tokenizeEnglish(group: string, data: PhonemizerData | null): LyricToken
         tokens.push(makeRestToken(piece));
         continue;
       }
-      const syllables = data?.englishWords?.get(piece) ?? data?.englishWords?.get(piece.toLowerCase());
-      if (!syllables || syllables.length === 0) {
-        const token = makeSyllableToken(piece, null);
-        token.native = piece.toLowerCase();
-        token.wordEnd = true;
-        tokens.push(token);
-        continue;
-      }
+      const syllables = resolveEnglishSyllables(piece, data);
       let offset = 0;
       for (let index = 0; index < syllables.length; index += 1) {
         const entry = syllables[index] as EnglishWordSyllable;
@@ -496,6 +690,7 @@ function tokenizeGroup(group: string, language: string, data: PhonemizerData | n
   if (!group.trim()) return [];
   if (ENGLISH_LIKE.test(group)) return tokenizeEnglish(group, data);
   if (language === 'japanese') return tokenizeJapanese(group, data);
+  if (language === 'cantonese') return tokenizeCantonese(group, data);
   return tokenizeChinese(group, data);
 }
 
@@ -505,6 +700,8 @@ function mapPunctuationForGroup(ch: string, previousEnglish: boolean, language: 
     if (ch === '，' || ch === '、') return ',';
   } else if (ch === ',') {
     return language === 'japanese' ? '、' : '，';
+  } else if (ch === '.') {
+    return language === 'japanese' ? '。' : '。';
   }
   return ch;
 }
@@ -638,6 +835,54 @@ function assignTies(tokens: LyricToken[], text: string): void {
     tokens[tokens.length - 1].tieAfter += 1;
     tieCursor += 1;
   }
+}
+
+export function analyzeLyrics(
+  text: string,
+  language: string,
+  data: PhonemizerData | null,
+): G2PSyllable[] {
+  const normalized = normalizeLyricText(text);
+  if (!normalized.trim()) return [];
+  if (isPunctuationOnly(normalized)) {
+    const punctuation = normalized.trim();
+    return [
+      {
+        rest: true,
+        display: punctuation,
+        origin: punctuation,
+        native: '',
+        onset: '',
+        nucleus: '',
+        coda: '',
+        leftAux: '',
+        rightAux: '',
+        continuation: 0,
+        wordEnd: true,
+        auxDisplay: '',
+        tieAfter: 0,
+        duplicateSeq: 0,
+        position: 0,
+      },
+    ];
+  }
+  return tokenizeLyric(normalized, language, data).map((token) => ({
+    rest: token.rest,
+    display: token.display,
+    origin: token.origin,
+    native: token.native,
+    onset: token.onset,
+    nucleus: token.nucleus,
+    coda: token.coda,
+    leftAux: token.leftAux,
+    rightAux: token.rightAux,
+    continuation: token.continuation,
+    wordEnd: token.wordEnd,
+    auxDisplay: token.auxDisplay,
+    tieAfter: token.tieAfter,
+    duplicateSeq: token.duplicateSeq,
+    position: token.position,
+  }));
 }
 
 function noteFromToken(token: LyricToken): Dict {
@@ -799,8 +1044,13 @@ export function attachLegacyPronunciation(notes: Dict[], language: string): void
   const legacy = (globalThis as {
     LegacyPronunciation?: { attachToRow?: (row: Dict) => void };
   }).LegacyPronunciation;
+  if (language === 'cantonese') return;
   if (!legacy || typeof legacy.attachToRow !== 'function') return;
-  legacy.attachToRow({ 语种: language, 音符: notes });
+  try {
+    legacy.attachToRow({ 语种: language, 音符: notes });
+  } catch {
+    // Legacy detailed-parameter generation is Mandarin/English specific; other languages rely on phoneme fields.
+  }
 }
 
 export function applyLyricToRow(

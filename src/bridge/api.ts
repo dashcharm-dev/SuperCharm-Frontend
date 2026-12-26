@@ -50,11 +50,34 @@ export async function requestMidiSynthesis(request: MidiSynthesisRequest): Promi
   return new Int16Array(buffer.slice(0, evenLength));
 }
 
-export async function requestSynthesis(request: unknown): Promise<Blob> {
-  const response = await fetch('/api/synthesize', {
+export interface BackendDescriptor {
+  id: string;
+  name: string;
+  kind: string;
+  capabilities?: Record<string, unknown>;
+}
+
+export interface BackendRequestOptions {
+  signal?: AbortSignal;
+}
+
+export async function requestBackends(): Promise<BackendDescriptor[]> {
+  const response = await fetch('/api/backends', { headers: { Accept: 'application/json' } });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const payload: unknown = await response.json();
+  return Array.isArray(payload) ? (payload as BackendDescriptor[]) : [];
+}
+
+export async function requestBackendSynthesis(
+  backendId: string,
+  request: unknown,
+  options: BackendRequestOptions = {},
+): Promise<Blob> {
+  const response = await fetch(`/api/backends/${encodeURIComponent(backendId)}/synthesize`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(request),
+    signal: options.signal,
   });
   if (!response.ok) {
     let message = `HTTP ${response.status}`;
@@ -67,4 +90,12 @@ export async function requestSynthesis(request: unknown): Promise<Blob> {
     throw new Error(message);
   }
   return response.blob();
+}
+
+/** Backwards-compatible alias for the built-in SuperCharm backend route. */
+export async function requestSynthesis(
+  request: unknown,
+  options: BackendRequestOptions = {},
+): Promise<Blob> {
+  return requestBackendSynthesis('supercharm', request, options);
 }

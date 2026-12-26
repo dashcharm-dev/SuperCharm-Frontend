@@ -12468,7 +12468,7 @@ function __attachToRow(row) {
   const notes = row && row['音符'];
   if (!Array.isArray(notes) || notes.length === 0) return;
   const language = row['语种'] || 'chinese';
-  if (language === 'japanese') return;
+  
   const hasMissingPhonemes = notes.some((n) => {
     if (!n || n['连音'] === true) return false;
     const syl = n['音节发音'] || {};

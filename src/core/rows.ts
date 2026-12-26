@@ -2,6 +2,7 @@ type Dict = Record<string, unknown>;
 
 const SAMPLE_RATE = 16000;
 const DEFAULT_BPM = 120;
+const ENGLISH_SUMMARY_LIKE = /^[a-zA-Z'.,\s-]+$/;
 
 function isDict(value: unknown): value is Dict {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -55,10 +56,21 @@ export interface RowTechniqueView {
   driveSharp: number;
 }
 
+export interface RowMarkerView {
+  rawIndex: number;
+  time: number;
+  pitch: number;
+  icon: string;
+  opacity: number;
+  hue: number;
+  content: string;
+}
+
 export interface RowView {
   index: number;
   pureMusic: boolean;
   role: string;
+  roles: string[];
   bpm: number;
   beatSeconds: number;
   totalBeats: number;
@@ -67,6 +79,7 @@ export interface RowView {
   summary: string;
   notes: RowNoteView[];
   techniques: RowTechniqueView[];
+  markers: RowMarkerView[];
   beatMethod: string;
   beatLink: string;
   followPrevious: boolean;
@@ -113,6 +126,28 @@ export function pitchToViewY(pitch: number, scrollRow: number): number {
   const rowHigh = PITCH_ROW[high] ?? rowLow;
   const row = rowLow + (rowHigh - rowLow) * frac;
   return STAFF_TOP_OFFSET + (row - scrollRow) * STAFF_ROW_HEIGHT;
+}
+
+export function viewYToPitchExact(y: number, scrollRow: number): number {
+  const targetRow = scrollRow + (y - STAFF_TOP_OFFSET) / STAFF_ROW_HEIGHT;
+  if (targetRow <= PITCH_ROW[STAFF_MAX_PITCH]) return STAFF_MAX_PITCH;
+  if (targetRow >= PITCH_ROW[STAFF_MIN_PITCH]) return STAFF_MIN_PITCH;
+  let lowerPitch = STAFF_MIN_PITCH;
+  let upperPitch = STAFF_MAX_PITCH;
+  for (let pitch = STAFF_MIN_PITCH; pitch < STAFF_MAX_PITCH; pitch += 1) {
+    const r0 = PITCH_ROW[pitch];
+    const r1 = PITCH_ROW[pitch + 1];
+    if (targetRow <= r0 && targetRow >= r1) {
+      lowerPitch = pitch;
+      upperPitch = pitch + 1;
+      break;
+    }
+  }
+  const row0 = PITCH_ROW[lowerPitch];
+  const row1 = PITCH_ROW[upperPitch];
+  const span = row1 - row0;
+  const frac = span === 0 ? 0 : (targetRow - row0) / span;
+  return lowerPitch + (upperPitch - lowerPitch) * frac;
 }
 
 export function viewYToPitch(y: number, scrollRow: number): number {
@@ -203,6 +238,9 @@ export function buildRowViews(project: Dict): RowDocument {
     const notes: RowNoteView[] = [];
     let summary = '';
     let beatCursor = 0;
+    let previousLooksEnglish = false;
+    let previousWasAsciiPunctuation = false;
+    let includedSourceCount = 0;
     for (let noteIndex = 0; noteIndex < rawNotes.length; noteIndex += 1) {
       const note = rawNotes[noteIndex];
       if (!isDict(note)) continue;
@@ -210,9 +248,31 @@ export function buildRowViews(project: Dict): RowDocument {
       const syllable = isDict(note['音节发音']) ? note['音节发音'] : {};
       const rawDisplay = noteDisplayText(note);
       const display = pureMusic ? maskPureMusicText(rawDisplay) : rawDisplay;
-      const summaryStart = summary.length;
-      summary += display;
-      const summaryEnd = summary.length;
+      let summaryStart = summary.length;
+      let summaryEnd = summary.length;
+      const variantIndex = Math.round(num(syllable['分身'], 0));
+      if (variantIndex === 0) {
+        const rawSource = textOrEmpty(syllable['原文']) || rawDisplay;
+        const sourceText = pureMusic ? maskPureMusicText(rawSource) : rawSource;
+        const isPunctuation = /^[\p{P}]+$/u.test(rawSource);
+        const isAsciiPunctuation = /^[.,!?;:]+$/.test(rawSource);
+        const looksEnglish = !isPunctuation && ENGLISH_SUMMARY_LIKE.test(rawSource);
+        if (sourceText) {
+          if (
+            includedSourceCount > 0 &&
+            !isPunctuation &&
+            (looksEnglish || previousLooksEnglish || previousWasAsciiPunctuation)
+          ) {
+            summary += ' ';
+          }
+          summaryStart = summary.length;
+          summary += sourceText;
+          summaryEnd = summary.length;
+          previousLooksEnglish = looksEnglish;
+          previousWasAsciiPunctuation = isAsciiPunctuation;
+          includedSourceCount += 1;
+        }
+      }
       const relStartSeconds = beatCursor * beatSeconds;
       const relEndSeconds = (beatCursor + durationBeats) * beatSeconds;
       notes.push({
@@ -232,6 +292,11 @@ export function buildRowViews(project: Dict): RowDocument {
         summaryEnd,
       });
       beatCursor += durationBeats;
+    }
+    summary = summary.replace(/\s+$/, '');
+    for (const note of notes) {
+      note.summaryStart = Math.min(note.summaryStart, summary.length);
+      note.summaryEnd = Math.min(note.summaryEnd, summary.length);
     }
     const techniques: RowTechniqueView[] = [];
     const rawTechniques = entry['技巧'];
@@ -266,8 +331,29 @@ export function buildRowViews(project: Dict): RowDocument {
         });
       }
     }
+    const markers: RowMarkerView[] = [];
+    const rawMarkers = entry['标记'];
+    if (Array.isArray(rawMarkers)) {
+      for (let rawIndex = 0; rawIndex < rawMarkers.length; rawIndex += 1) {
+        const marker = rawMarkers[rawIndex];
+        if (!isDict(marker)) continue;
+        markers.push({
+          rawIndex,
+          time: num(marker['时间']),
+          pitch: num(marker['音高'], 60),
+          icon: textOrEmpty(marker['图标']) || '铅笔',
+          opacity: num(marker['不透明'], 1),
+          hue: num(marker['色相']),
+          content: textOrEmpty(marker['内容']),
+        });
+      }
+    }
     const roleNames = entry['角色'];
-    const role = Array.isArray(roleNames) ? textOrEmpty(roleNames[0]).trim() : '';
+    const roles = Array.isArray(roleNames)
+      ? roleNames.slice(0, 5).map((name) => textOrEmpty(name))
+      : [];
+    while (roles.length < 5) roles.push('');
+    const role = textOrEmpty(roles[0]).trim();
     const rawInstruments = entry['乐器'];
     let instrument = '';
     if (Array.isArray(rawInstruments) && rawInstruments.length > 0) {
@@ -279,6 +365,7 @@ export function buildRowViews(project: Dict): RowDocument {
       index,
       pureMusic,
       role,
+      roles,
       bpm,
       beatSeconds,
       totalBeats,
@@ -287,6 +374,7 @@ export function buildRowViews(project: Dict): RowDocument {
       summary,
       notes,
       techniques,
+      markers,
       beatMethod: textOrEmpty(entry['打节拍配置名称']),
       beatLink: textOrEmpty(entry['打节拍衔接']),
       followPrevious: follow,

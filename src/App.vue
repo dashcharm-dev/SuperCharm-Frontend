@@ -2,11 +2,23 @@
 import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { locale, localeOptions, setLocale, t } from './i18n';
 import type { Locale, MessageKey } from './i18n';
-import { requestHealth, requestMidiSynthesis, requestSynthesis } from './bridge/api';
-import { loadPhonemizerData } from './core/assets';
-import { interpretProject, parseDscText } from './core/dsc';
-import { autoComposeProject } from './core/autocompose';
-import { applyLyricToRow, createBlankProject, createBlankRow } from './core/lyrics';
+import './core/plugins';
+import { requestHealth, requestMidiSynthesis } from './bridge/api';
+import { parseDscText } from './core/dsc';
+import { buildMidiFile } from './core/midiExport';
+import { buildSimplifiedProject } from './core/simpleExport';
+import { buildUfdata } from './core/ufdata';
+import { autoComposeProject, getEyePresets, getPotentialPresets } from './core/autocompose';
+import type { EyeAuxConfig, EyeConfig, EyeSegmentConfig } from './core/autocompose';
+import { DEFAULT_BEAT_CONFIG } from './core/defaultBeatConfig';
+import { createDefaultTimbre } from './core/defaultTimbre';
+import { createBlankProject, createBlankRow } from './core/lyrics';
+import { getActiveG2PEngine } from './core/g2p/registry';
+import {
+  getActiveSynthesisBackend,
+  getSynthesisBackend,
+} from './core/backends/registry';
+import type { BackendPlan } from './core/backends/types';
 import {
   STAFF_HEIGHT,
   STAFF_MAX_PITCH,
@@ -19,16 +31,126 @@ import {
   pitchRowIndex,
   pitchToViewY,
   viewYToPitch,
+  viewYToPitchExact,
 } from './core/rows';
-import type { RowTechniqueView, RowView } from './core/rows';
+import type { RowMarkerView, RowNoteView, RowTechniqueView, RowView } from './core/rows';
 import { mixInstrumentRow } from './core/midi';
 import { decodeWavPcm16, encodeWavPcm16 } from './core/wav';
 import { applyAmplitudeEnvelope, applyEcho, softLimitSample } from './core/exportChain';
-import type { InstrumentRowPlan, PhonemizerData, SynthesisPlan } from './core/types';
+import { ProjectHistory } from './core/projectHistory';
+import { readScoreNotesClipboard, writeScoreNotesClipboard } from './core/noteClipboard';
+import type { InstrumentRowPlan } from './core/types';
 
 interface PanelState {
   title: string;
   body: string;
+}
+
+type ToolPanelKind = 'arrange' | 'timbre' | 'beat' | 'importAudio' | 'dictionary' | 'autocompose';
+
+interface AutoComposeEyeModel {
+  名称: string;
+  注释: string;
+  眼睛数组: Array<Record<string, unknown>>;
+  辅助数组: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+interface AutoComposePanelState {
+  eyes: AutoComposeEyeModel[];
+  potentials: Array<Record<string, unknown>>;
+  selectedEye: number;
+  selectedSegment: number;
+  selectedPotential: number;
+  tab: 'eyes' | 'potentials';
+}
+
+interface BeatToken {
+  key: string;
+  kind: 'syllable' | 'separator';
+  text: string;
+  noteIndex?: number;
+  title?: string;
+  background?: string;
+  clickable?: boolean;
+  marked?: boolean;
+}
+
+interface EyeThumbnail {
+  points: string;
+  anchors: Array<{ x: number; y: number }>;
+}
+
+interface ArrangeSlotModel {
+  instrumentId: string;
+  red: number;
+  green: number;
+  blue: number;
+}
+
+interface ArrangeNoteModel {
+  instrumentIndex: number;
+  pitch: number;
+  startTimeKey: number;
+  duration: number;
+  strength: number;
+}
+
+interface ArrangeTrackModel {
+  musicSheetType: string;
+  echoInstrument: string;
+  echoVolume: number;
+  name: string;
+  note: string;
+  color: string;
+  typeName: string;
+  align: string;
+  userDefine: {
+    slots: ArrangeSlotModel[];
+    volume: number;
+    alignPoint: number;
+    notes: ArrangeNoteModel[];
+  };
+}
+
+interface BeatNoteModel {
+  乐器名称: string;
+  开始时间: number;
+  持续时间: number;
+  音高: number;
+  力度: number;
+  技巧数组: unknown[];
+  滤波单位是基频倍数不是绝对频率: boolean;
+  滤波: Record<string, unknown>;
+}
+
+interface BeatPatternModel {
+  签名: string;
+  名称: string;
+  注释: string;
+  颜色: string;
+  开始: BeatNoteModel[];
+  开始长度: number;
+  音符数组: BeatNoteModel[];
+  [key: string]: unknown;
+}
+
+interface BeatPanelState {
+  data: Record<string, unknown>;
+  selectedPattern: number;
+  selectedSection: 'intro' | 'loop';
+}
+
+interface TimbrePanelState {
+  list: Record<string, unknown>[];
+  selected: number;
+  opacity: number;
+  whitening: number;
+}
+
+interface ArrangePanelState {
+  tracks: ArrangeTrackModel[];
+  selected: number;
 }
 
 interface RulerTick {
@@ -84,6 +206,34 @@ interface StaffNote {
   endX: number;
   restAfter: boolean;
   display: string;
+}
+
+interface StaffMarker {
+  key: string;
+  markerIndex: number;
+  x: number;
+  y: number;
+  href: string;
+  opacity: number;
+  cursor: string;
+  offscreen: boolean;
+  filter: string;
+  title: string;
+}
+
+interface TransitionHandleView {
+  key: string;
+  noteIndex: number;
+  side: 'left' | 'right';
+  x: number;
+  y: number;
+}
+
+interface MarkerEditorState {
+  rowIndex: number;
+  markerIndex: number;
+  left: number;
+  top: number;
 }
 
 interface PianoKey {
@@ -168,6 +318,140 @@ function buildPianoKeys(): PianoKey[] {
 
 const PIANO_KEYS = buildPianoKeys();
 
+const MARKER_ICON_OPTIONS: { name: string; src: string }[] = [
+  { name: '旗子', src: '/_590.png' },
+  { name: '铅笔', src: '/_738.png' },
+  { name: '三角', src: '/_288.png' },
+  { name: '箭头', src: '/_608.png' },
+];
+
+function markerIconSrc(icon: string): string {
+  return MARKER_ICON_OPTIONS.find((item) => item.name === icon)?.src ?? '/_738.png';
+}
+
+function evaluateDomeSegment(
+  x: number,
+  start: number,
+  peakAt: number,
+  end: number,
+  peak: number,
+  leftSharp: number,
+  rightSharp: number,
+  startBase: number,
+  endBase: number,
+): number {
+  let angle: number;
+  let sharp: number;
+  if (x <= peakAt) {
+    angle = Math.abs(peakAt - start) < 1e-12 ? 0 : (-Math.PI / 2) * ((peakAt - x) / (peakAt - start));
+    sharp = leftSharp;
+  } else {
+    angle = Math.abs(end - peakAt) < 1e-12 ? 0 : (Math.PI / 2) * ((x - peakAt) / (end - peakAt));
+    sharp = rightSharp;
+  }
+  const span = end - start;
+  const base = span === 0 ? startBase : startBase + ((endBase - startBase) * (x - start)) / span;
+  const value = Math.pow(Math.max(0, Math.cos(angle)), sharp) * peak + base;
+  return Math.max(0, Math.min(1, value));
+}
+
+function evaluateEyeCurves(segments: EyeSegmentConfig[], aux: EyeAuxConfig[], normX: number): number {
+  let total = 0;
+  for (const segment of segments) {
+    if (normX < segment.start || normX > segment.end) continue;
+    total += evaluateDomeSegment(
+      normX,
+      segment.start,
+      segment.peakAt,
+      segment.end,
+      segment.peak,
+      segment.leftSharp,
+      segment.rightSharp,
+      segment.startBase,
+      segment.endBase,
+    );
+  }
+  for (const item of aux) {
+    if (normX < item.start || normX > item.end) continue;
+    const dome = evaluateDomeSegment(
+      normX,
+      item.start,
+      item.peakAt,
+      item.end,
+      item.peak,
+      item.leftSharp,
+      item.rightSharp,
+      0,
+      0,
+    );
+    total += item.increase ? dome : -dome;
+  }
+  return total;
+}
+
+function buildEyeThumbnail(eye: EyeConfig): EyeThumbnail {
+  const width = 150;
+  const height = 50;
+  const x0 = 3;
+  const x1 = width - 4;
+  const y0 = 3;
+  const ySpan = height - 7;
+  const points: string[] = [];
+  for (let x = x0; x <= x1; x += 1) {
+    const normX = (x - x0) / (x1 - x0);
+    let value = evaluateEyeCurves(eye.segments, eye.aux, normX);
+    if (value < -0.5) value = -0.5;
+    if (value > 1) value = 1;
+    const y = y0 + ySpan * (1 - value);
+    points.push(`${x},${y.toFixed(2)}`);
+  }
+  const anchors: Array<{ x: number; y: number }> = [];
+  for (const segment of eye.segments) {
+    for (const t of [segment.start, segment.end]) {
+      const normX = Math.max(0, Math.min(1, t));
+      let value = evaluateEyeCurves(eye.segments, eye.aux, normX);
+      if (value < -0.5) value = -0.5;
+      if (value > 1) value = 1;
+      anchors.push({
+        x: x0 + (x1 - x0) * normX,
+        y: y0 + ySpan * (1 - value),
+      });
+    }
+  }
+  return { points: points.join(' '), anchors };
+}
+
+function rawEyeToConfig(eye: AutoComposeEyeModel): EyeConfig {
+  const segments: EyeSegmentConfig[] = [];
+  for (const raw of eye.眼睛数组) {
+    if (!raw || typeof raw !== 'object') continue;
+    segments.push({
+      start: toNumber(raw['开始'], 0),
+      peakAt: toNumber(raw['峰的时间'], 0.5),
+      end: toNumber(raw['结束'], 1),
+      peak: toNumber(raw['峰值'], 0.7),
+      leftSharp: toNumber(raw['左尖锐'], 1),
+      rightSharp: toNumber(raw['右尖锐'], 1),
+      startBase: toNumber(raw['开始基值'], 0),
+      endBase: toNumber(raw['结束基值'], 0),
+    });
+  }
+  const aux: EyeAuxConfig[] = [];
+  for (const raw of eye.辅助数组) {
+    if (!raw || typeof raw !== 'object') continue;
+    aux.push({
+      start: toNumber(raw['开始'], 0.25),
+      peakAt: toNumber(raw['峰的'] ?? raw['峰的时间'], 0.5),
+      end: toNumber(raw['结束'], 0.75),
+      peak: toNumber(raw['峰值'], 1),
+      leftSharp: toNumber(raw['左尖锐'], 1),
+      rightSharp: toNumber(raw['右尖锐'], 1),
+      increase: raw['增加'] !== false,
+    });
+  }
+  return { name: eye.名称, comment: eye.注释, segments, aux };
+}
+
 const panel = ref<PanelState | null>(null);
 const welcomeDismissed = ref(false);
 const welcomeError = ref(false);
@@ -180,11 +464,71 @@ const fileAuthor = ref('');
 const fileOrganization = ref('');
 const fileDescription = ref('');
 let projectDocument: Record<string, unknown> | null = null;
-let phonemizerData: PhonemizerData | null = null;
 let mixedSamplesCache: Int16Array | null = null;
 const instrumentSoloSamples = new Map<number, Float64Array>();
 const waveformVersion = ref(0);
 const staffSvgRef = ref<SVGSVGElement | null>(null);
+const scoreHeadRef = ref<HTMLElement | null>(null);
+const markerEditorPanelRef = ref<HTMLElement | null>(null);
+const markerDragPreviewVisible = ref(false);
+const markerDeleteHover = ref(false);
+const markerDraggingOverStaff = ref(false);
+const markerDragOffset = ref({ dx: 0, dy: 0 });
+const modifierKeys = ref({ shift: false, ctrl: false, alt: false });
+const annotateResizeCursor = computed(() => {
+  const { shift, ctrl, alt } = modifierKeys.value;
+  if (shift && (ctrl || alt)) return 'url("/_504.cur"), e-resize';
+  if (ctrl || alt) return 'url("/_505.cur"), e-resize';
+  if (shift) return 'e-resize';
+  return 'url("/_503.cur"), e-resize';
+});
+const toolPanel = ref<ToolPanelKind | null>(null);
+const dictionaryLanguage = ref<'chinese' | 'english' | 'japanese' | 'cantonese'>('chinese');
+const audioPanel = ref<Record<string, unknown>>({});
+const timbrePanel = ref<TimbrePanelState>({ list: [], selected: 0, opacity: 1, whitening: 0 });
+const beatPanel = ref<BeatPanelState>({ data: {}, selectedPattern: 0, selectedSection: 'loop' });
+const arrangePanel = ref<ArrangePanelState>({ tracks: [], selected: 0 });
+const toolPanelBg = computed(() => {
+  switch (toolPanel.value) {
+    case 'arrange':
+      return '/_434/_13.jpg';
+    case 'timbre':
+      return '/_742/_748.jpg';
+    case 'beat':
+      return '/_510/_566.jpg';
+    case 'importAudio':
+      return '/_500.jpg';
+    case 'dictionary':
+      return '/_360/_387.jpg';
+    case 'autocompose':
+      return '/_311/_13.jpg';
+    default:
+      return '';
+  }
+});
+const toolPanelTitle = computed(() => {
+  switch (toolPanel.value) {
+    case 'arrange':
+      return t('tool.arrangeTitle');
+    case 'timbre':
+      return t('toolbar.timbre');
+    case 'beat':
+      return t('toolbar.beat');
+    case 'importAudio':
+      return t('toolbar.importAudioTitle');
+    case 'dictionary':
+      return t('tool.dictionaryTitle');
+    case 'autocompose':
+      return t('tool.autoComposeTitle');
+    default:
+      return '';
+  }
+});
+const markerEditor = ref<MarkerEditorState | null>(null);
+const markerHoverKey = ref<string | null>(null);
+const markerDragActive = ref<{ rowIndex: number; markerIndex: number } | null>(null);
+let markerEditorInitial = '';
+let markerEditorAnchorCenterX = 0;
 const lyric = ref('');
 const language = ref('chinese');
 const editingLyric = ref(false);
@@ -196,17 +540,49 @@ const openFileName = ref('');
 const lyricInput = ref<HTMLInputElement | null>(null);
 const lyricsBlockRef = ref<HTMLElement | null>(null);
 
-const plan = ref<SynthesisPlan | null>(null);
+const plan = ref<BackendPlan | null>(null);
+
+function createPlanForProject(project: Record<string, unknown>): BackendPlan | null {
+  const g2pEngine = getActiveG2PEngine();
+  if (!g2pEngine.isReady()) return null;
+  return getActiveSynthesisBackend().prepare(project, { g2pEngine });
+}
+
+function refreshProjectPlan(project: Record<string, unknown> | null = projectDocument): void {
+  if (!project) return;
+  plan.value = createPlanForProject(project);
+}
+
+function applyLyricWithG2P(row: Record<string, unknown>, text: string, lang: string): void {
+  const g2pEngine = getActiveG2PEngine();
+  if (!g2pEngine.applyToRow) {
+    throw new Error(`G2P engine "${g2pEngine.id}" does not support editor lyric rows`);
+  }
+  g2pEngine.applyToRow({ row, text, language: lang });
+}
+
 const rows = ref<RowView[]>([]);
 const activeRowIndex = ref(0);
 const autoExpand = ref(true);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
+const rawDataVersion = ref(0);
+const eyePresetVersion = ref(0);
+const eyeDropdownOpen = ref(false);
+const eyeDropdownRef = ref<HTMLElement | null>(null);
+const autoComposePanelState = ref<AutoComposePanelState | null>(null);
 const pitchScrollRow = ref(STAFF_SCROLL_ROW_DEFAULT);
 const converting = ref(false);
 const convertedRows = ref<Record<number, boolean>>({});
 const rowConverting = ref<number | null>(null);
-const copiedRow = ref<RowView | null>(null);
+const copiedRow = ref<Record<string, unknown> | null>(null);
+const canUndo = ref(false);
+const canRedo = ref(false);
+const iframePanel = ref<'help' | 'api' | null>(null);
+const commentHover = ref(false);
+const commentVersion = ref(0);
+const projectHistory = new ProjectHistory();
+const TEMP_PROJECT_STORAGE_KEY = 'supercharm.tempProject.v1';
 const isPlaying = ref(false);
 const soloRowIndex = ref<number | null>(null);
 const currentTime = ref(0);
@@ -231,6 +607,146 @@ const overlayColor = computed(() =>
 const activeRow = computed<RowView | null>(() => {
   if (activeRowIndex.value < 0) return null;
   return rows.value[activeRowIndex.value] ?? null;
+});
+
+const techniqueToolbarItems = computed(() => [
+  ...TECHNIQUE_ITEMS,
+  ...([1, 2, 3, 4] as const).map((slot) => ({
+    key: `timbre_switch_${slot}`,
+    icon: `/_797_${slot}.png`,
+    labelKey: 'technique.timbreSwitch' as MessageKey,
+    suffix: String(slot),
+  })),
+]);
+
+const eyePresets = computed<EyeConfig[]>(() => {
+  void rows.value;
+  void eyePresetVersion.value;
+  return getEyePresets(projectDocument ?? {});
+});
+
+const eyeThumbnails = computed<Record<string, EyeThumbnail>>(() => {
+  const map: Record<string, EyeThumbnail> = {};
+  for (const preset of eyePresets.value) {
+    map[preset.name] = buildEyeThumbnail(preset);
+  }
+  return map;
+});
+
+const timbreNameOptions = computed<string[]>(() => {
+  void rows.value;
+  const raw = projectDocument?.['音色'];
+  if (Array.isArray(raw)) {
+    const names = raw
+      .map((item) => asDict(item)['名称'])
+      .filter((name): name is string => typeof name === 'string' && name.length > 0);
+    if (names.length > 0) return names;
+  }
+  return ['女生1'];
+});
+
+const activeRowAutoSettings = computed<Record<string, unknown>>(() => {
+  void rawDataVersion.value;
+  const raw = currentRawRow();
+  return asDict(raw?.['自动谱曲']);
+});
+
+const activeEyePreset = computed<EyeConfig | null>(() => {
+  const name = activeRowAutoSettings.value['眼睛曲线名称'];
+  const found = eyePresets.value.find((preset) => preset.name === name);
+  return found ?? eyePresets.value[0] ?? null;
+});
+
+const activeEyeThumbnail = computed<EyeThumbnail | null>(() =>
+  activeEyePreset.value ? buildEyeThumbnail(activeEyePreset.value) : null,
+);
+
+const rowBeatTokens = computed<BeatToken[]>(() => {
+  void rawDataVersion.value;
+  const row = activeRow.value;
+  if (!row) return [];
+  const raw = currentRawRow();
+  const rawNotes = Array.isArray(raw?.['音符']) ? (raw['音符'] as unknown[]) : [];
+  const tokens: BeatToken[] = [];
+  for (let index = 0; index < row.notes.length; index += 1) {
+    const note = row.notes[index];
+    tokens.push({
+      key: `n${note.index}`,
+      kind: 'syllable',
+      text: note.display,
+      background: 'rgb(188 206 212 / 0.85)',
+    });
+    if (index === row.notes.length - 1) continue;
+    const rawNote = rawNotes[note.index];
+    const rawRecord = rawNote && typeof rawNote === 'object' && !Array.isArray(rawNote)
+      ? (rawNote as Record<string, unknown>)
+      : {};
+    const auto = asDict(rawRecord['自动谱曲']);
+    const marked = auto['节拍结束'] === true;
+    const syllable = asDict(rawRecord['音节发音']);
+    const sourceText = typeof syllable['原文'] === 'string' ? syllable['原文'] : '';
+    const isRest = syllable['休止符'] === true || note.rest;
+    const wordEnd = syllable['词的结束'] === true;
+    const side = sourceText === '' && !isRest && !wordEnd ? '-' : '';
+    const next = row.notes[index + 1];
+    if (!marked) {
+      tokens.push({
+        key: `s${note.index}`,
+        kind: 'separator',
+        noteIndex: note.index,
+        marked: false,
+        text: side || '\u00a0',
+        title: t('editor.beatSplit'),
+        background: 'rgb(188 206 212 / 0.6)',
+        clickable: true,
+      });
+    } else if (next?.rest) {
+      tokens.push({
+        key: `s${note.index}`,
+        kind: 'separator',
+        noteIndex: note.index,
+        marked: true,
+        text: side,
+        title: t('editor.beatFixedRest'),
+        background: 'rgb(150 150 150 / 0.2)',
+        clickable: false,
+      });
+    } else {
+      tokens.push({
+        key: `s${note.index}`,
+        kind: 'separator',
+        noteIndex: note.index,
+        marked: true,
+        text: side ? '- ' : '\u2003',
+        title: t('editor.beatMerge'),
+        background: 'transparent',
+        clickable: true,
+      });
+    }
+  }
+  return tokens;
+});
+
+const autoComposeEyes = computed<AutoComposeEyeModel[]>(() => autoComposePanelState.value?.eyes ?? []);
+const autoComposeSelectedEye = computed<AutoComposeEyeModel | null>(() => {
+  const state = autoComposePanelState.value;
+  if (!state) return null;
+  return state.eyes[state.selectedEye] ?? null;
+});
+const autoComposeEyeThumbs = computed<EyeThumbnail[]>(() =>
+  autoComposeEyes.value.map((eye) => buildEyeThumbnail(rawEyeToConfig(eye))),
+);
+const autoComposeSelectedSegments = computed<Array<Record<string, unknown>>>(() => {
+  const eye = autoComposeSelectedEye.value;
+  return eye && Array.isArray(eye.眼睛数组) ? eye.眼睛数组 : [];
+});
+const autoComposePotentials = computed<Array<Record<string, unknown>>>(() =>
+  autoComposePanelState.value?.potentials ?? [],
+);
+const autoComposeSelectedPotential = computed<Record<string, unknown> | null>(() => {
+  const state = autoComposePanelState.value;
+  if (!state) return null;
+  return state.potentials[state.selectedPotential] ?? null;
 });
 
 const activeRowLyric = computed({
@@ -352,29 +868,138 @@ const staffNotes = computed<StaffNote[]>(() => {
   });
 });
 
+const transitionHandles = computed<TransitionHandleView[]>(() => {
+  const row = activeRow.value;
+  if (!row) return [];
+  const scrollRow = pitchScrollRow.value;
+  const out: TransitionHandleView[] = [];
+  for (let index = 0; index < row.notes.length - 1; index += 1) {
+    const noteA = row.notes[index];
+    const noteB = row.notes[index + 1];
+    const pitchA = Math.round(noteA.midi);
+    const pitchB = Math.round(noteB.midi);
+    if (pitchA === pitchB) continue;
+    const rightBeats = Math.max(0, noteA.transitionRightSeconds);
+    const leftBeats = Math.max(0, noteB.transitionLeftSeconds);
+    out.push({
+      key: `tr-${index}`,
+      noteIndex: index,
+      side: 'right',
+      x: noteA.endBeats * PX_PER_BEAT - rightBeats * PX_PER_BEAT,
+      y: pitchToViewY(pitchA, scrollRow),
+    });
+    out.push({
+      key: `tl-${index + 1}`,
+      noteIndex: index + 1,
+      side: 'left',
+      x: noteB.startBeats * PX_PER_BEAT + leftBeats * PX_PER_BEAT,
+      y: pitchToViewY(pitchB, scrollRow),
+    });
+  }
+  return out;
+});
+
+const staffMarkers = computed<StaffMarker[]>(() => {
+  const row = activeRow.value;
+  if (!row) return [];
+  const scrollRow = pitchScrollRow.value;
+  const out: StaffMarker[] = [];
+  for (let markerIndex = 0; markerIndex < row.markers.length; markerIndex += 1) {
+    const marker = row.markers[markerIndex];
+    const activeDrag = markerDragActive.value;
+    if (
+      markerDeleteHover.value &&
+      activeDrag &&
+      activeDrag.rowIndex === row.index &&
+      activeDrag.markerIndex === markerIndex
+    ) {
+      continue;
+    }
+    const key = `m${markerIndex}`;
+    const x = marker.time * PX_PER_BEAT;
+    const y = pitchToViewY(marker.pitch, scrollRow);
+    const offscreen = y < 8 || y > STAFF_HEIGHT - 8;
+    const hovered = markerHoverKey.value === key;
+    out.push({
+      key,
+      markerIndex,
+      x,
+      y,
+      href: markerIconSrc(marker.icon),
+      opacity: offscreen ? Math.min(marker.opacity, 0.2) : hovered ? 1 : marker.opacity,
+      cursor: offscreen ? 'default' : 'pointer',
+      offscreen,
+      filter: `hue-rotate(${marker.hue * 180}deg)`,
+      title: offscreen
+        ? marker.content
+        : `${marker.content ? `${marker.content}\r\n` : ''}${t('editor.markerHint')}`,
+    });
+  }
+  return out;
+});
+
+const markerEditorRow = computed<RowView | null>(() => {
+  const editor = markerEditor.value;
+  if (!editor) return null;
+  return rows.value.find((row) => row.index === editor.rowIndex) ?? null;
+});
+
+const markerEditorMarker = computed<RowMarkerView | null>(() => {
+  const editor = markerEditor.value;
+  const row = markerEditorRow.value;
+  if (!editor || !row) return null;
+  return row.markers[editor.markerIndex] ?? null;
+});
+
+const markerEditorContent = computed({
+  get: () => markerEditorMarker.value?.content || t('editor.markerContentPlaceholder'),
+  set: (value: string) => {
+    const marker = markerEditorMarker.value;
+    if (!marker) return;
+    marker.content = value === t('editor.markerContentPlaceholder') ? '' : value;
+  },
+});
+
+const markerEditorStyle = computed(() => {
+  const editor = markerEditor.value;
+  if (!editor) return {};
+  return { left: `${editor.left}px`, top: `${editor.top}px` };
+});
+
 const pitchPath = computed(() => {
   const row = activeRow.value;
   if (!row || row.notes.length === 0) return '';
   const notes = row.notes;
+  const midiToFrequency = (midi: number): number => 440 * Math.pow(2, (midi - 69) / 12);
+  const frequencyToMidi = (frequency: number): number => 69 + 12 * Math.log2(frequency / 440);
   const baseMidiAt = (beat: number): number => {
     let idx = 0;
     for (let i = 0; i < notes.length; i += 1) {
       if (beat >= notes[i].startBeats) idx = i;
     }
-    const cur = notes[idx];
-    const next = notes[idx + 1];
-    if (next) {
-      const boundary = cur.endBeats;
-      const transBeats =
-        ((cur.transitionRightSeconds + next.transitionLeftSeconds) * 0.5) / row.beatSeconds;
-      const half = Math.max(0.035, Math.min(0.45, transBeats));
-      if (beat > boundary - half) {
-        const raw = Math.min(1, Math.max(0, (beat - (boundary - half)) / (2 * half)));
-        const smooth = raw * raw * (3 - 2 * raw);
-        return cur.midi + (next.midi - cur.midi) * smooth;
-      }
+    const x = beat * PX_PER_BEAT;
+    let transitionMidi: number | null = null;
+    for (let i = 0; i < notes.length - 1; i += 1) {
+      const noteA = notes[i];
+      const noteB = notes[i + 1];
+      const rightBeats = Math.max(0, noteA.transitionRightSeconds);
+      const leftBeats = Math.max(0, noteB.transitionLeftSeconds);
+      const transitionStartPx = Math.round(
+        noteA.endBeats * PX_PER_BEAT - rightBeats * PX_PER_BEAT,
+      );
+      const transitionEndPx = Math.round(
+        noteB.startBeats * PX_PER_BEAT + leftBeats * PX_PER_BEAT,
+      );
+      if (x < transitionStartPx || x > transitionEndPx) continue;
+      const angle =
+        ((transitionStartPx - x + 1) / (transitionEndPx - transitionStartPx + 2)) * Math.PI;
+      const factor = (1 - Math.cos(angle)) / 2;
+      const freqA = midiToFrequency(Math.round(noteA.midi));
+      const freqB = midiToFrequency(Math.round(noteB.midi));
+      transitionMidi = frequencyToMidi(freqA + (freqB - freqA) * factor);
     }
-    return cur.midi;
+    if (transitionMidi !== null) return transitionMidi;
+    return Math.round(notes[idx].midi);
   };
   const midiAt = (beat: number): number => {
     let midi = baseMidiAt(beat);
@@ -879,6 +1504,86 @@ function relayoutRowNoteTimes(row: RowView) {
   row.endSeconds = row.startSeconds + cursor * row.beatSeconds;
 }
 
+function commitTransitionEdit(row: RowView) {
+  if (projectDocument) {
+    const rawRows = projectDocument['声乐曲'];
+    const rawRow = Array.isArray(rawRows) ? rawRows[row.index] : null;
+    const rawNotes =
+      rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)
+        ? (rawRow as Record<string, unknown>)['音符']
+        : null;
+    if (Array.isArray(rawNotes)) {
+      for (const note of row.notes) {
+        const rawNote = rawNotes[note.index];
+        if (!rawNote || typeof rawNote !== 'object' || Array.isArray(rawNote)) continue;
+        const target = rawNote as Record<string, unknown>;
+        target['左侧过度时长'] = note.transitionLeftSeconds;
+        target['右侧过度时长'] = note.transitionRightSeconds;
+      }
+      const rowDoc = buildRowViews(projectDocument);
+      rows.value = rowDoc.rows;
+      const nextIndex = rowDoc.rows.findIndex((item) => item.index === row.index);
+      if (nextIndex >= 0) activeRowIndex.value = nextIndex;
+      refreshProjectPlan();
+    }
+  }
+  clearExport();
+  pushProjectHistory();
+  saveTempProject();
+}
+
+function startTransitionDrag(event: PointerEvent, handle: TransitionHandleView) {
+  if (event.button !== 0) return;
+  const row = activeRow.value;
+  if (!row) return;
+  const note = row.notes[handle.noteIndex];
+  const svgRect = staffSvgRef.value?.getBoundingClientRect();
+  if (!note || !svgRect || !svgRect.width) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const scaleX = staffWidth.value / svgRect.width;
+  const startClientX = event.clientX;
+  const startValue =
+    handle.side === 'right' ? note.transitionRightSeconds : note.transitionLeftSeconds;
+  const maxTotal = Math.max(0, note.durationBeats);
+  const onMove = (moveEvent: PointerEvent) => {
+    const deltaBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+    if (deltaBeats === 0) return;
+    if (handle.side === 'right') {
+      let value = startValue - deltaBeats;
+      if (value < 0) value = 0;
+      const left = Math.max(0, note.transitionLeftSeconds);
+      if (value + left > maxTotal) value = Math.max(0, maxTotal - left);
+      if (value === note.transitionRightSeconds) return;
+      note.transitionRightSeconds = value;
+    } else {
+      let value = startValue + deltaBeats;
+      if (value < 0) value = 0;
+      const right = Math.max(0, note.transitionRightSeconds);
+      if (value + right > maxTotal) value = Math.max(0, maxTotal - right);
+      if (value === note.transitionLeftSeconds) return;
+      note.transitionLeftSeconds = value;
+    }
+  };
+  const finish = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+  };
+  const onUp = () => {
+    finish();
+    commitTransitionEdit(row);
+  };
+  const onCancel = () => {
+    finish();
+    if (handle.side === 'right') note.transitionRightSeconds = startValue;
+    else note.transitionLeftSeconds = startValue;
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+}
+
 function commitNoteEdit(row: RowView) {
   if (projectDocument) {
     const rawRows = projectDocument['声乐曲'];
@@ -897,10 +1602,72 @@ function commitNoteEdit(row: RowView) {
       }
       const rowDoc = buildRowViews(projectDocument);
       rows.value = rowDoc.rows;
-      if (phonemizerData) plan.value = interpretProject(projectDocument, phonemizerData);
+      refreshProjectPlan();
     }
   }
   clearExport();
+  pushProjectHistory();
+}
+
+function rawNoteAt(row: RowView, noteIndex: number): Record<string, unknown> | null {
+  if (!projectDocument) return null;
+  const rawRows = projectDocument['声乐曲'];
+  const rawRow = Array.isArray(rawRows) ? rawRows[row.index] : null;
+  const rawNotes = rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)
+    ? (rawRow as Record<string, unknown>)['音符']
+    : null;
+  const rawNote = Array.isArray(rawNotes) ? rawNotes[noteIndex] : null;
+  return rawNote && typeof rawNote === 'object' && !Array.isArray(rawNote)
+    ? (rawNote as Record<string, unknown>)
+    : null;
+}
+
+function syncStretchToRaw(
+  row: RowView,
+  note: RowNoteView,
+  ratio: number,
+  articulation: {
+    leftTransition: number;
+    rightTransition: number;
+    leftDelay: number;
+    leftBuild: number;
+    rightFade: number;
+    rightEarly: number;
+  },
+) {
+  const rawNote = rawNoteAt(row, note.index);
+  if (rawNote) {
+    rawNote['左侧过度时长'] = articulation.leftTransition * ratio;
+    rawNote['右侧过度时长'] = articulation.rightTransition * ratio;
+    rawNote['左侧吐字延迟开始'] = articulation.leftDelay * ratio;
+    rawNote['左侧吐字建立耗时'] = articulation.leftBuild * ratio;
+    rawNote['右侧吐字消失耗时'] = articulation.rightFade * ratio;
+    rawNote['右侧吐字提前结束'] = articulation.rightEarly * ratio;
+  }
+  if (!projectDocument) return;
+  const rawRows = projectDocument['声乐曲'];
+  const rawRow = Array.isArray(rawRows) ? rawRows[row.index] : null;
+  if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return;
+  const targetRow = rawRow as Record<string, unknown>;
+  const rawTechniques = targetRow['技巧'];
+  if (Array.isArray(rawTechniques)) {
+    for (const technique of row.techniques) {
+      const raw = rawTechniques[technique.rawIndex];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const rawTech = raw as Record<string, unknown>;
+      rawTech['开始'] = technique.start;
+      rawTech['峰的时间'] = technique.peakAt;
+      rawTech['结束'] = technique.end;
+    }
+  }
+  const rawMarkers = targetRow['标记'];
+  if (Array.isArray(rawMarkers)) {
+    for (const marker of row.markers) {
+      const raw = rawMarkers[marker.rawIndex];
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      (raw as Record<string, unknown>)['时间'] = marker.time;
+    }
+  }
 }
 
 function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' | 'resize') {
@@ -920,25 +1687,76 @@ function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' |
   const scaleY = STAFF_HEIGHT / svgRect.height;
   const scrollRow = pitchScrollRow.value;
   const initialY = pitchToViewY(initialMidi, scrollRow);
+  const fineGrain = event.ctrlKey || event.altKey;
+  const stretchMode = !event.shiftKey;
+  const grid = fineGrain ? 1 / 8 : 1 / 4;
+  const rawNote = rawNoteAt(row, note.index);
+  const articulationSnapshot = {
+    leftTransition: note.transitionLeftSeconds,
+    rightTransition: note.transitionRightSeconds,
+    leftDelay: toNumber(rawNote?.['左侧吐字延迟开始'], 0),
+    leftBuild: toNumber(rawNote?.['左侧吐字建立耗时'], 0.09375),
+    rightFade: toNumber(rawNote?.['右侧吐字消失耗时'], 0.09375),
+    rightEarly: toNumber(rawNote?.['右侧吐字提前结束'], 0),
+  };
+  const screenPxPerBeat = PX_PER_BEAT / scaleX;
+  const minClientX = startX - initialDuration * screenPxPerBeat + (1 / 8) * screenPxPerBeat;
+  const maxClientX = startX + 2 * screenPxPerBeat;
+  const cumStart = note.startBeats;
+  const oldRangeEnd = cumStart + initialDuration;
+  const techSnapshot = row.techniques.map((tech) => ({
+    start: tech.start,
+    peakAt: tech.peakAt,
+    end: tech.end,
+  }));
+  const markerSnapshot = row.markers.map((marker) => marker.time);
+  let lastDuration = initialDuration;
   const onMove = (moveEvent: PointerEvent) => {
     if (mode === 'move') {
       const deltaY = (moveEvent.clientY - startY) * scaleY;
       note.midi = viewYToPitch(initialY + deltaY, scrollRow);
-    } else {
-      const deltaBeats = ((moveEvent.clientX - startX) * scaleX) / PX_PER_BEAT;
-      const grid = moveEvent.ctrlKey || moveEvent.altKey ? 1 / 8 : 1 / 4;
-      const nextDuration = Math.max(
-        grid,
-        Math.round((initialDuration + deltaBeats) / grid) * grid,
-      );
-      note.durationBeats = nextDuration;
-      relayoutRowNoteTimes(row);
+      return;
     }
+    const clampedX = Math.max(minClientX, Math.min(maxClientX, moveEvent.clientX));
+    const rawDelta = ((clampedX - startX) * scaleX) / PX_PER_BEAT;
+    const deltaBeats = Math.round(rawDelta / grid) * grid;
+    const nextDuration = Math.max(1 / 8, initialDuration + deltaBeats);
+    if (nextDuration === lastDuration) return;
+    lastDuration = nextDuration;
+    note.durationBeats = nextDuration;
+    relayoutRowNoteTimes(row);
+    if (!stretchMode) return;
+    const ratio = initialDuration > 0 ? nextDuration / initialDuration : 1;
+    note.transitionLeftSeconds = articulationSnapshot.leftTransition * ratio;
+    note.transitionRightSeconds = articulationSnapshot.rightTransition * ratio;
+    const remapBeat = (oldBeat: number): number => {
+      if (cumStart <= oldBeat && oldBeat <= oldRangeEnd) {
+        return cumStart + (oldBeat - cumStart) * ratio;
+      }
+      if (oldRangeEnd < oldBeat) return oldBeat + deltaBeats;
+      return oldBeat;
+    };
+    row.techniques.forEach((technique, index) => {
+      const snapshot = techSnapshot[index];
+      if (!snapshot) return;
+      technique.start = remapBeat(snapshot.start);
+      technique.peakAt = remapBeat(snapshot.peakAt);
+      technique.end = remapBeat(snapshot.end);
+    });
+    row.markers.forEach((marker, index) => {
+      const snapshot = markerSnapshot[index];
+      if (snapshot === undefined) return;
+      marker.time = remapBeat(snapshot);
+    });
   };
   const onUp = () => {
     window.removeEventListener('pointermove', onMove);
     window.removeEventListener('pointerup', onUp);
     window.removeEventListener('pointercancel', onUp);
+    if (mode === 'resize' && stretchMode && lastDuration !== initialDuration) {
+      const ratio = initialDuration > 0 ? lastDuration / initialDuration : 1;
+      syncStretchToRaw(row, note, ratio, articulationSnapshot);
+    }
     commitNoteEdit(row);
   };
   window.addEventListener('pointermove', onMove);
@@ -1021,11 +1839,325 @@ function commitTechniqueEdit(row: RowView) {
       }
       const rowDoc = buildRowViews(projectDocument);
       rows.value = rowDoc.rows;
-      if (phonemizerData) plan.value = interpretProject(projectDocument, phonemizerData);
+      refreshProjectPlan();
     }
   }
   clearExport();
+  pushProjectHistory();
 }
+
+function applyMarkerToRaw(raw: Record<string, unknown>, marker: RowMarkerView) {
+  raw['时间'] = marker.time;
+  raw['音高'] = marker.pitch;
+  raw['图标'] = marker.icon;
+  raw['不透明'] = marker.opacity;
+  raw['色相'] = marker.hue;
+  raw['内容'] = marker.content;
+}
+
+function commitRowMarkers(row: RowView) {
+  if (projectDocument) {
+    const rawRows = projectDocument['声乐曲'];
+    const rawRow = Array.isArray(rawRows) ? rawRows[row.index] : null;
+    if (rawRow && typeof rawRow === 'object' && !Array.isArray(rawRow)) {
+      const targetRow = rawRow as Record<string, unknown>;
+      const rawList = row.markers.map((marker) => {
+        const raw: Record<string, unknown> = {};
+        applyMarkerToRaw(raw, marker);
+        return raw;
+      });
+      targetRow['标记'] = rawList;
+      row.markers.forEach((marker, index) => {
+        marker.rawIndex = index;
+      });
+      const rowDoc = buildRowViews(projectDocument);
+      rows.value = rowDoc.rows;
+      const nextIndex = rowDoc.rows.findIndex((item) => item.index === row.index);
+      if (nextIndex >= 0) activeRowIndex.value = nextIndex;
+      refreshProjectPlan();
+    }
+  }
+  clearExport();
+  pushProjectHistory();
+}
+
+function isOverStaffSvg(clientX: number, clientY: number): boolean {
+  const rect = staffSvgRef.value?.getBoundingClientRect();
+  if (!rect) return false;
+  return (
+    rect.left <= clientX && clientX <= rect.right && rect.top <= clientY && clientY <= rect.bottom
+  );
+}
+
+function isOverScoreHead(clientX: number, clientY: number): boolean {
+  const rect = scoreHeadRef.value?.getBoundingClientRect();
+  if (!rect) return false;
+  return (
+    rect.left <= clientX && clientX <= rect.right && rect.top <= clientY && clientY <= rect.bottom
+  );
+}
+
+function startMarkerCreateDrag(event: PointerEvent) {
+  if (event.button !== 0) return;
+  if (!activeRow.value) return;
+  event.preventDefault();
+  closeMarkerEditor();
+  const startX = event.clientX;
+  const startY = event.clientY;
+  markerDragPreviewVisible.value = true;
+  markerDragOffset.value = { dx: 0, dy: 0 };
+  const onMove = (moveEvent: PointerEvent) => {
+    markerDragOffset.value = {
+      dx: moveEvent.clientX - startX,
+      dy: moveEvent.clientY - startY,
+    };
+    markerDraggingOverStaff.value = isOverStaffSvg(moveEvent.clientX, moveEvent.clientY);
+  };
+  const finish = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+  };
+  const onUp = (upEvent: PointerEvent) => {
+    finish();
+    const over = isOverStaffSvg(upEvent.clientX, upEvent.clientY);
+    markerDragPreviewVisible.value = false;
+    markerDragOffset.value = { dx: 0, dy: 0 };
+    markerDraggingOverStaff.value = false;
+    if (!over) return;
+    const row = activeRow.value;
+    const rect = staffSvgRef.value?.getBoundingClientRect();
+    if (!row || !rect || !rect.width || !rect.height) return;
+    const scaleX = staffWidth.value / rect.width;
+    const scaleY = STAFF_HEIGHT / rect.height;
+    const maxBeats = Math.max(0.125, row.totalBeats);
+    const localX = (upEvent.clientX - rect.left) * scaleX;
+    const localY = (upEvent.clientY - rect.top) * scaleY;
+    const time = clampNumber(localX / PX_PER_BEAT, 0.125, maxBeats - 0.125);
+    const pitch = viewYToPitchExact(localY, pitchScrollRow.value);
+    row.markers.push({
+      rawIndex: -1,
+      time,
+      pitch,
+      icon: '铅笔',
+      opacity: 1,
+      hue: 0,
+      content: '',
+    });
+    commitRowMarkers(row);
+  };
+  const onCancel = () => {
+    finish();
+    markerDragPreviewVisible.value = false;
+    markerDragOffset.value = { dx: 0, dy: 0 };
+    markerDraggingOverStaff.value = false;
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+}
+
+function startMarkerDrag(event: PointerEvent, staffMarker: StaffMarker) {
+  if (event.button !== 0 || staffMarker.offscreen) return;
+  const row = activeRow.value;
+  if (!row) return;
+  const marker = row.markers[staffMarker.markerIndex];
+  const rect = staffSvgRef.value?.getBoundingClientRect();
+  if (!marker || !rect || !rect.width || !rect.height) return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeMarkerEditor();
+  const scaleX = staffWidth.value / rect.width;
+  const scaleY = STAFF_HEIGHT / rect.height;
+  const startClientX = event.clientX;
+  const startClientY = event.clientY;
+  const startTime = marker.time;
+  const scrollRow = pitchScrollRow.value;
+  const startY = pitchToViewY(marker.pitch, scrollRow);
+  const maxBeats = Math.max(0.125, row.totalBeats);
+  const visibleA = viewYToPitchExact(STAFF_HEIGHT - 8, scrollRow);
+  const visibleB = viewYToPitchExact(8, scrollRow);
+  const minPitch = Math.min(visibleA, visibleB);
+  const maxPitch = Math.max(visibleA, visibleB);
+  markerDragActive.value = { rowIndex: row.index, markerIndex: staffMarker.markerIndex };
+  markerDragPreviewVisible.value = true;
+  markerHoverKey.value = null;
+  const onMove = (moveEvent: PointerEvent) => {
+    if (isOverScoreHead(moveEvent.clientX, moveEvent.clientY)) {
+      markerDeleteHover.value = true;
+      return;
+    }
+    markerDeleteHover.value = false;
+    const time = clampNumber(
+      startTime + ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT,
+      0.125,
+      maxBeats - 0.125,
+    );
+    let pitch = viewYToPitchExact(
+      startY + (moveEvent.clientY - startClientY) * scaleY,
+      scrollRow,
+    );
+    if (pitch < minPitch) pitch = minPitch;
+    if (pitch > maxPitch) pitch = maxPitch;
+    if (time === marker.time && pitch === marker.pitch) return;
+    marker.time = time;
+    marker.pitch = pitch;
+  };
+  const finish = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+    window.removeEventListener('pointercancel', onCancel);
+  };
+  const resetDrag = () => {
+    markerDeleteHover.value = false;
+    markerDragActive.value = null;
+    markerDragPreviewVisible.value = false;
+    markerDraggingOverStaff.value = false;
+    markerDragOffset.value = { dx: 0, dy: 0 };
+  };
+  const onUp = (upEvent: PointerEvent) => {
+    finish();
+    if (isOverScoreHead(upEvent.clientX, upEvent.clientY)) {
+      row.markers.splice(staffMarker.markerIndex, 1);
+    }
+    resetDrag();
+    commitRowMarkers(row);
+  };
+  const onCancel = () => {
+    finish();
+    resetDrag();
+    commitRowMarkers(row);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+  window.addEventListener('pointercancel', onCancel);
+}
+
+function closeMarkerEditor() {
+  if (!markerEditor.value) return;
+  document.body.removeEventListener('click', onMarkerEditorDocumentClick, true);
+  document.removeEventListener('keyup', onMarkerEditorDocumentKeyup, true);
+  const editor = markerEditor.value;
+  markerEditor.value = null;
+  markerHoverKey.value = null;
+  const row = rows.value.find((item) => item.index === editor.rowIndex);
+  const marker = row?.markers[editor.markerIndex];
+  let changed = false;
+  if (row && marker) {
+    const current = JSON.stringify({
+      icon: marker.icon,
+      opacity: marker.opacity,
+      hue: marker.hue,
+      content: marker.content,
+    });
+    changed = current !== markerEditorInitial;
+  }
+  markerEditorInitial = '';
+  if (changed && row) {
+    commitRowMarkers(row);
+    saveTempProject();
+  }
+}
+
+function onMarkerEditorDocumentClick(event: MouseEvent) {
+  const panel = markerEditorPanelRef.value;
+  if (!panel) return;
+  if (panel.contains(event.target as Node)) return;
+  closeMarkerEditor();
+}
+
+function onMarkerEditorDocumentKeyup(event: KeyboardEvent) {
+  if (event.key === 'Enter') closeMarkerEditor();
+}
+
+function openMarkerEditor(event: MouseEvent, staffMarker: StaffMarker) {
+  if (staffMarker.offscreen) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const row = activeRow.value;
+  if (!row) return;
+  const marker = row.markers[staffMarker.markerIndex];
+  if (!marker) return;
+  closeMarkerEditor();
+  markerEditorInitial = JSON.stringify({
+    icon: marker.icon,
+    opacity: marker.opacity,
+    hue: marker.hue,
+    content: marker.content,
+  });
+  const target = event.currentTarget as Element | null;
+  const targetRect = target?.getBoundingClientRect();
+  const staffRect = staffSvgRef.value?.getBoundingClientRect();
+  let centerX = targetRect
+    ? (targetRect.left + targetRect.right) / 2
+    : staffRect
+      ? staffRect.left + (staffMarker.x * staffRect.width) / staffWidth.value
+      : 0;
+  let top = targetRect
+    ? targetRect.bottom
+    : staffRect
+      ? staffRect.top + (staffMarker.y * staffRect.height) / STAFF_HEIGHT
+      : 0;
+  centerX += window.scrollX;
+  top += window.scrollY;
+  markerEditorAnchorCenterX = centerX;
+  markerEditor.value = {
+    rowIndex: row.index,
+    markerIndex: staffMarker.markerIndex,
+    left: Math.max(0, centerX),
+    top,
+  };
+  document.body.addEventListener('click', onMarkerEditorDocumentClick, true);
+  document.addEventListener('keyup', onMarkerEditorDocumentKeyup, true);
+  void nextTick(() => {
+    const width = markerEditorPanelRef.value?.getBoundingClientRect().width ?? 0;
+    if (markerEditor.value) {
+      markerEditor.value.left = Math.max(0, markerEditorAnchorCenterX - width / 2);
+    }
+  });
+}
+
+function onMarkerHover(marker: StaffMarker, hovering: boolean) {
+  if (marker.offscreen) return;
+  markerHoverKey.value = hovering ? marker.key : null;
+}
+
+function setMarkerIcon(name: string) {
+  const marker = markerEditorMarker.value;
+  if (marker) marker.icon = name;
+}
+
+function onMarkerContentFocus(event: FocusEvent) {
+  const input = event.target as HTMLInputElement | null;
+  const marker = markerEditorMarker.value;
+  if (input && marker && !marker.content) input.select();
+}
+
+function onMarkerOpacityInput(event: Event) {
+  const marker = markerEditorMarker.value;
+  const input = event.target as HTMLInputElement | null;
+  if (marker && input) marker.opacity = Number(input.value);
+}
+
+function onMarkerHueInput(event: Event) {
+  const marker = markerEditorMarker.value;
+  const input = event.target as HTMLInputElement | null;
+  if (marker && input) marker.hue = Number(input.value);
+}
+
+const markerToolButtonStyle = computed(() => {
+  const dragging = markerDragPreviewVisible.value;
+  return {
+    cursor: dragging ? (markerDraggingOverStaff.value ? 'crosshair' : 'grabbing') : 'grab',
+    transform: dragging
+      ? `translate(${markerDragOffset.value.dx}px, ${markerDragOffset.value.dy}px)`
+      : 'none',
+  };
+});
+
+const markerToolButtonTitle = computed(() =>
+  markerDragPreviewVisible.value ? t('editor.markerDragTitle') : t('editor.mark'),
+);
 
 function startTechniqueHandleDrag(event: PointerEvent, handle: TechniqueHandle) {
   if (event.button !== 0) return;
@@ -1380,54 +2512,253 @@ function onFollowChange(event: Event) {
   if (row) row.followPrevious = (event.target as HTMLInputElement).checked;
 }
 
-function nextRowIndex(): number {
-  return rows.value.reduce((max, row) => Math.max(max, row.index), -1) + 1;
+function rawRowsArray(): unknown[] {
+  const project = ensureProjectDocument();
+  if (!Array.isArray(project['声乐曲'])) project['声乐曲'] = [];
+  return project['声乐曲'] as unknown[];
+}
+
+function refreshProjectViews(selectRawIndex: number): void {
+  const project = ensureProjectDocument();
+  if (selectRawIndex < -1) selectRawIndex = -1;
+  project['正在编辑的行的索引'] = selectRawIndex;
+  const rowDoc = buildRowViews(project);
+  rows.value = rowDoc.rows;
+  activeRowIndex.value = rowDoc.editingIndex;
+  lyric.value = rowDoc.rows[0]?.summary ?? '';
+  refreshProjectPlan(project);
+  clearExport();
 }
 
 function copyRow() {
-  if (!activeRow.value) return;
-  copiedRow.value = JSON.parse(JSON.stringify(activeRow.value)) as RowView;
+  if (!projectDocument || !activeRow.value) return;
+  const rawRows = rawRowsArray();
+  const rawRow = rawRows[activeRow.value.index];
+  if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return;
+  copiedRow.value = JSON.parse(JSON.stringify(rawRow)) as Record<string, unknown>;
 }
 
 function pasteRow() {
-  if (!activeRow.value || !copiedRow.value) return;
-  const clone = JSON.parse(JSON.stringify(copiedRow.value)) as RowView;
-  clone.index = nextRowIndex();
-  const at = activeRowIndex.value + 1;
-  rows.value = [...rows.value.slice(0, at), clone, ...rows.value.slice(at)];
-  activeRowIndex.value = at;
+  if (!projectDocument || !activeRow.value || !copiedRow.value) return;
+  const rawRows = rawRowsArray();
+  const target = rawRows[activeRow.value.index];
+  if (!target || typeof target !== 'object' || Array.isArray(target)) return;
+  const cloned = JSON.parse(JSON.stringify(copiedRow.value)) as Record<string, unknown>;
+  for (const key of Object.keys(target as Record<string, unknown>)) {
+    delete (target as Record<string, unknown>)[key];
+  }
+  const targetRecord = target as Record<string, unknown>;
+  Object.assign(targetRecord, cloned);
+  targetRecord['最后编辑时间'] = Date.now();
+  refreshProjectViews(activeRow.value.index);
+  pushProjectHistory();
+  saveTempProject();
 }
 
 function deleteRow() {
-  if (!activeRow.value || rows.value.length <= 1) return;
-  const at = activeRowIndex.value;
-  rows.value = rows.value.filter((_, i) => i !== at);
-  activeRowIndex.value = Math.min(at, rows.value.length - 1);
+  if (!projectDocument || !activeRow.value) return;
+  const rawRows = rawRowsArray();
+  if (rawRows.length <= 1) return;
+  const deleteRawIndex = activeRow.value.index;
+  rawRows.splice(deleteRawIndex, 1);
+  refreshProjectViews(-1);
+  pushProjectHistory();
 }
 
 function insertRow() {
+  const rawRows = rawRowsArray();
+  const selectedRawIndex = activeRow.value ? activeRow.value.index : -1;
+  let srcRawIndex = selectedRawIndex;
+  if (selectedRawIndex === -1) {
+    srcRawIndex = rawRows.length - 1;
+  } else {
+    for (let index = selectedRawIndex; index >= 0; index -= 1) {
+      const candidate = rawRows[index];
+      if (
+        candidate &&
+        typeof candidate === 'object' &&
+        !Array.isArray(candidate) &&
+        !(candidate as Record<string, unknown>)['纯音乐']
+      ) {
+        srcRawIndex = index;
+        break;
+      }
+    }
+  }
+  const srcRow =
+    srcRawIndex >= 0 &&
+    rawRows[srcRawIndex] &&
+    typeof rawRows[srcRawIndex] === 'object' &&
+    !Array.isArray(rawRows[srcRawIndex])
+      ? (rawRows[srcRawIndex] as Record<string, unknown>)
+      : null;
+  let pureSrcRow: Record<string, unknown> | null = srcRow;
+  for (let index = srcRawIndex; index >= 0; index -= 1) {
+    const candidate = rawRows[index];
+    if (
+      candidate &&
+      typeof candidate === 'object' &&
+      !Array.isArray(candidate) &&
+      (candidate as Record<string, unknown>)['纯音乐'] === true
+    ) {
+      pureSrcRow = candidate as Record<string, unknown>;
+      break;
+    }
+  }
+  const language =
+    srcRow && typeof srcRow['语种'] === 'string' ? srcRow['语种'] : languageAtCursor();
+  const newRow = createBlankRow(
+    language,
+    selectedRawIndex === 0 && !sourceHasPhraseStart(srcRow),
+    Date.now(),
+  );
+  if (srcRow) {
+    for (const key of [
+      '角色',
+      '打节拍配置名称',
+      '声乐曲音量',
+      '编曲修饰音量',
+      '打节拍旋律音量',
+      '打节拍鼓音量',
+      '被上面的人声滤波干湿比',
+      '编曲修饰被人声滤波干湿比',
+      '打节拍旋律被人声滤波干湿比',
+      '打节拍鼓被人声滤波干湿比',
+    ]) {
+      if (srcRow[key] !== undefined) newRow[key] = JSON.parse(JSON.stringify(srcRow[key]));
+    }
+  }
+  if (pureSrcRow && pureSrcRow['乐器'] !== undefined) {
+    newRow['乐器'] = JSON.parse(JSON.stringify(pureSrcRow['乐器']));
+  }
+  const insertAt = selectedRawIndex === -1 ? rawRows.length : selectedRawIndex + 1;
+  rawRows.splice(insertAt, 0, newRow);
+  refreshProjectViews(insertAt);
+  pushProjectHistory();
+}
+
+function languageAtCursor(): string {
+  return language.value || 'chinese';
+}
+
+function sourceHasPhraseStart(rawRow: Record<string, unknown> | null): boolean {
+  if (!rawRow) return false;
+  const auto = rawRow['自动谱曲'];
+  return (
+    !!auto &&
+    typeof auto === 'object' &&
+    !Array.isArray(auto) &&
+    (auto as Record<string, unknown>)['自然段开始'] === true
+  );
+}
+
+function copyScore() {
+  if (!activeRow.value) return;
+  void writeScoreNotesClipboard(activeRow.value.notes);
+}
+
+async function pasteScore() {
+  if (!projectDocument || !activeRow.value) return;
+  const copiedNotes = await readScoreNotesClipboard();
+  if (!copiedNotes || copiedNotes.length === 0) return;
+  const rawRows = rawRowsArray();
+  const rawRow = rawRows[activeRow.value.index];
+  if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return;
+  const rawNotes = (rawRow as Record<string, unknown>)['音符'];
+  if (!Array.isArray(rawNotes)) return;
+  const count = Math.min(rawNotes.length, copiedNotes.length);
+  for (let index = 0; index < count; index += 1) {
+    const rawNote = rawNotes[index];
+    const copied = copiedNotes[index];
+    if (!rawNote || typeof rawNote !== 'object' || Array.isArray(rawNote)) continue;
+    const target = rawNote as Record<string, unknown>;
+    target['音高'] = copied.midi;
+    target['时长'] = copied.durationBeats;
+    target['左侧过度时长'] = copied.leftTransition;
+    target['右侧过度时长'] = copied.rightTransition;
+  }
+  (rawRow as Record<string, unknown>)['最后编辑时间'] = Date.now();
+  refreshProjectViews(activeRow.value.index);
+  pushProjectHistory();
+  saveTempProject();
+}
+
+function onCommentMouseOut(): void {
+  commentHover.value = false;
+  commentVersion.value += 1;
+}
+
+function rowCommentOf(row: RowView): string {
+  void commentVersion.value;
+  if (!projectDocument) return '';
+  const rawRows = Array.isArray(projectDocument['声乐曲'])
+    ? (projectDocument['声乐曲'] as unknown[])
+    : [];
+  const rawRow = rawRows[row.index];
+  if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return '';
+  const comment = (rawRow as Record<string, unknown>)['注释'];
+  return typeof comment === 'string' ? comment : '';
+}
+
+function rowCommentTitle(row: RowView): string {
+  const comment = rowCommentOf(row);
+  if (!comment) return t('editor.rowCommentAddTitle');
+  return `${comment}\r\n${t('editor.rowCommentEditTitle')}`;
+}
+
+function setRowComment(row: RowView, value: string): void {
+  if (!projectDocument) return;
+  const rawRows = Array.isArray(projectDocument['声乐曲'])
+    ? (projectDocument['声乐曲'] as unknown[])
+    : [];
+  const rawRow = rawRows[row.index];
+  if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) return;
+  (rawRow as Record<string, unknown>)['注释'] = value;
+  commentVersion.value += 1;
+}
+
+function editRowComment(event: MouseEvent): void {
   const row = activeRow.value;
   if (!row) return;
-  const blank: RowView = {
-    index: nextRowIndex(),
-    pureMusic: false,
-    role: '',
-    bpm: row.bpm,
-    beatSeconds: row.beatSeconds,
-    totalBeats: 0,
-    startSeconds: 0,
-    endSeconds: 0,
-    summary: '',
-    notes: [],
-    techniques: [],
-    beatMethod: '',
-    beatLink: '',
-    followPrevious: false,
-    instrument: '',
+  event.preventDefault();
+  event.stopPropagation();
+  const target = event.currentTarget as HTMLElement | null;
+  const rect = target?.getBoundingClientRect();
+  const input = document.createElement('input');
+  input.type = 'text';
+  const placeholder = t('editor.rowCommentPlaceholder');
+  const current = rowCommentOf(row);
+  input.value = current || placeholder;
+  input.style.position = 'absolute';
+  input.style.left = `${Math.round((rect?.right ?? 0) + 2)}px`;
+  input.style.top = `${Math.round(rect?.top ?? 0)}px`;
+  input.style.zIndex = '20000';
+  document.body.appendChild(input);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    input.remove();
+    document.removeEventListener('click', onClickOutside, true);
+    document.removeEventListener('keyup', onKeyUp, true);
+    document.body.focus();
   };
-  const at = activeRowIndex.value + 1;
-  rows.value = [...rows.value.slice(0, at), blank, ...rows.value.slice(at)];
-  activeRowIndex.value = at;
+  const onClickOutside = (clickEvent: MouseEvent) => {
+    if (clickEvent.target !== input) close();
+  };
+  const onKeyUp = (keyEvent: KeyboardEvent) => {
+    if (keyEvent.key === 'Enter') close();
+  };
+  input.addEventListener('input', () => {
+    const value = input.value === placeholder ? '' : input.value;
+    setRowComment(row, value);
+  });
+  input.addEventListener('focus', () => {
+    if (input.value === placeholder) input.select();
+  });
+  input.focus();
+  document.addEventListener('click', onClickOutside, true);
+  document.addEventListener('keyup', onKeyUp, true);
 }
 
 function applyBodyBackground() {
@@ -1463,9 +2794,11 @@ async function runStartup() {
   const ticker = window.setInterval(() => {
     if (welcomeProgress.value < 90) welcomeProgress.value = Math.min(90, welcomeProgress.value + 2);
   }, 25);
-  const [healthResult, phonemizerResult] = await Promise.allSettled([
-    requestHealth(),
-    loadPhonemizerData(),
+  const g2pEngine = getActiveG2PEngine();
+  const backend = getActiveSynthesisBackend();
+  const [healthResult, g2pResult] = await Promise.allSettled([
+    backend.health ? backend.health() : requestHealth(),
+    g2pEngine.init(),
   ]);
   window.clearInterval(ticker);
   const elapsed = Date.now() - started;
@@ -1485,15 +2818,20 @@ async function runStartup() {
     welcomeErrorMessage.value = t('welcome.offline');
     return;
   }
-  if (phonemizerResult.status === 'rejected') {
+  if (g2pResult.status === 'rejected') {
     welcomeError.value = true;
     welcomeErrorMessage.value =
-      phonemizerResult.reason instanceof Error
-        ? phonemizerResult.reason.message
-        : String(phonemizerResult.reason);
+      g2pResult.reason instanceof Error
+        ? g2pResult.reason.message
+        : String(g2pResult.reason);
     return;
   }
-  phonemizerData = phonemizerResult.value;
+  const savedTemplate = loadTempProject();
+  if (savedTemplate) {
+    applyProjectDocument(savedTemplate, { resetHistory: true });
+  } else {
+    initializeBlankProject(true);
+  }
   welcomeProgress.value = 100;
   await wait(120);
   welcomeDismissed.value = true;
@@ -1503,16 +2841,956 @@ function dismissWelcome() {
   welcomeDismissed.value = true;
 }
 
-function openPanel(title: string, body = t('common.migrating')) {
+let arrangeCopiedTrack: ArrangeTrackModel | null = null;
+
+function cloneValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function asDict(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function toNumber(value: unknown, fallback = 0): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function readFieldInput(event: Event, kind: 'text' | 'number' | 'bool'): unknown {
+  const input = event.target as HTMLInputElement | HTMLSelectElement | null;
+  if (!input) return '';
+  if (kind === 'bool') return (input as HTMLInputElement).checked;
+  if (kind === 'number') return Number((input as HTMLInputElement).value);
+  return input.value;
+}
+
+function setField(target: object | null | undefined, key: string, value: unknown): void {
+  if (!target) return;
+  (target as Record<string, unknown>)[key] = value;
+}
+
+function parseArrangement(raw: unknown): ArrangeTrackModel[] {
+  const source = asDict(raw);
+  const count = Math.max(0, Math.floor(toNumber(source['musica_array_length'], 0)));
+  const tracks: ArrangeTrackModel[] = [];
+  for (let index = 0; index < count; index += 1) {
+    const prefix = `musica_${index}`;
+    const slotCount = Math.max(
+      1,
+      Math.floor(toNumber(source[`${prefix}_user_define_instrument_count`], 1)),
+    );
+    const slots: ArrangeSlotModel[] = [];
+    for (let slotIndex = 0; slotIndex < slotCount; slotIndex += 1) {
+      slots.push({
+        instrumentId: String(source[`${prefix}_user_define_instrument_${slotIndex}`] ?? '0'),
+        red: Math.floor(toNumber(source[`${prefix}_user_define_instrument_red_${slotIndex}`], 255)),
+        green: Math.floor(toNumber(source[`${prefix}_user_define_instrument_green_${slotIndex}`], 0)),
+        blue: Math.floor(toNumber(source[`${prefix}_user_define_instrument_blue_${slotIndex}`], 0)),
+      });
+    }
+    const noteCount = Math.max(
+      0,
+      Math.floor(toNumber(source[`${prefix}_user_define_music_sheet_length`], 0)),
+    );
+    const notes: ArrangeNoteModel[] = [];
+    for (let noteIndex = 0; noteIndex < noteCount; noteIndex += 1) {
+      const notePrefix = `${prefix}_user_define_music_sheet_${noteIndex}`;
+      notes.push({
+        instrumentIndex: Math.floor(toNumber(source[`${notePrefix}_instrument_index`], 0)),
+        pitch: Math.floor(toNumber(source[`${notePrefix}_pitch`], 60)),
+        startTimeKey: toNumber(source[`${notePrefix}_start`], 0),
+        duration: toNumber(source[`${notePrefix}_duration`], 0.5),
+        strength: toNumber(source[`${notePrefix}_strength`], 1),
+      });
+    }
+    tracks.push({
+      musicSheetType: String(source[`${prefix}_music_sheet_type`] || 'user_edit'),
+      echoInstrument: String(source[`${prefix}_echo_instrument`] ?? '0'),
+      echoVolume: toNumber(source[`${prefix}_echo_volume`], 1),
+      name: String(source[`${prefix}_name`] || t('common.untitled')),
+      note: String(source[`${prefix}_note`] || t('tool.arrangeNotePlaceholder')),
+      color: String(source[`${prefix}_color`] || 'blue'),
+      typeName: String(source[`${prefix}_type`] || ''),
+      align: String(source[`${prefix}_align`] || 'left'),
+      userDefine: {
+        slots,
+        volume: toNumber(source[`${prefix}_user_define_volume`], 1),
+        alignPoint: toNumber(source[`${prefix}_user_define_align_point`], 0),
+        notes,
+      },
+    });
+  }
+  return tracks;
+}
+
+function serializeArrangement(tracks: ArrangeTrackModel[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  out['musica_array_length'] = tracks.length;
+  tracks.forEach((track, index) => {
+    const prefix = `musica_${index}`;
+    out[`${prefix}_music_sheet_type`] = track.musicSheetType;
+    out[`${prefix}_user_define_volume`] = track.userDefine.volume;
+    out[`${prefix}_user_define_align_point`] = track.userDefine.alignPoint;
+    out[`${prefix}_user_define_instrument_count`] = track.userDefine.slots.length;
+    track.userDefine.slots.forEach((slot, slotIndex) => {
+      out[`${prefix}_user_define_instrument_${slotIndex}`] = slot.instrumentId;
+      out[`${prefix}_user_define_instrument_red_${slotIndex}`] = slot.red;
+      out[`${prefix}_user_define_instrument_green_${slotIndex}`] = slot.green;
+      out[`${prefix}_user_define_instrument_blue_${slotIndex}`] = slot.blue;
+    });
+    out[`${prefix}_user_define_music_sheet_length`] = track.userDefine.notes.length;
+    track.userDefine.notes.forEach((note, noteIndex) => {
+      const notePrefix = `${prefix}_user_define_music_sheet_${noteIndex}`;
+      out[`${notePrefix}_instrument_index`] = note.instrumentIndex;
+      out[`${notePrefix}_pitch`] = note.pitch;
+      out[`${notePrefix}_start`] = note.startTimeKey;
+      out[`${notePrefix}_duration`] = note.duration;
+      out[`${notePrefix}_strength`] = note.strength;
+    });
+    out[`${prefix}_echo_instrument`] = track.echoInstrument;
+    out[`${prefix}_echo_volume`] = track.echoVolume;
+    out[`${prefix}_name`] = track.name;
+    out[`${prefix}_note`] = track.note;
+    out[`${prefix}_color`] = track.color;
+    out[`${prefix}_type`] = track.typeName;
+    out[`${prefix}_align`] = track.align;
+  });
+  return out;
+}
+
+function normalizeBeatData(raw: unknown): Record<string, unknown> {
+  const source = asDict(raw);
+  if (!Array.isArray(source['打节拍']) || source['打节拍'].length === 0) {
+    return cloneValue(asDict(DEFAULT_BEAT_CONFIG));
+  }
+  const out = cloneValue(source);
+  if (!Array.isArray(out['旋律乐器'])) out['旋律乐器'] = [];
+  if (!Array.isArray(out['鼓乐器'])) out['鼓乐器'] = [];
+  out['打节拍'] = (out['打节拍'] as unknown[]).filter(
+    (item): item is BeatPatternModel => Boolean(item) && typeof item === 'object' && !Array.isArray(item),
+  );
+  for (const pattern of out['打节拍'] as BeatPatternModel[]) {
+    if (!Array.isArray(pattern['开始'])) pattern['开始'] = [];
+    if (!Array.isArray(pattern['音符数组'])) pattern['音符数组'] = [];
+    if (typeof pattern['开始长度'] !== 'number') pattern['开始长度'] = 0;
+  }
+  return out;
+}
+
+function renderableBeatNotes(value: unknown): BeatNoteModel[] {
+  return Array.isArray(value) ? (value as BeatNoteModel[]) : [];
+}
+
+const arrangeSelectedTrack = computed(() => arrangePanel.value.tracks[arrangePanel.value.selected] ?? null);
+const timbreSelected = computed(() => timbrePanel.value.list[timbrePanel.value.selected] ?? null);
+const beatPatternList = computed<BeatPatternModel[]>(() => {
+  const value = beatPanel.value.data['打节拍'];
+  return Array.isArray(value) ? (value as BeatPatternModel[]) : [];
+});
+const beatCurrentPattern = computed(() => beatPatternList.value[beatPanel.value.selectedPattern] ?? null);
+const beatCurrentNotes = computed(() => {
+  const pattern = beatCurrentPattern.value;
+  if (!pattern) return [];
+  return renderableBeatNotes(
+    beatPanel.value.selectedSection === 'intro' ? pattern['开始'] : pattern['音符数组'],
+  );
+});
+const beatInstrumentNames = computed(() => {
+  const names: string[] = [];
+  for (const listKey of ['旋律乐器', '鼓乐器']) {
+    const list = beatPanel.value.data[listKey];
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const name = asDict(item)['名称'];
+      if (typeof name === 'string' && name && !names.includes(name)) names.push(name);
+    }
+  }
+  return names;
+});
+
+function updateTimbreField(key: string, event: Event) {
+  const item = timbreSelected.value;
+  if (!item) return;
+  const input = event.target as HTMLInputElement | HTMLSelectElement | null;
+  if (!input) return;
+  if (input instanceof HTMLInputElement && input.type === 'checkbox') item[key] = input.checked;
+  else if (input instanceof HTMLInputElement && input.type === 'number') item[key] = Number(input.value);
+  else item[key] = input.value;
+}
+
+function openToolPanel(kind: ToolPanelKind) {
+  closeMarkerEditor();
+  stopPlayback();
+  const project = ensureProjectDocument();
+  if (kind === 'arrange') {
+    arrangePanel.value = { tracks: parseArrangement(project['编曲']), selected: 0 };
+  } else if (kind === 'timbre') {
+    const rawTimbres = Array.isArray(project['音色']) ? project['音色'] : [];
+    const list = rawTimbres.length > 0 ? cloneValue(rawTimbres) : [cloneValue(asDict(createDefaultTimbre()))];
+    let opacity = 1;
+    let whitening = 0;
+    try {
+      const saved = JSON.parse(localStorage.getItem('supercharm.timbrePreview') ?? '{}') as Record<string, unknown>;
+      opacity = toNumber(saved['opacity'], 1);
+      whitening = toNumber(saved['whitening'], 0);
+    } catch {
+      // ignore invalid local preview settings
+    }
+    timbrePanel.value = {
+      list: list.map((item) => asDict(item)),
+      selected: 0,
+      opacity,
+      whitening,
+    };
+  } else if (kind === 'beat') {
+    beatPanel.value = {
+      data: normalizeBeatData(project['打节拍']),
+      selectedPattern: 0,
+      selectedSection: 'loop',
+    };
+  } else if (kind === 'importAudio') {
+    const raw = asDict(project['全局音频']);
+    audioPanel.value = {
+      被人声滤波干湿比: toNumber(raw['被人声滤波干湿比'], 1),
+      音量: toNumber(raw['音量'], 1),
+      平移: toNumber(raw['平移'], 0),
+      文件名: raw['文件名'] ?? null,
+      原始数据: raw['原始数据'] ?? '',
+    };
+  } else if (kind === 'autocompose') {
+    const eyes = getEyePresets(project).map((eye) => ({
+      名称: eye.name,
+      注释: eye.comment,
+      眼睛数组: eye.segments.map((segment) => ({
+        开始: segment.start,
+        峰的时间: segment.peakAt,
+        结束: segment.end,
+        峰值: segment.peak,
+        左尖锐: segment.leftSharp,
+        右尖锐: segment.rightSharp,
+        开始基值: segment.startBase,
+        结束基值: segment.endBase,
+      })),
+      辅助数组: eye.aux.map((item) => ({
+        开始: item.start,
+        峰的: item.peakAt,
+        结束: item.end,
+        峰值: item.peak,
+        左尖锐: item.leftSharp,
+        右尖锐: item.rightSharp,
+        增加: item.increase,
+      })),
+    }));
+    const potentials = getPotentialPresets(project).map((curve) => ({
+      m开始x: curve.start,
+      m峰的x: curve.peakAt,
+      m结束x: curve.end,
+      m峰值: curve.peak,
+      m左尖锐: curve.leftSharp,
+      m右尖锐: curve.rightSharp,
+      m增加: curve.increase,
+    }));
+    autoComposePanelState.value = {
+      eyes,
+      potentials,
+      selectedEye: 0,
+      selectedSegment: 0,
+      selectedPotential: 0,
+      tab: 'eyes',
+    };
+  } else {
+    dictionaryLanguage.value = 'chinese';
+  }
+  toolPanel.value = kind;
+  document.body.style.overflow = 'hidden';
+}
+
+function applyToolPanel(close: boolean) {
+  const kind = toolPanel.value;
+  if (!kind) return;
+  const project = ensureProjectDocument();
+  let changed = false;
+  if (kind === 'arrange') {
+    project['编曲'] = serializeArrangement(arrangePanel.value.tracks);
+    changed = true;
+  } else if (kind === 'timbre') {
+    project['音色'] = cloneValue(timbrePanel.value.list);
+    try {
+      localStorage.setItem(
+        'supercharm.timbrePreview',
+        JSON.stringify({ opacity: timbrePanel.value.opacity, whitening: timbrePanel.value.whitening }),
+      );
+    } catch {
+      // ignore storage failures
+    }
+    changed = true;
+  } else if (kind === 'beat') {
+    project['打节拍'] = cloneValue(beatPanel.value.data);
+    changed = true;
+  } else if (kind === 'importAudio') {
+    project['全局音频'] = cloneValue(audioPanel.value);
+    changed = true;
+  } else if (kind === 'autocompose' && autoComposePanelState.value) {
+    project['谱曲'] = {
+      ...asDict(project['谱曲']),
+      眼睛: cloneValue(autoComposePanelState.value.eyes),
+      整体势: cloneValue(autoComposePanelState.value.potentials),
+    };
+    eyePresetVersion.value += 1;
+    rawDataVersion.value += 1;
+    changed = true;
+  }
+  if (changed) {
+    clearExport();
+    pushProjectHistory();
+  }
+  if (close) {
+    toolPanel.value = null;
+    document.body.style.overflow = '';
+    saveTempProject();
+  } else {
+    saveTempProject();
+  }
+}
+
+function closeToolPanel() {
+  const kind = toolPanel.value;
+  applyToolPanel(true);
+  if (kind === 'timbre') {
+    refreshProjectPlan(ensureProjectDocument());
+  }
+}
+
+function bumpRawData() {
+  rawDataVersion.value += 1;
+  clearExport();
+  pushProjectHistory();
+  saveTempProject();
+}
+
+function ensureRowAutoSettings(rawRow: Record<string, unknown>): Record<string, unknown> {
+  let auto = rawRow['自动谱曲'];
+  if (!auto || typeof auto !== 'object' || Array.isArray(auto)) {
+    auto = {};
+    rawRow['自动谱曲'] = auto;
+  }
+  return auto as Record<string, unknown>;
+}
+
+function toggleNoteBeatEnd(noteIndex: number) {
+  const raw = currentRawRow();
+  if (!raw) return;
+  const rawNotes = Array.isArray(raw['音符']) ? raw['音符'] : [];
+  const rawNote = rawNotes[noteIndex];
+  if (!rawNote || typeof rawNote !== 'object' || Array.isArray(rawNote)) return;
+  const auto = ensureRowAutoSettings(rawNote as Record<string, unknown>);
+  auto['节拍结束'] = auto['节拍结束'] !== true;
+  bumpRawData();
+}
+
+function selectEyeCurve(name: string) {
+  const raw = currentRawRow();
+  if (!raw) return;
+  const auto = ensureRowAutoSettings(raw);
+  auto['眼睛曲线名称'] = name;
+  eyeDropdownOpen.value = false;
+  bumpRawData();
+}
+
+function applyEyeCurveToAllRows() {
+  if (!projectDocument) return;
+  const rawRows = projectDocument['声乐曲'];
+  if (!Array.isArray(rawRows)) return;
+  const sourceName =
+    typeof activeRowAutoSettings.value['眼睛曲线名称'] === 'string' &&
+    activeRowAutoSettings.value['眼睛曲线名称']
+      ? (activeRowAutoSettings.value['眼睛曲线名称'] as string)
+      : activeEyePreset.value?.name ?? '';
+  if (!sourceName) return;
+  for (const row of rawRows) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+    const rawRow = row as Record<string, unknown>;
+    if (rawRow['纯音乐'] === true) continue;
+    ensureRowAutoSettings(rawRow)['眼睛曲线名称'] = sourceName;
+  }
+  bumpRawData();
+}
+
+function openAutoComposePanel() {
+  eyeDropdownOpen.value = false;
+  openToolPanel('autocompose');
+}
+
+function setAutoComposeTab(tab: 'eyes' | 'potentials') {
+  if (autoComposePanelState.value) autoComposePanelState.value.tab = tab;
+}
+
+function autoComposeEyeAdd() {
+  const state = autoComposePanelState.value;
+  if (!state) return;
+  state.eyes.push({
+    名称: t('common.untitled'),
+    注释: '',
+    眼睛数组: [
+      {
+        开始: 0,
+        峰的时间: 0.5,
+        结束: 1,
+        峰值: 0.7,
+        左尖锐: 1,
+        右尖锐: 1,
+        开始基值: 0,
+        结束基值: 0,
+      },
+    ],
+    辅助数组: [],
+  });
+  state.selectedEye = state.eyes.length - 1;
+  state.selectedSegment = 0;
+}
+
+function autoComposeEyeDelete() {
+  const state = autoComposePanelState.value;
+  if (!state || state.eyes.length <= 1) return;
+  state.eyes.splice(state.selectedEye, 1);
+  state.selectedEye = Math.max(0, Math.min(state.selectedEye, state.eyes.length - 1));
+  state.selectedSegment = 0;
+}
+
+function autoComposeSegmentAdd() {
+  const eye = autoComposeSelectedEye.value;
+  if (!eye) return;
+  eye.眼睛数组.push({
+    开始: 0,
+    峰的时间: 0.5,
+    结束: 1,
+    峰值: 0.7,
+    左尖锐: 1,
+    右尖锐: 1,
+    开始基值: 0,
+    结束基值: 0,
+  });
+  if (autoComposePanelState.value) {
+    autoComposePanelState.value.selectedSegment = eye.眼睛数组.length - 1;
+  }
+}
+
+function autoComposeSegmentDelete(index: number) {
+  const eye = autoComposeSelectedEye.value;
+  if (!eye || eye.眼睛数组.length <= 1) return;
+  eye.眼睛数组.splice(index, 1);
+  if (autoComposePanelState.value) {
+    autoComposePanelState.value.selectedSegment = Math.max(
+      0,
+      Math.min(index, eye.眼睛数组.length - 1),
+    );
+  }
+}
+
+function autoComposePotentialAdd() {
+  const state = autoComposePanelState.value;
+  if (!state) return;
+  state.potentials.push({
+    m开始x: 0,
+    m峰的x: 0.5,
+    m结束x: 1,
+    m峰值: 0.7,
+    m左尖锐: 1,
+    m右尖锐: 1,
+    m增加: true,
+  });
+  state.selectedPotential = state.potentials.length - 1;
+}
+
+function autoComposePotentialDelete() {
+  const state = autoComposePanelState.value;
+  if (!state || state.potentials.length <= 1) return;
+  state.potentials.splice(state.selectedPotential, 1);
+  state.selectedPotential = Math.max(
+    0,
+    Math.min(state.selectedPotential, state.potentials.length - 1),
+  );
+}
+
+function onTimbreSlotChange(slot: number, event: Event) {
+  if (!projectDocument) return;
+  const select = event.target as HTMLSelectElement | null;
+  const raw = currentRawRow();
+  if (!select || !raw) return;
+  const rawIndex = activeRow.value?.index ?? 0;
+  let roles = Array.isArray(raw['角色']) ? [...(raw['角色'] as unknown[])] : [];
+  while (roles.length < 5) roles.push('');
+  roles[slot] = select.value;
+  raw['角色'] = roles;
+  const rowDoc = buildRowViews(projectDocument);
+  rows.value = rowDoc.rows;
+  const nextIndex = rowDoc.rows.findIndex((item) => item.index === rawIndex);
+  if (nextIndex >= 0) activeRowIndex.value = nextIndex;
+  refreshProjectPlan();
+  rawDataVersion.value += 1;
+  clearExport();
+  pushProjectHistory();
+  saveTempProject();
+}
+
+function runAutoComposeRow() {
+  const row = activeRow.value;
+  if (!row || !projectDocument) return;
+  if (row.notes.length === 0) return;
+  const project = ensureProjectDocument();
+  const rawRows = project['声乐曲'];
+  if (!Array.isArray(rawRows)) return;
+  const targetRaw = rawRows[row.index];
+  if (!targetRaw || typeof targetRaw !== 'object' || Array.isArray(targetRaw)) return;
+  const targetRecord = targetRaw as Record<string, unknown>;
+  const vocalOrdinal = rawRows
+    .slice(0, row.index)
+    .filter((item) => item && typeof item === 'object' && (item as Record<string, unknown>)['纯音乐'] !== true)
+    .length;
+  const cloneProject = cloneValue(project);
+  const outcome = autoComposeProject(cloneProject);
+  const composedRows = Array.isArray(cloneProject['声乐曲'])
+    ? (cloneProject['声乐曲'] as unknown[])
+    : [];
+  const targetText = typeof targetRecord['音节'] === 'string' ? targetRecord['音节'] : '';
+  const targetLanguage = targetRecord['语种'];
+  const composedVocals = composedRows.filter(
+    (item) =>
+      item &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      (item as Record<string, unknown>)['纯音乐'] !== true,
+  );
+  let composedTarget: unknown =
+    composedVocals[Math.min(vocalOrdinal, Math.max(0, composedVocals.length - 1))] ?? null;
+  if (targetText) {
+    const matches = composedRows.filter((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const record = item as Record<string, unknown>;
+      return record['音节'] === targetText && record['语种'] === targetLanguage;
+    });
+    if (matches.length > 0) {
+      composedTarget = matches[Math.min(vocalOrdinal, matches.length - 1)];
+    }
+  }
+  if (!composedTarget) {
+    openPanel(t('tool.autoComposeTitle'), outcome.warnings.join('\n'));
+    return;
+  }
+  rawRows[row.index] = cloneValue(composedTarget);
+  const rowDoc = buildRowViews(project);
+  rows.value = rowDoc.rows;
+  const nextIndex = rowDoc.rows.findIndex((item) => item.index === row.index);
+  if (nextIndex >= 0) activeRowIndex.value = nextIndex;
+  refreshProjectPlan(project);
+  rawDataVersion.value += 1;
+  clearExport();
+  pushProjectHistory();
+  saveTempProject();
+}
+
+function arrangeAddTrack() {
+  arrangePanel.value.tracks.push({
+    musicSheetType: 'user_edit',
+    echoInstrument: '0',
+    echoVolume: 1,
+    name: t('common.untitled'),
+    note: t('tool.arrangeNotePlaceholder'),
+    color: 'blue',
+    typeName: '',
+    align: 'left',
+    userDefine: {
+      slots: [{ instrumentId: '0', red: 255, green: 0, blue: 0 }],
+      volume: 1,
+      alignPoint: 0,
+      notes: [],
+    },
+  });
+  arrangePanel.value.selected = arrangePanel.value.tracks.length - 1;
+}
+
+function arrangeDeleteTrack() {
+  const tracks = arrangePanel.value.tracks;
+  if (tracks.length === 0) return;
+  tracks.splice(arrangePanel.value.selected, 1);
+  arrangePanel.value.selected = Math.max(0, Math.min(arrangePanel.value.selected, tracks.length - 1));
+}
+
+function arrangeCopyTrack() {
+  const track = arrangeSelectedTrack.value;
+  if (track) arrangeCopiedTrack = cloneValue(track);
+}
+
+function arrangePasteTrack() {
+  if (!arrangeCopiedTrack) return;
+  arrangePanel.value.tracks.push(cloneValue(arrangeCopiedTrack));
+  arrangePanel.value.selected = arrangePanel.value.tracks.length - 1;
+}
+
+function arrangeInsertTrack() {
+  arrangeAddTrack();
+}
+
+function arrangeAddSlot() {
+  arrangeSelectedTrack.value?.userDefine.slots.push({
+    instrumentId: '0',
+    red: 0,
+    green: 128,
+    blue: 255,
+  });
+}
+
+function arrangeRemoveSlot() {
+  const slots = arrangeSelectedTrack.value?.userDefine.slots;
+  if (slots && slots.length > 1) slots.pop();
+}
+
+function arrangeAddNote() {
+  const track = arrangeSelectedTrack.value;
+  if (!track) return;
+  track.userDefine.notes.push({
+    instrumentIndex: 0,
+    pitch: 60,
+    startTimeKey: 0,
+    duration: 0.5,
+    strength: 1,
+  });
+}
+
+function setSlotColor(slot: ArrangeSlotModel | null | undefined, event: Event) {
+  const input = event.target as HTMLInputElement | null;
+  if (!slot || !input) return;
+  const match = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(input.value);
+  const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(input.value);
+  const channels = match
+    ? [Number(match[1]), Number(match[2]), Number(match[3])]
+    : hex
+      ? [parseInt(hex[1], 16), parseInt(hex[2], 16), parseInt(hex[3], 16)]
+      : [255, 0, 0];
+  slot.red = channels[0];
+  slot.green = channels[1];
+  slot.blue = channels[2];
+}
+
+function arrangeRemoveNote(index: number) {
+  arrangeSelectedTrack.value?.userDefine.notes.splice(index, 1);
+}
+
+function beatAddPattern() {
+  const patterns = beatPatternList.value;
+  const template = patterns[beatPanel.value.selectedPattern];
+  const next = cloneValue(
+    template ?? {
+      签名: '大市唱打节拍1.0',
+      名称: t('common.untitled'),
+      注释: '',
+      颜色: 'blue',
+      开始: [],
+      开始长度: 0,
+      音符数组: [],
+    },
+  );
+  patterns.push(next);
+  beatPanel.value.data['打节拍'] = patterns;
+  beatPanel.value.selectedPattern = patterns.length - 1;
+}
+
+function beatDeletePattern() {
+  const patterns = beatPatternList.value;
+  if (patterns.length <= 1) return;
+  const index = beatPanel.value.selectedPattern;
+  patterns.splice(index, 1);
+  beatPanel.value.selectedPattern = Math.max(0, Math.min(index, patterns.length - 1));
+}
+
+function beatAddNote() {
+  const pattern = beatCurrentPattern.value;
+  if (!pattern) return;
+  const list = renderableBeatNotes(beatPanel.value.selectedSection === 'intro' ? pattern['开始'] : pattern['音符数组']);
+  const instrument = beatInstrumentNames.value[0] ?? '';
+  list.push({
+    乐器名称: instrument,
+    开始时间: 0,
+    持续时间: 0.5,
+    音高: 60,
+    力度: 1,
+    技巧数组: [],
+    滤波单位是基频倍数不是绝对频率: false,
+    滤波: {
+      最小值y: -1,
+      最大值y: 1,
+      最小值x: 0,
+      最大值x: 50,
+      只能为正: false,
+      控制点数组: [],
+    },
+  });
+  if (beatPanel.value.selectedSection === 'intro') pattern['开始'] = list;
+  else pattern['音符数组'] = list;
+}
+
+function beatRemoveNote(index: number) {
+  const pattern = beatCurrentPattern.value;
+  if (!pattern) return;
+  const list = renderableBeatNotes(beatPanel.value.selectedSection === 'intro' ? pattern['开始'] : pattern['音符数组']);
+  list.splice(index, 1);
+  if (beatPanel.value.selectedSection === 'intro') pattern['开始'] = list;
+  else pattern['音符数组'] = list;
+}
+
+function beatExportConfig() {
+  const pattern = beatCurrentPattern.value;
+  if (!pattern) return;
+  saveLegacyTextFile(`${pattern['名称'] || t('common.untitled')}.json`, JSON.stringify(pattern, null, 1));
+}
+
+function beatImportConfig(event: Event) {
+  const input = event.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (!file) return;
+  void file.text().then((text) => {
+    try {
+      const parsed = JSON.parse(text) as BeatPatternModel;
+      if (!parsed || typeof parsed !== 'object') return;
+      if (!Array.isArray(parsed['开始'])) parsed['开始'] = [];
+      if (!Array.isArray(parsed['音符数组'])) parsed['音符数组'] = [];
+      if (typeof parsed['开始长度'] !== 'number') parsed['开始长度'] = 0;
+      const patterns = beatPatternList.value;
+      patterns.push(parsed);
+      beatPanel.value.data['打节拍'] = patterns;
+      beatPanel.value.selectedPattern = patterns.length - 1;
+    } catch (error) {
+      openPanel(t('tool.beatTitle'), error instanceof Error ? error.message : String(error));
+    }
+    if (input) input.value = '';
+  });
+}
+
+function onImportAudioFile(event: Event) {
+  const input = event.target as HTMLInputElement | null;
+  const file = input?.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    audioPanel.value['原始数据'] = typeof reader.result === 'string' ? reader.result : '';
+    audioPanel.value['文件名'] = file.name;
+  };
+  reader.readAsDataURL(file);
+  if (input) input.value = '';
+}
+
+function exportGlobalAudio() {
+  const raw = audioPanel.value['原始数据'];
+  if (typeof raw !== 'string' || !raw) return;
+  const link = document.createElement('a');
+  link.href = raw;
+  link.download = String(audioPanel.value['文件名'] || 'audio');
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+function clearGlobalAudio() {
+  audioPanel.value['原始数据'] = '';
+  audioPanel.value['文件名'] = null;
+}
+
+function addTimbre() {
+  const fresh = cloneValue(asDict(createDefaultTimbre()));
+  fresh['名称'] = `${t('common.untitled')}${timbrePanel.value.list.length + 1}`;
+  timbrePanel.value.list.push(fresh);
+  timbrePanel.value.selected = timbrePanel.value.list.length - 1;
+}
+
+function addTimbreFromSelected() {
+  const current = timbreSelected.value;
+  if (current) {
+    const copy = cloneValue(current);
+    copy['名称'] = `${String(current['名称'] || t('common.untitled'))} - ${t('tool.copySuffix')}`;
+    timbrePanel.value.list.push(copy);
+    timbrePanel.value.selected = timbrePanel.value.list.length - 1;
+  } else {
+    addTimbre();
+  }
+}
+
+function deleteTimbre() {
+  if (timbrePanel.value.list.length <= 1) return;
+  const index = timbrePanel.value.selected;
+  timbrePanel.value.list.splice(index, 1);
+  timbrePanel.value.selected = Math.max(0, Math.min(index, timbrePanel.value.list.length - 1));
+}
+
+function openPanel(title: string, body = '') {
   panel.value = { title, body };
+}
+
+function updateHistoryButtons() {
+  canUndo.value = projectHistory.canUndo;
+  canRedo.value = projectHistory.canRedo;
+}
+
+function pushProjectHistory() {
+  if (!projectDocument) return;
+  projectHistory.push(projectDocument);
+  updateHistoryButtons();
+}
+
+function resetProjectHistory() {
+  if (projectDocument) projectHistory.reset(projectDocument);
+  updateHistoryButtons();
+}
+
+function ensureProjectDocument(): Record<string, unknown> {
+  if (!projectDocument) {
+    projectDocument = createBlankProject({
+      language: language.value || 'chinese',
+      title: songTitle.value.trim() ? songTitle.value : '',
+      now: Date.now(),
+    });
+  }
+  return projectDocument;
+}
+
+function fileNameForProject(project: Record<string, unknown>): string {
+  const rawName =
+    typeof project['文件名'] === 'string' && project['文件名']
+      ? project['文件名']
+      : typeof project['歌曲名称'] === 'string' && project['歌曲名称']
+        ? project['歌曲名称']
+        : t('common.untitled');
+  const fileName = rawName.replace(/[\\/:*?"<>|]+/g, '_');
+  return fileName.toLowerCase().endsWith('.dsc') ? fileName : `${fileName}.dsc`;
+}
+
+function applyProjectDocument(
+  project: Record<string, unknown>,
+  options: { fileName?: string; resetHistory?: boolean } = {},
+): void {
+  projectDocument = project;
+  fileAuthor.value = typeof project['作者'] === 'string' ? project['作者'] : '';
+  fileOrganization.value = typeof project['组织'] === 'string' ? project['组织'] : '';
+  fileDescription.value = typeof project['说明'] === 'string' ? project['说明'] : '';
+  const title = project['歌曲名称'];
+  songTitle.value = typeof title === 'string' ? title : '';
+  const rowDoc = buildRowViews(project);
+  rows.value = rowDoc.rows;
+  activeRowIndex.value = rowDoc.rows.length === 0 ? 0 : rowDoc.editingIndex;
+  if (rowDoc.rows.length > 0) {
+    const activeView = rowDoc.rows[activeRowIndex.value] ?? rowDoc.rows[0];
+    const rawRow = Array.isArray(project['声乐曲']) ? project['声乐曲'][activeView.index] : null;
+    if (
+      rawRow &&
+      typeof rawRow === 'object' &&
+      !Array.isArray(rawRow) &&
+      typeof (rawRow as Record<string, unknown>)['语种'] === 'string'
+    ) {
+      language.value = (rawRow as Record<string, unknown>)['语种'] as string;
+    }
+  }
+  lyric.value = rowDoc.rows[0]?.summary ?? '';
+  refreshProjectPlan(project);
+  if (options.fileName !== undefined) openFileName.value = options.fileName;
+  clearExport();
+  if (options.resetHistory !== false) resetProjectHistory();
+}
+
+function saveTempProject(): void {
+  if (!projectDocument) return;
+  try {
+    localStorage.setItem(TEMP_PROJECT_STORAGE_KEY, JSON.stringify(projectDocument));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function clearTempProject(): void {
+  try {
+    localStorage.removeItem(TEMP_PROJECT_STORAGE_KEY);
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function loadTempProject(): Record<string, unknown> | null {
+  try {
+    const text = localStorage.getItem(TEMP_PROJECT_STORAGE_KEY);
+    if (!text) return null;
+    const project = JSON.parse(text) as unknown;
+    if (project && typeof project === 'object' && !Array.isArray(project)) {
+      return project as Record<string, unknown>;
+    }
+  } catch {
+    // ignore broken saved template
+  }
+  return null;
+}
+
+function initializeBlankProject(resetHistory = true): void {
+  const blank = createBlankProject({ language: 'chinese', title: '', now: Date.now() });
+  applyProjectDocument(blank, { resetHistory });
+  language.value = 'chinese';
+  openFileName.value = '';
+  exportName.value = `${t('common.untitled')}.wav`;
+  statusText.value = '';
+}
+
+function newProject(): void {
+  if (busy.value || converting.value) return;
+  stopPlayback();
+  clearTempProject();
+  closePanel();
+  fileInfoOpen.value = false;
+  initializeBlankProject(true);
+  editingLyric.value = false;
+  lyricEditOrigin = null;
+}
+
+function undoProject(): void {
+  if (busy.value || converting.value) return;
+  const previous = projectHistory.undo();
+  updateHistoryButtons();
+  if (previous && typeof previous === 'object' && !Array.isArray(previous)) {
+    stopPlayback();
+    applyProjectDocument(previous as Record<string, unknown>, { resetHistory: false });
+  }
+}
+
+function redoProject(): void {
+  if (busy.value || converting.value) return;
+  const next = projectHistory.redo();
+  updateHistoryButtons();
+  if (next && typeof next === 'object' && !Array.isArray(next)) {
+    stopPlayback();
+    applyProjectDocument(next as Record<string, unknown>, { resetHistory: false });
+  }
+}
+
+function tempSaveProject(): void {
+  ensureProjectDocument();
+  saveTempProject();
 }
 
 function closePanel() {
   panel.value = null;
 }
 
-function placeholderAction(titleKey: MessageKey) {
-  openPanel(t(titleKey));
+function openHelpPanel() {
+  iframePanel.value = 'help';
+}
+
+function closeHelpPanel() {
+  if (iframePanel.value === 'help') iframePanel.value = null;
+}
+
+function openApiPanel() {
+  iframePanel.value = 'api';
+}
+
+function closeApiPanel() {
+  if (iframePanel.value === 'api') iframePanel.value = null;
 }
 
 function openFileInfo() {
@@ -1546,8 +3824,46 @@ function currentRawRow(): Record<string, unknown> | null {
   return raw as Record<string, unknown>;
 }
 
+let lyricCommitTimer: number | null = null;
+let lyricPointerInside = false;
+
+function cancelLyricCommit() {
+  if (lyricCommitTimer !== null) {
+    window.clearTimeout(lyricCommitTimer);
+    lyricCommitTimer = null;
+  }
+}
+
+function commitLyricsAndHide() {
+  cancelLyricCommit();
+  editingLyric.value = false;
+  const origin = lyricEditOrigin;
+  lyricEditOrigin = null;
+  if (
+    origin &&
+    activeRow.value &&
+    activeRow.value.index === origin.rowIndex &&
+    activeRow.value.summary === origin.text &&
+    language.value === origin.language
+  ) {
+    return;
+  }
+  commitLyricInput();
+}
+
+function scheduleLyricCommit() {
+  cancelLyricCommit();
+  lyricCommitTimer = window.setTimeout(() => {
+    lyricCommitTimer = null;
+    commitLyricsAndHide();
+  }, 200);
+}
+
 function onLyricFocus() {
+  cancelLyricCommit();
+  const wasEditing = editingLyric.value && lyricEditOrigin !== null;
   editingLyric.value = true;
+  if (wasEditing) return;
   const raw = currentRawRow();
   if (raw && typeof raw['语种'] === 'string' && raw['语种']) language.value = raw['语种'];
   if (rows.value.length > 0 && activeRowIndex.value >= 0 && activeRow.value) {
@@ -1564,24 +3880,17 @@ function onLyricFocus() {
 function onLyricKeydown(event: KeyboardEvent) {
   if (event.key !== 'Enter' && event.key !== 'Escape') return;
   event.preventDefault();
+  cancelLyricCommit();
   editingLyric.value = false;
   lyricInput.value?.blur();
 }
 
-function onLyricBlur() {
-  editingLyric.value = false;
-  const origin = lyricEditOrigin;
-  lyricEditOrigin = null;
-  if (
-    origin &&
-    activeRow.value &&
-    activeRow.value.index === origin.rowIndex &&
-    activeRow.value.summary === origin.text &&
-    language.value === origin.language
-  ) {
+function onLyricBlur(event: FocusEvent) {
+  const related = event.relatedTarget as Node | null;
+  if ((related && lyricsBlockRef.value?.contains(related)) || lyricPointerInside) {
     return;
   }
-  commitLyricInput();
+  scheduleLyricCommit();
 }
 
 function commitLyricInput() {
@@ -1612,7 +3921,7 @@ function commitLyricInput() {
     rawRows[rawIndex] = rawRow;
   }
   const target = rawRow as Record<string, unknown>;
-  applyLyricToRow(target, text, lang, phonemizerData);
+  applyLyricWithG2P(target, text, lang);
   target['最后编辑时间'] = Date.now();
   projectDocument['正在编辑的行的索引'] = rawIndex;
   const rowDoc = buildRowViews(projectDocument);
@@ -1620,8 +3929,9 @@ function commitLyricInput() {
   const viewIndex = rowDoc.rows.findIndex((row) => row.index === rawIndex);
   activeRowIndex.value = viewIndex >= 0 ? viewIndex : 0;
   lyric.value = rowDoc.rows[0]?.summary ?? '';
-  if (phonemizerData) plan.value = interpretProject(projectDocument, phonemizerData);
+  refreshProjectPlan();
   clearExport();
+  pushProjectHistory();
 }
 
 function insertLyric(text: string) {
@@ -1818,25 +4128,13 @@ async function onPickFile(event: Event) {
   try {
     statusText.value = `${t('status.parsing')} ${file.name} ...`;
     const project = parseDscText(await file.text());
-    projectDocument = project;
-    fileAuthor.value = typeof project['作者'] === 'string' ? project['作者'] : '';
-    fileOrganization.value = typeof project['组织'] === 'string' ? project['组织'] : '';
-    fileDescription.value = typeof project['说明'] === 'string' ? project['说明'] : '';
-    const title = project['歌曲名称'];
-    if (typeof title === 'string' && title.trim()) songTitle.value = title;
-    const data = await loadPhonemizerData();
-    phonemizerData = data;
-    const result = interpretProject(project, data);
-    const rowDoc = buildRowViews(project);
-    clearExport();
-    rows.value = rowDoc.rows;
-    activeRowIndex.value = rowDoc.rows.length === 0 ? 0 : rowDoc.editingIndex;
-    lyric.value = rowDoc.rows[0]?.summary ?? '';
-    plan.value = result;
-    openFileName.value = file.name;
+    const g2pEngine = getActiveG2PEngine();
+    if (!g2pEngine.isReady()) await g2pEngine.init();
+    applyProjectDocument(project, { fileName: file.name, resetHistory: true });
+    const result = plan.value;
+    if (!result) throw new Error(t('panel.playHint'));
     exportName.value = `${file.name.replace(/\.dsc$/i, '')}.wav`;
-    const notes = result.requests.reduce((sum, request) => sum + request.notes.length, 0);
-    statusText.value = `${t('status.loaded')} ${file.name}: ${result.requests.length} ${t('status.lane')} / ${notes} ${t('status.note')} / ${result.totalSeconds.toFixed(2)} ${t('status.second')}`;
+    statusText.value = `${t('status.loaded')} ${file.name}: ${result.requests.length} ${t('status.lane')} / ${result.stats.notes} ${t('status.note')} / ${result.totalSeconds.toFixed(2)} ${t('status.second')}`;
     if (result.warnings.length > 0) openPanel(t('panel.importTips'), result.warnings.join('\n'));
   } catch (error) {
     statusText.value = '';
@@ -1886,7 +4184,7 @@ async function synthesizeInstruments(
 function mixPlanAudio(
   decoded: Array<{ sampleRate: number; channels: number; samples: Int16Array }>,
   instruments: Array<{ row: InstrumentRowPlan; samples: Float64Array }>,
-  currentPlan: SynthesisPlan,
+  currentPlan: BackendPlan,
 ): Int16Array {
   const sampleRate = decoded[0]?.sampleRate ?? 16000;
   let length = Math.max(currentPlan.totalSamples, 0);
@@ -1934,16 +4232,19 @@ function mixPlanAudio(
 }
 
 async function ensureSynthesized() {
-  if (!plan.value) throw new Error(t('panel.playHint'));
+  const currentPlan = plan.value;
+  if (!currentPlan) throw new Error(t('panel.playHint'));
   if (exportBlob.value && exportUrl.value) return;
+  const backend =
+    getSynthesisBackend(currentPlan.backendId) ?? getActiveSynthesisBackend();
   const [decoded, instrumentLanes] = await Promise.all([
     Promise.all(
-      plan.value.requests.map(async (request) => {
-        const blob = await requestSynthesis(request);
+      currentPlan.requests.map(async (request) => {
+        const blob = await backend.synthesizeRequest(request);
         return decodeWavPcm16(await blob.arrayBuffer());
       }),
     ),
-    synthesizeInstruments(plan.value.instruments ?? []),
+    synthesizeInstruments(currentPlan.instruments ?? []),
   ]);
   if (decoded.length === 0 && instrumentLanes.length === 0) throw new Error(t('panel.emptyLanes'));
   instrumentSoloSamples.clear();
@@ -1951,7 +4252,7 @@ async function ensureSynthesized() {
     instrumentSoloSamples.set(lane.row.row_index, lane.samples);
   }
   const sampleRate = decoded[0]?.sampleRate ?? 16000;
-  const mixed = mixPlanAudio(decoded, instrumentLanes, plan.value);
+  const mixed = mixPlanAudio(decoded, instrumentLanes, currentPlan);
   mixedSamplesCache = mixed;
   waveformVersion.value += 1;
   const wav = encodeWavPcm16(mixed, sampleRate);
@@ -2133,17 +4434,132 @@ function downloadWav() {
   link.remove();
 }
 
+function projectBaseName(project: Record<string, unknown>): string {
+  return fileNameForProject(project).replace(/\.dsc$/i, '');
+}
+
+function downloadBlob(blob: Blob, fileName: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function saveLegacyTextFile(fileName: string, content: string) {
+  downloadBlob(
+    new Blob([`\uFEFF${content}`], { type: 'text/plain;charset=utf-8' }),
+    fileName,
+  );
+}
+
+function downloadMidi() {
+  const project = ensureProjectDocument();
+  project['歌曲名称'] = songTitle.value.trim();
+  const bytes = buildMidiFile(project);
+  downloadBlob(new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/midi' }), t('download.midiFileName'));
+  showDownloadMenu.value = false;
+}
+
+function downloadSimplifiedProject() {
+  const project = ensureProjectDocument();
+  project['歌曲名称'] = songTitle.value.trim();
+  const simplified = buildSimplifiedProject(project);
+  saveLegacyTextFile(
+    `${projectBaseName(project)}${t('download.simplifiedSuffix')}.dsc`,
+    JSON.stringify(simplified, null, 1),
+  );
+  showDownloadMenu.value = false;
+}
+
+function downloadUfdata() {
+  const project = ensureProjectDocument();
+  project['歌曲名称'] = songTitle.value.trim();
+  saveLegacyTextFile(`${projectBaseName(project)}.ufdata`, buildUfdata(project));
+  showDownloadMenu.value = false;
+}
+
+function downloadSongFilterImage() {
+  const project = ensureProjectDocument();
+  const rawRows = Array.isArray(project['声乐曲']) ? project['声乐曲'] : [];
+  if (rawRows.length === 1) {
+    const only = rawRows[0];
+    if (only && typeof only === 'object' && Array.isArray((only as Record<string, unknown>)['音符'])) {
+      if (((only as Record<string, unknown>)['音符'] as unknown[]).length === 0) return;
+    }
+  }
+  const totalFrames = plan.value?.totalSamples ?? 0;
+  const width = Math.max(1, Math.ceil(totalFrames / 64));
+  const height = 512;
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) return;
+  context.fillStyle = 'rgb(255,255,255)';
+  context.fillRect(0, 0, width, height);
+  canvas.toBlob((blob) => {
+    if (blob) downloadBlob(blob, `${t('download.filterFileName')}.png`);
+  }, 'image/png');
+  showDownloadMenu.value = false;
+}
+
+async function downloadAutoInstrument() {
+  if (!plan.value) {
+    openPanel(t('panel.play'), t('panel.playHint'));
+    return;
+  }
+  const instruments = plan.value.instruments ?? [];
+  if (instruments.length === 0) return;
+  if (busy.value) return;
+  const run = ++synthRun;
+  busy.value = true;
+  statusText.value = t('status.synthesizing');
+  try {
+    const lanes = await synthesizeInstruments(instruments);
+    let length = 0;
+    for (const lane of lanes) {
+      length = Math.max(length, Math.round(lane.row.start_seconds * 16000) + lane.samples.length);
+    }
+    const mix = new Float64Array(length);
+    for (const lane of lanes) {
+      const start = Math.round(lane.row.start_seconds * 16000);
+      for (let index = 0; index < lane.samples.length; index += 1) {
+        mix[start + index] += lane.samples[index];
+      }
+    }
+    const pcm = new Int16Array(length);
+    for (let index = 0; index < length; index += 1) {
+      const value = Math.max(-1, Math.min(1, softLimitSample(mix[index])));
+      pcm[index] = Math.max(-32768, Math.min(32767, Math.trunc(value * 32767)));
+    }
+    const wav = encodeWavPcm16(pcm, 16000);
+    if (run !== synthRun) return;
+    const project = ensureProjectDocument();
+    project['歌曲名称'] = songTitle.value.trim();
+    downloadBlob(
+      new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' }),
+      `${projectBaseName(project)}${t('download.autoInstrumentSuffix')}`,
+    );
+  } catch (error) {
+    if (run === synthRun) {
+      statusText.value = '';
+      openPanel(t('panel.synthesizeFailed'), error instanceof Error ? error.message : String(error));
+    }
+  } finally {
+    if (run === synthRun) busy.value = false;
+  }
+  showDownloadMenu.value = false;
+}
+
 function downloadProject() {
-  if (!projectDocument) return;
-  const rawName =
-    typeof projectDocument['文件名'] === 'string' && projectDocument['文件名']
-      ? projectDocument['文件名']
-      : typeof projectDocument['歌曲名称'] === 'string' && projectDocument['歌曲名称']
-        ? projectDocument['歌曲名称']
-        : 'project';
-  const fileName = rawName.replace(/[\\/:*?"<>|]+/g, '_');
-  const withExt = fileName.toLowerCase().endsWith('.dsc') ? fileName : `${fileName}.dsc`;
-  const blob = new Blob([`\uFEFF${JSON.stringify(projectDocument, null, 1)}`], {
+  const project = ensureProjectDocument();
+  project['歌曲名称'] = songTitle.value.trim();
+  const withExt = fileNameForProject(project);
+  const blob = new Blob([`\uFEFF${JSON.stringify(project, null, 1)}`], {
     type: 'application/json',
   });
   const url = URL.createObjectURL(blob);
@@ -2169,10 +4585,9 @@ function runAutoCompose() {
   } else if (activeRowIndex.value >= rows.value.length) {
     activeRowIndex.value = Math.max(0, rows.value.length - 1);
   }
-  if (phonemizerData) {
-    plan.value = interpretProject(projectDocument, phonemizerData);
-  }
+  refreshProjectPlan();
   clearExport();
+  pushProjectHistory();
   statusText.value = outcome.success
     ? t('status.autoComposeDone')
     : t('status.autoComposeFailed');
@@ -2208,10 +4623,62 @@ async function checkBackend() {
 }
 
 onMounted(() => {
+  const legacyWindow = window as unknown as Record<string, unknown>;
+  legacyWindow.closeHelpPanel = closeHelpPanel;
+  legacyWindow.closeApiPanel = closeApiPanel;
   void runStartup();
+  const syncModifierKeys = (event: KeyboardEvent | MouseEvent) => {
+    modifierKeys.value = {
+      shift: event.shiftKey,
+      ctrl: event.ctrlKey,
+      alt: event.altKey,
+    };
+  };
   window.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && fileInfoOpen.value) closeFileInfo();
+    syncModifierKeys(event);
+    if (event.key !== 'Escape') return;
+    if (toolPanel.value) closeToolPanel();
+    else if (markerEditor.value) closeMarkerEditor();
+    else if (fileInfoOpen.value) closeFileInfo();
   });
+  window.addEventListener('keyup', syncModifierKeys);
+  window.addEventListener('pointermove', syncModifierKeys);
+  window.addEventListener('blur', () => {
+    modifierKeys.value = { shift: false, ctrl: false, alt: false };
+  });
+  document.addEventListener(
+    'pointerdown',
+    (event) => {
+      const target = event.target as Node | null;
+      if (
+        eyeDropdownOpen.value &&
+        eyeDropdownRef.value &&
+        target &&
+        !eyeDropdownRef.value.contains(target)
+      ) {
+        eyeDropdownOpen.value = false;
+      }
+      const insideLyrics = Boolean(target && lyricsBlockRef.value?.contains(target));
+      if (insideLyrics) {
+        lyricPointerInside = true;
+        cancelLyricCommit();
+        return;
+      }
+      lyricPointerInside = false;
+      if (editingLyric.value || lyricCommitTimer !== null) scheduleLyricCommit();
+    },
+    true,
+  );
+  window.addEventListener(
+    'pointerup',
+    () => {
+      if (!lyricPointerInside) return;
+      window.setTimeout(() => {
+        lyricPointerInside = false;
+      }, 0);
+    },
+    true,
+  );
 });
 </script>
 
@@ -2237,22 +4704,22 @@ onMounted(() => {
             <span>{{ t('toolbar.download') }}</span>
           </span>
           <span v-show="showDownloadMenu" class="download-menu">
-            <span class="download-row" @click="placeholderAction('toolbar.downloadMidi')">
+            <span class="download-row" @click="downloadMidi">
               <img src="/_293.png" alt="" /><span>{{ t('toolbar.downloadMidi') }}</span>
             </span>
-            <span class="download-row" @click="placeholderAction('toolbar.downloadSimple')">
+            <span class="download-row" @click="downloadSimplifiedProject">
               <img src="/_295.png" alt="" /><span>{{ t('toolbar.downloadSimple') }}</span>
             </span>
-            <span class="download-row" @click="placeholderAction('toolbar.downloadUfdata')">
+            <span class="download-row" @click="downloadUfdata">
               <img src="/_286.png" alt="" /><span>{{ t('toolbar.downloadUfdata') }}</span>
             </span>
             <span class="download-row" @click="downloadProject">
               <img src="/_294.png" alt="" /><span>{{ t('toolbar.downloadProject') }}</span>
             </span>
-            <span class="download-row" @click="placeholderAction('toolbar.downloadFilter')">
+            <span class="download-row" @click="downloadSongFilterImage">
               <img src="/_299.png" alt="" /><span>{{ t('toolbar.downloadFilter') }}</span>
             </span>
-            <span class="download-row" @click="placeholderAction('toolbar.downloadGuitar')">
+            <span class="download-row" @click="downloadAutoInstrument">
               <img src="/_611.png" alt="" /><span>{{ t('toolbar.downloadGuitar') }}</span>
             </span>
           </span>
@@ -2306,23 +4773,33 @@ onMounted(() => {
           <span>{{ t('toolbar.online') }}</span>
         </span>
 
-        <span class="tool-item" :title="t('toolbar.new')" @click="placeholderAction('toolbar.new')">
+        <span class="tool-item" :title="t('toolbar.new')" @click="newProject">
           <img src="/_33.png" alt="" /><br />
           <span>{{ t('toolbar.new') }}</span>
         </span>
         <span
           class="tool-item"
           :title="t('toolbar.tempSaveTitle')"
-          @click="placeholderAction('toolbar.tempSave')"
+          @click="tempSaveProject"
         >
           <img src="/_34.png" alt="" /><br />
           <span>{{ t('toolbar.tempSave') }}</span>
         </span>
-        <span class="tool-item" :title="t('toolbar.undoTitle')" @click="placeholderAction('toolbar.undo')">
+        <span
+          class="tool-item"
+          :class="{ disabled: !canUndo }"
+          :title="t('toolbar.undoTitle')"
+          @click="undoProject"
+        >
           <img src="/_577.png" alt="" /><br />
           <span>{{ t('toolbar.undo') }}</span>
         </span>
-        <span class="tool-item" :title="t('toolbar.redoTitle')" @click="placeholderAction('toolbar.redo')">
+        <span
+          class="tool-item"
+          :class="{ disabled: !canRedo }"
+          :title="t('toolbar.redoTitle')"
+          @click="redoProject"
+        >
           <img src="/_737.png" alt="" /><br />
           <span>{{ t('toolbar.redo') }}</span>
         </span>
@@ -2373,7 +4850,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.arrangeTitle')"
-          @click="placeholderAction('toolbar.arrange')"
+          @click="openToolPanel('arrange')"
         >
           <img src="/_332.png" alt="" /><br />
           <span>{{ t('toolbar.arrange') }}</span>
@@ -2381,7 +4858,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.timbreTitle')"
-          @click="placeholderAction('toolbar.timbre')"
+          @click="openToolPanel('timbre')"
         >
           <img src="/_781.png" alt="" /><br />
           <span>{{ t('toolbar.timbre') }}</span>
@@ -2389,7 +4866,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.beatTitle')"
-          @click="placeholderAction('toolbar.beatTitle')"
+          @click="openToolPanel('beat')"
         >
           <img src="/_525.png" alt="" /><br />
           <span>{{ t('toolbar.beat') }}</span>
@@ -2397,7 +4874,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.importAudioTitle')"
-          @click="placeholderAction('toolbar.importAudio')"
+          @click="openToolPanel('importAudio')"
         >
           <img src="/_490.png" alt="" /><br />
           <span>{{ t('toolbar.importAudio') }}</span>
@@ -2405,7 +4882,7 @@ onMounted(() => {
         <span
           class="tool-item"
           :title="t('toolbar.dictionaryTitle')"
-          @click="placeholderAction('toolbar.dictionary')"
+          @click="openToolPanel('dictionary')"
         >
           <img src="/_370.png" alt="" /><br />
           <span>{{ t('toolbar.dictionary') }}</span>
@@ -2437,11 +4914,11 @@ onMounted(() => {
           </select>
         </span>
 
-        <span class="tool-item" :title="t('toolbar.helpTitle')" @click="placeholderAction('toolbar.helpTitle')">
+        <span class="tool-item" :title="t('toolbar.helpTitle')" @click="openHelpPanel">
           <img src="/_506.png" alt="" /><br />
           <span>{{ t('toolbar.help') }}</span>
         </span>
-        <span class="tool-item" :title="t('toolbar.api')" @click="placeholderAction('toolbar.api')">
+        <span class="tool-item" :title="t('toolbar.api')" @click="openApiPanel">
           <img src="/_9.png" alt="" /><br />
           <span>{{ t('toolbar.api') }}</span>
         </span>
@@ -2521,7 +4998,7 @@ onMounted(() => {
       />
       <div v-show="editingLyric" class="lyric-extra">
         <span>{{ t('editor.lyricLanguage') }}</span>
-        <select v-model="language" class="retro-select">
+        <select v-model="language" class="retro-select" @change="focusLyric">
           <option value="english">{{ t('lyricLang.english') }}</option>
           <option value="chinese">{{ t('lyricLang.chinese') }}</option>
           <option value="japanese">{{ t('lyricLang.japanese') }}</option>
@@ -2536,35 +5013,53 @@ onMounted(() => {
       <br /><br />
 
       <template v-if="showScore">
-        <div class="score-head">
+        <div
+          ref="scoreHeadRef"
+          class="score-head"
+          :class="{ 'marker-delete-hover': markerDeleteHover }"
+        >
           <span class="section-label">{{ t('editor.scoreLabel') }}</span>
           <img
             src="/_26.png"
             class="icon-btn"
             :title="t('editor.copyScore')"
             alt=""
-            @click="placeholderAction('editor.copyScore')"
+            @click="copyScore"
           />&nbsp;
           <img
             src="/_265.png"
             class="icon-btn"
             :title="t('editor.pasteScore')"
             alt=""
-            @click="placeholderAction('editor.pasteScore')"
+            @click="pasteScore"
           />&nbsp;&nbsp;
           <img
             src="/_738.png"
             class="icon-btn"
-            :title="t('editor.mark')"
+            :title="markerToolButtonTitle"
+            :style="markerToolButtonStyle"
+            draggable="false"
             alt=""
-            @click="placeholderAction('editor.mark')"
+            @pointerdown="startMarkerCreateDrag"
           />&nbsp;
+          <img
+            src="/_477.png"
+            class="icon-btn"
+            :title="t('editor.markerTrash')"
+            :style="{ display: markerDragPreviewVisible ? 'inline-block' : 'none' }"
+            alt=""
+          />&nbsp;
+          <span class="marker-toolbar-spacer"></span>
           <img
             src="/_288.png"
             class="icon-btn flip-y"
-            :title="t('editor.rowComment')"
+            :title="activeRow ? rowCommentTitle(activeRow) : t('editor.rowComment')"
+            :style="{ opacity: commentHover || (activeRow && rowCommentOf(activeRow)) ? 1 : 0.1 }"
             alt=""
-            @click="placeholderAction('editor.rowComment')"
+            @mouseover="commentHover = true"
+            @mouseout="onCommentMouseOut"
+            @dblclick="editRowComment"
+            @contextmenu="editRowComment"
           />&nbsp;
         </div>
 
@@ -2614,7 +5109,7 @@ onMounted(() => {
             </span>
           </div>
 
-          <div class="staff-line">
+          <div class="staff-line" @wheel.prevent="onPitchWheel">
             <svg
               ref="staffSvgRef"
               class="score-svg"
@@ -2681,15 +5176,53 @@ onMounted(() => {
                   stroke-width="1"
                 />
                 <rect
-                  :x="note.endX - 3"
+                  :x="note.endX"
                   y="0"
-                  width="6"
+                  width="1"
                   :height="STAFF_HEIGHT"
-                  fill="rgba(0,0,0,0)"
-                  style="cursor: ew-resize"
+                  fill="transparent"
+                  :style="{ cursor: annotateResizeCursor }"
+                  :title="t('editor.noteResizeTooltip')"
                   @pointerdown="startNoteDrag($event, note, 'resize')"
                 />
               </template>
+              <circle
+                v-for="handle in transitionHandles"
+                :key="handle.key"
+                :cx="handle.x"
+                :cy="handle.y"
+                r="5"
+                fill="rgb(0 0 255 / 0.1)"
+                stroke="rgb(0 0 255 / 0.2)"
+                stroke-width="1"
+                style="cursor: e-resize"
+                @pointerdown.stop="startTransitionDrag($event, handle)"
+              />
+              <g
+                v-for="marker in staffMarkers"
+                :key="marker.key"
+                class="staff-marker"
+                :style="{ cursor: marker.cursor }"
+                @pointerdown.stop="startMarkerDrag($event, marker)"
+                @mouseenter="onMarkerHover(marker, true)"
+                @mouseleave="onMarkerHover(marker, false)"
+                @dblclick.stop="openMarkerEditor($event, marker)"
+                @contextmenu.stop="openMarkerEditor($event, marker)"
+              >
+                <title>{{ marker.title }}</title>
+                <image
+                  :href="marker.href"
+                  :x="marker.x - 10"
+                  :y="marker.y - 10"
+                  width="20"
+                  height="20"
+                  :style="{
+                    opacity: marker.opacity,
+                    filter: marker.filter,
+                    cursor: marker.cursor,
+                  }"
+                />
+              </g>
               <line
                 v-if="playheadX !== null"
                 :x1="playheadX"
@@ -2701,7 +5234,7 @@ onMounted(() => {
               />
             </svg>
 
-            <div class="keyboard" @wheel.prevent="onPitchWheel($event)">
+            <div class="keyboard">
               <div
                 class="keyboard-inner"
                 :style="{ transform: `translateY(-${pitchScrollRow * STAFF_ROW_HEIGHT}px)` }"
@@ -2851,11 +5384,21 @@ onMounted(() => {
               <span>{{ t('editor.showWaveform') }}</span>
             </span>
           </span>
-          <span v-for="tech in TECHNIQUE_ITEMS" :key="tech.key" class="technique-item">
+          <span v-for="tech in techniqueToolbarItems" :key="tech.key" class="technique-item">
             <span class="technique-drag" @pointerdown="startTechniqueCreateDrag($event, tech.key)">
               <img :src="tech.icon" alt="" /><br />
-              <span>{{ t(tech.labelKey) }}</span>
-            </span><br />
+              <span>{{ t(tech.labelKey) }}{{ 'suffix' in tech ? tech.suffix : '' }}</span>
+            </span>
+            <select
+              v-if="'suffix' in tech && activeRow && !activeRow.pureMusic"
+              class="tech-timbre-select"
+              :value="activeRow.roles[Number(tech.suffix)] || ''"
+              @change="onTimbreSlotChange(Number(tech.suffix), $event)"
+            >
+              <option value="">{{ t('editor.notUse') }}</option>
+              <option v-for="name in timbreNameOptions" :key="name" :value="name">{{ name }}</option>
+            </select>
+            <br />
             <input v-model="techniqueView" type="radio" :value="tech.key" name="technique_view" />
             <span class="only-show">{{ t('editor.onlyShow') }}</span>
           </span>
@@ -3041,6 +5584,136 @@ onMounted(() => {
           </span>
         </div>
 
+        <div v-if="activeRow && !activeRow.pureMusic" class="auto-compose-row">
+          <span
+            class="auto-compose-row-btn"
+            :title="t('editor.autoComposeRowTitle')"
+            @click="runAutoComposeRow"
+          >
+            <img src="/_724.png" width="32" height="32" alt="" /><br />
+            <span>{{ t('toolbar.autoCompose') }}</span>
+          </span>&nbsp;&nbsp;&nbsp;&nbsp;
+          <span class="beat-config-span" :title="t('editor.beatConfigTip')">
+            <span class="beat-tokens-line">
+              <template v-for="token in rowBeatTokens" :key="token.key">
+                <span
+                  v-if="token.kind === 'syllable'"
+                  class="beat-syllable"
+                  :style="{ backgroundColor: token.background }"
+                >{{ token.text }}</span>
+                <span
+                  v-else
+                  class="beat-separator"
+                  :class="{ clickable: token.clickable }"
+                  :title="token.title"
+                  :style="{
+                    backgroundColor: token.background,
+                    cursor: token.clickable ? 'pointer' : 'default',
+                  }"
+                  @click="token.clickable && toggleNoteBeatEnd(token.noteIndex ?? 0)"
+                >{{ token.text }}</span>
+              </template>
+            </span>
+            <br /><br />
+            <span class="beat-caption">{{ t('editor.beat') }}</span>
+          </span>&nbsp;&nbsp;&nbsp;&nbsp;
+          <span class="eye-curve-col">
+            <span class="eye-curve-label-block">
+              <span>{{ t('editor.eyeCurve') }}</span><br />
+              <img
+                src="/_308.png"
+                width="16"
+                height="16"
+                class="eye-icon"
+                :title="t('editor.copyToAll')"
+                alt=""
+                @click="applyEyeCurveToAllRows"
+              />
+              <img
+                src="/_31.png"
+                width="16"
+                height="16"
+                class="eye-icon"
+                :title="t('editor.syllableToEyeCurve')"
+                alt=""
+                @click="openAutoComposePanel"
+              />
+            </span>
+            <span ref="eyeDropdownRef" class="eye-dropdown">
+              <span class="eye-dropdown-trigger" @click="eyeDropdownOpen = !eyeDropdownOpen">
+                <span class="eye-thumb-wrap">
+                  <svg
+                    v-if="activeEyeThumbnail"
+                    width="150"
+                    height="50"
+                    class="eye-thumbnail"
+                    xmlns="http://www.w3.org/2000/svg"
+                    version="1.1"
+                  >
+                    <polyline
+                      :points="activeEyeThumbnail.points"
+                      fill="none"
+                      stroke="rgb(0 50 0)"
+                      stroke-width="1"
+                    />
+                    <circle
+                      v-for="(anchor, anchorIndex) in activeEyeThumbnail.anchors"
+                      :key="anchorIndex"
+                      :cx="anchor.x"
+                      :cy="anchor.y"
+                      r="3"
+                      fill="rgba(180, 20, 0, 0.1)"
+                      stroke="rgba(180, 20, 0, 0.6)"
+                      stroke-width="1"
+                    />
+                  </svg>
+                  <img src="/_30.png" width="15" height="18" class="eye-dropdown-arrow" alt="" />
+                </span>
+                <span class="eye-dropdown-name">{{ activeEyePreset?.name ?? '' }}</span>
+              </span>
+              <div v-if="eyeDropdownOpen" class="eye-dropdown-list">
+                <div
+                  v-for="(preset, presetIndex) in eyePresets"
+                  :key="`${preset.name}-${presetIndex}`"
+                  class="eye-dropdown-item"
+                  :class="{ selected: preset.name === activeEyePreset?.name }"
+                  @click.stop="selectEyeCurve(preset.name)"
+                >
+                  <svg
+                    v-if="eyeThumbnails[preset.name]"
+                    width="150"
+                    height="50"
+                    class="eye-thumbnail"
+                    xmlns="http://www.w3.org/2000/svg"
+                    version="1.1"
+                  >
+                    <polyline
+                      :points="eyeThumbnails[preset.name].points"
+                      fill="none"
+                      stroke="rgb(0 50 0)"
+                      stroke-width="1"
+                    />
+                    <circle
+                      v-for="(anchor, anchorIndex) in eyeThumbnails[preset.name].anchors"
+                      :key="anchorIndex"
+                      :cx="anchor.x"
+                      :cy="anchor.y"
+                      r="3"
+                      fill="rgba(180, 20, 0, 0.1)"
+                      stroke="rgba(180, 20, 0, 0.6)"
+                      stroke-width="1"
+                    />
+                  </svg>
+                  <div>{{ preset.name }}</div>
+                </div>
+              </div>
+            </span>
+          </span>&nbsp;&nbsp;
+          <span class="auto-compose-detail-link" @click="openAutoComposePanel">
+            {{ t('editor.eyeCurveDetail') }}
+          </span>
+        </div>
+
         <div v-if="rows.length > 0" class="row-actions">
           <span class="row-action" :title="t('editor.copyRowTitle')" @click="copyRow">
             <img src="/_26.png" alt="" /><br />
@@ -3185,6 +5858,894 @@ onMounted(() => {
       <div v-if="!welcomeError" class="welcome-copyright">{{ t('welcome.copyright') }}</div>
     </div>
 
+    <div v-if="toolPanel" class="tool-editor-overlay">
+      <img class="tool-editor-bg" :src="toolPanelBg" alt="" />
+      <div class="tool-editor-back">
+        <span class="tool-editor-back-btn" :title="t('tool.backTitle')" @click="closeToolPanel">
+          <img src="/_735.png" width="32" height="32" alt="" /><br />
+          <span>{{ t('fileInfo.back') }}</span>
+        </span>
+      </div>
+      <div
+        class="tool-editor-title"
+        :class="{ 'dictionary-title': toolPanel === 'dictionary' }"
+      >
+        {{ toolPanelTitle }}
+      </div>
+
+      <div v-if="toolPanel === 'arrange'" class="tool-editor-content">
+        <div class="panel-toolbar">
+          <button type="button" @click="arrangeAddTrack">{{ t('tool.arrangeNew') }}</button>
+          <button type="button" @click="arrangeCopyTrack">{{ t('tool.copy') }}</button>
+          <button type="button" @click="arrangePasteTrack">{{ t('tool.paste') }}</button>
+          <button type="button" :disabled="!arrangeSelectedTrack" @click="arrangeDeleteTrack">
+            {{ t('tool.delete') }}
+          </button>
+          <button type="button" @click="arrangeInsertTrack">{{ t('tool.insert') }}</button>
+        </div>
+        <div class="arrange-layout">
+          <div class="arrange-list">
+            <div
+              v-for="(track, trackIndex) in arrangePanel.tracks"
+              :key="trackIndex"
+              class="arrange-list-item"
+              :class="{ selected: trackIndex === arrangePanel.selected }"
+              @click="arrangePanel.selected = trackIndex"
+            >
+              <span :style="{ color: track.color }">●</span> {{ track.name }}
+            </div>
+          </div>
+          <div v-if="arrangeSelectedTrack" class="arrange-detail">
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.name') }}</span>
+              <input
+                type="text"
+                :value="arrangeSelectedTrack.name"
+                @input="setField(arrangeSelectedTrack, 'name', readFieldInput($event, 'text'))"
+              />
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.comment') }}</span>
+              <input
+                type="text"
+                class="wide-input"
+                :value="arrangeSelectedTrack.note"
+                @input="setField(arrangeSelectedTrack, 'note', readFieldInput($event, 'text'))"
+              />
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.color') }}</span>
+              <input
+                type="text"
+                :value="arrangeSelectedTrack.color"
+                @input="setField(arrangeSelectedTrack, 'color', readFieldInput($event, 'text'))"
+              />
+              <span class="form-label">{{ t('tool.type') }}</span>
+              <select
+                :value="arrangeSelectedTrack.typeName"
+                @change="setField(arrangeSelectedTrack, 'typeName', readFieldInput($event, 'text'))"
+              >
+                <option value="">{{ t('tool.arrangeTypeLong') }}</option>
+                <option value="echo">{{ t('tool.arrangeTypeEcho') }}</option>
+                <option value="start_sing">{{ t('tool.arrangeTypeStart') }}</option>
+                <option value="climax">{{ t('tool.arrangeTypeClimax') }}</option>
+                <option value="beat">{{ t('tool.arrangeTypeBeat') }}</option>
+                <option value="user_defined">{{ t('tool.arrangeTypeCustom') }}</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.align') }}</span>
+              <label>
+                <input
+                  type="radio"
+                  :checked="arrangeSelectedTrack.align === 'left'"
+                  @change="setField(arrangeSelectedTrack, 'align', 'left')"
+                />
+                {{ t('tool.arrangeAlignLeft') }}
+              </label>
+              <label>
+                <input
+                  type="radio"
+                  :checked="arrangeSelectedTrack.align === 'right'"
+                  @change="setField(arrangeSelectedTrack, 'align', 'right')"
+                />
+                {{ t('tool.arrangeAlignRight') }}
+              </label>
+              <span class="form-label">{{ t('tool.volume') }}</span>
+              <input
+                type="range"
+                min="0"
+                max="2"
+                step="0.01"
+                :value="arrangeSelectedTrack.userDefine.volume"
+                @input="
+                  setField(
+                    arrangeSelectedTrack.userDefine,
+                    'volume',
+                    readFieldInput($event, 'number'),
+                  )
+                "
+              />
+              <span>{{ arrangeSelectedTrack.userDefine.volume.toFixed(2) }}</span>
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.auto') }}</span>
+              <select
+                :value="arrangeSelectedTrack.musicSheetType"
+                @change="setField(arrangeSelectedTrack, 'musicSheetType', readFieldInput($event, 'text'))"
+              >
+                <option value="user_edit">{{ t('tool.autoCustom') }}</option>
+                <option value="DBugEchoLastBeat">{{ t('tool.autoLastBeat') }}</option>
+                <option value="echo_count_half_quarter">{{ t('tool.autoEchoHalf') }}</option>
+                <option value="echo_count_2">{{ t('tool.autoEcho2') }}</option>
+                <option value="echo_count_3">{{ t('tool.autoEcho3') }}</option>
+                <option value="echo_count_4">{{ t('tool.autoEcho4') }}</option>
+                <option value="dRepeatLastBeat">{{ t('tool.autoLongLast') }}</option>
+                <option value="long_duration_count_half_quarter">{{ t('tool.autoLongHalf') }}</option>
+                <option value="long_duration_count_2">{{ t('tool.autoLong2') }}</option>
+                <option value="long_duration_count_3">{{ t('tool.autoLong3') }}</option>
+                <option value="long_duration_count_4">{{ t('tool.autoLong4') }}</option>
+                <option value="musica_before_climax_auto_generate">{{ t('tool.autoClimax') }}</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.slots') }}</span>
+              <button type="button" @click="arrangeAddSlot">{{ t('tool.add') }}</button>
+              <button type="button" @click="arrangeRemoveSlot">{{ t('tool.remove') }}</button>
+              <span
+                v-for="(slot, slotIndex) in arrangeSelectedTrack.userDefine.slots"
+                :key="slotIndex"
+                class="slot-item"
+              >
+                <input
+                  type="text"
+                  class="tiny-input"
+                  :value="slot.instrumentId"
+                  @input="setField(slot, 'instrumentId', readFieldInput($event, 'text'))"
+                />
+                <input
+                  type="color"
+                  :value="`rgb(${slot.red},${slot.green},${slot.blue})`"
+                  @input="setSlotColor(slot, $event)"
+                />
+              </span>
+            </div>
+            <div class="form-row notes-header">
+              <span class="form-label">{{ t('tool.notes') }}</span>
+              <button type="button" @click="arrangeAddNote">{{ t('tool.add') }}</button>
+            </div>
+            <table class="legacy-table">
+              <thead>
+                <tr>
+                  <th>{{ t('tool.instrument') }}</th>
+                  <th>{{ t('tool.pitch') }}</th>
+                  <th>{{ t('tool.start') }}</th>
+                  <th>{{ t('tool.duration') }}</th>
+                  <th>{{ t('tool.strength') }}</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(note, noteIndex) in arrangeSelectedTrack.userDefine.notes" :key="noteIndex">
+                  <td>
+                    <input
+                      type="number"
+                      :value="note.instrumentIndex"
+                      @input="setField(note, 'instrumentIndex', readFieldInput($event, 'number'))"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      :value="note.pitch"
+                      @input="setField(note, 'pitch', readFieldInput($event, 'number'))"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      step="0.125"
+                      :value="note.startTimeKey"
+                      @input="setField(note, 'startTimeKey', readFieldInput($event, 'number'))"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      step="0.125"
+                      :value="note.duration"
+                      @input="setField(note, 'duration', readFieldInput($event, 'number'))"
+                    />
+                  </td>
+                  <td>
+                    <input
+                      type="number"
+                      step="0.1"
+                      :value="note.strength"
+                      @input="setField(note, 'strength', readFieldInput($event, 'number'))"
+                    />
+                  </td>
+                  <td><button type="button" @click="arrangeRemoveNote(noteIndex)">×</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="toolPanel === 'timbre'" class="tool-editor-content">
+        <div class="timbre-layout">
+          <div class="arrange-list timbre-list">
+            <div
+              v-for="(entry, entryIndex) in timbrePanel.list"
+              :key="entryIndex"
+              class="arrange-list-item"
+              :class="{ selected: entryIndex === timbrePanel.selected }"
+              @click="timbrePanel.selected = entryIndex"
+            >
+              {{ entry['名称'] }}
+            </div>
+            <div class="panel-toolbar">
+              <button type="button" @click="addTimbre">{{ t('tool.timbreAdd') }}</button>
+              <button type="button" @click="addTimbreFromSelected">{{ t('tool.timbreCopy') }}</button>
+              <button type="button" @click="deleteTimbre">{{ t('tool.timbreDelete') }}</button>
+            </div>
+          </div>
+          <div v-if="timbreSelected" class="arrange-detail">
+            <div class="form-row">
+              <label>
+                <input
+                  type="checkbox"
+                  :checked="Boolean(timbreSelected['身高自动'])"
+                  @change="updateTimbreField('身高自动', $event)"
+                />
+                {{ t('tool.timbreHeightAuto') }}
+              </label>
+              <span class="form-label">{{ t('tool.name') }}</span>
+              <input
+                type="text"
+                :value="timbreSelected['名称']"
+                @input="updateTimbreField('名称', $event)"
+              />
+              <span class="form-label">{{ t('tool.comment') }}</span>
+              <input
+                type="text"
+                class="wide-input"
+                :value="timbreSelected['注释']"
+                @input="updateTimbreField('注释', $event)"
+              />
+            </div>
+            <div class="form-row">
+              <label>
+                <input
+                  type="checkbox"
+                  :checked="Boolean(timbreSelected['保留低倍频'])"
+                  @change="updateTimbreField('保留低倍频', $event)"
+                />
+                {{ t('tool.timbrePreserveLow') }}
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  :checked="Boolean(timbreSelected['滤波跟随频率'])"
+                  @change="updateTimbreField('滤波跟随频率', $event)"
+                />
+                {{ t('tool.timbreFilterFollows') }}
+              </label>
+              <span class="form-label">{{ t('tool.color') }}</span>
+              <input
+                type="text"
+                class="tiny-input"
+                :value="timbreSelected['颜色']"
+                @input="updateTimbreField('颜色', $event)"
+              />
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.timbreHeight') }}</span>
+              <input
+                type="number"
+                step="1"
+                :value="timbreSelected['身高']"
+                @input="updateTimbreField('身高', $event)"
+              />
+              <span class="form-label">{{ t('tool.timbreFormantWidth') }}</span>
+              <input
+                type="number"
+                step="0.1"
+                :value="timbreSelected['共振峰宽度']"
+                @input="updateTimbreField('共振峰宽度', $event)"
+              />
+              <span class="form-label">{{ t('tool.timbreHighOrder') }}</span>
+              <input
+                type="number"
+                step="0.05"
+                :value="timbreSelected['高阶共振峰频谱位置']"
+                @input="updateTimbreField('高阶共振峰频谱位置', $event)"
+              />
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.timbreFirstHarmonic') }}</span>
+              <input
+                type="number"
+                step="0.05"
+                :value="timbreSelected['第一倍频振幅']"
+                @input="updateTimbreField('第一倍频振幅', $event)"
+              />
+              <span class="form-label">{{ t('tool.timbreSecondHarmonic') }}</span>
+              <input
+                type="number"
+                step="0.05"
+                :value="timbreSelected['第二倍频振幅']"
+                @input="updateTimbreField('第二倍频振幅', $event)"
+              />
+              <span class="form-label">{{ t('tool.timbreOpacity') }}</span>
+              <input
+                v-model.number="timbrePanel.opacity"
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+              />
+              <span class="form-label">{{ t('tool.timbreWhitening') }}</span>
+              <input
+                v-model.number="timbrePanel.whitening"
+                type="range"
+                min="0"
+                max="1"
+                step="0.01"
+              />
+            </div>
+            <div class="form-row">
+              <button type="button" @click="applyToolPanel(false)">{{ t('toolbar.tempSave') }}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div v-else-if="toolPanel === 'beat'" class="tool-editor-content">
+        <div class="panel-toolbar">
+          <button type="button" @click="beatAddPattern">{{ t('tool.add') }}</button>
+          <button type="button" :disabled="beatPatternList.length <= 1" @click="beatDeletePattern">
+            {{ t('tool.delete') }}
+          </button>
+          <select
+            :value="beatPanel.selectedPattern"
+            @change="beatPanel.selectedPattern = Number(readFieldInput($event, 'number'))"
+          >
+            <option v-for="(pattern, patternIndex) in beatPatternList" :key="patternIndex" :value="patternIndex">
+              {{ pattern['名称'] }}
+            </option>
+          </select>
+          <button type="button" @click="beatExportConfig">{{ t('tool.beatExport') }}</button>
+          <label class="file-label">
+            {{ t('tool.beatImport') }}
+            <input type="file" accept=".json" hidden @change="beatImportConfig" />
+          </label>
+        </div>
+        <div v-if="beatCurrentPattern" class="arrange-detail">
+          <div class="form-row">
+            <span class="form-label">{{ t('tool.name') }}</span>
+            <input
+              type="text"
+              :value="beatCurrentPattern['名称']"
+              @input="setField(beatCurrentPattern, '名称', readFieldInput($event, 'text'))"
+            />
+            <span class="form-label">{{ t('tool.comment') }}</span>
+            <input
+              type="text"
+              class="wide-input"
+              :value="beatCurrentPattern['注释']"
+              @input="setField(beatCurrentPattern, '注释', readFieldInput($event, 'text'))"
+            />
+            <span class="form-label">{{ t('tool.color') }}</span>
+            <input
+              type="text"
+              class="tiny-input"
+              :value="beatCurrentPattern['颜色']"
+              @input="setField(beatCurrentPattern, '颜色', readFieldInput($event, 'text'))"
+            />
+          </div>
+          <div class="form-row">
+            <span class="form-label">{{ t('tool.beatIntroLength') }}</span>
+            <input
+              type="number"
+              step="0.25"
+              :value="beatCurrentPattern['开始长度']"
+              @input="setField(beatCurrentPattern, '开始长度', readFieldInput($event, 'number'))"
+            />
+            <span class="form-label">{{ t('tool.beatCycleLength') }}</span>
+            <input
+              type="number"
+              step="0.25"
+              :value="beatCurrentPattern['周期长度']"
+              @input="setField(beatCurrentPattern, '周期长度', readFieldInput($event, 'number'))"
+            />
+            <span class="form-label">{{ t('tool.beatCycleMode') }}</span>
+            <input
+              type="text"
+              :value="beatCurrentPattern['周期音高循环方式']"
+              @input="setField(beatCurrentPattern, '周期音高循环方式', readFieldInput($event, 'text'))"
+            />
+            <span class="form-label">{{ t('tool.beatCycleCount') }}</span>
+            <input
+              type="number"
+              :value="beatCurrentPattern['周期音高循环周期数']"
+              @input="setField(beatCurrentPattern, '周期音高循环周期数', readFieldInput($event, 'number'))"
+            />
+          </div>
+          <div class="form-row">
+            <label>
+              <input
+                type="radio"
+                :checked="beatPanel.selectedSection === 'intro'"
+                @change="beatPanel.selectedSection = 'intro'"
+              />
+              {{ t('tool.beatIntro') }}
+            </label>
+            <label>
+              <input
+                type="radio"
+                :checked="beatPanel.selectedSection === 'loop'"
+                @change="beatPanel.selectedSection = 'loop'"
+              />
+              {{ t('tool.beatLoop') }}
+            </label>
+            <button type="button" @click="beatAddNote">{{ t('tool.add') }}</button>
+          </div>
+          <table class="legacy-table">
+            <thead>
+              <tr>
+                <th>{{ t('tool.instrument') }}</th>
+                <th>{{ t('tool.start') }}</th>
+                <th>{{ t('tool.duration') }}</th>
+                <th>{{ t('tool.pitch') }}</th>
+                <th>{{ t('tool.strength') }}</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(note, noteIndex) in beatCurrentNotes" :key="noteIndex">
+                <td>
+                  <select
+                    :value="note['乐器名称']"
+                    @change="setField(note, '乐器名称', readFieldInput($event, 'text'))"
+                  >
+                    <option v-for="name in beatInstrumentNames" :key="name" :value="name">{{ name }}</option>
+                  </select>
+                </td>
+                <td>
+                  <input
+                    type="number"
+                    step="0.125"
+                    :value="note['开始时间']"
+                    @input="setField(note, '开始时间', readFieldInput($event, 'number'))"
+                  />
+                </td>
+                <td>
+                  <input
+                    type="number"
+                    step="0.125"
+                    :value="note['持续时间']"
+                    @input="setField(note, '持续时间', readFieldInput($event, 'number'))"
+                  />
+                </td>
+                <td>
+                  <input
+                    type="number"
+                    :value="note['音高']"
+                    @input="setField(note, '音高', readFieldInput($event, 'number'))"
+                  />
+                </td>
+                <td>
+                  <input
+                    type="number"
+                    step="0.1"
+                    :value="note['力度']"
+                    @input="setField(note, '力度', readFieldInput($event, 'number'))"
+                  />
+                </td>
+                <td><button type="button" @click="beatRemoveNote(noteIndex)">×</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div v-else-if="toolPanel === 'importAudio'" class="tool-editor-content">
+        <div class="form-row">
+          <label class="file-label">
+            {{ t('tool.importAudio') }}
+            <input type="file" accept="audio/*" hidden @change="onImportAudioFile" />
+          </label>
+          <span>{{ audioPanel['文件名'] || '' }}</span>
+          <button type="button" @click="exportGlobalAudio">{{ t('tool.export') }}</button>
+          <button type="button" @click="clearGlobalAudio">{{ t('tool.clearAudio') }}</button>
+        </div>
+        <div class="form-row">
+          <span class="form-label">{{ t('tool.dryWet') }}</span>
+          <input
+            type="range"
+            min="0"
+            max="1"
+            step="0.01"
+            :value="audioPanel['被人声滤波干湿比']"
+            @input="setField(audioPanel, '被人声滤波干湿比', readFieldInput($event, 'number'))"
+          />
+          <span>{{ Number(audioPanel['被人声滤波干湿比'] ?? 0).toFixed(2) }}</span>
+          <span class="form-label">{{ t('tool.volume') }}</span>
+          <input
+            type="range"
+            min="0"
+            max="2"
+            step="0.01"
+            :value="audioPanel['音量']"
+            @input="setField(audioPanel, '音量', readFieldInput($event, 'number'))"
+          />
+          <span>{{ Number(audioPanel['音量'] ?? 0).toFixed(2) }}</span>
+        </div>
+        <div class="form-row">
+          <span class="form-label">{{ t('tool.shift') }}</span>
+          <input
+            type="range"
+            min="-1"
+            max="1"
+            step="0.05"
+            :value="audioPanel['平移']"
+            @input="setField(audioPanel, '平移', readFieldInput($event, 'number'))"
+          />
+          <button type="button" @click="setField(audioPanel, '平移', -1)">{{ t('tool.shiftMinus') }}</button>
+          <button type="button" @click="setField(audioPanel, '平移', 0)">{{ t('tool.shiftNone') }}</button>
+          <button type="button" @click="setField(audioPanel, '平移', 1)">{{ t('tool.shiftPlus') }}</button>
+          <span>{{ Number(audioPanel['平移'] ?? 0).toFixed(2) }}</span>
+        </div>
+        <div class="form-row audio-preview">
+          <audio v-if="typeof audioPanel['原始数据'] === 'string' && audioPanel['原始数据']" :src="String(audioPanel['原始数据'])" controls></audio>
+        </div>
+      </div>
+
+      <div v-else-if="toolPanel === 'dictionary'" class="tool-editor-content dictionary-panel">
+        <div class="dictionary-languages">
+          <span>{{ t('tool.language') }}</span>
+          <label><input v-model="dictionaryLanguage" type="radio" value="chinese" />{{ t('tool.dictChinese') }}</label>
+          <label><input v-model="dictionaryLanguage" type="radio" value="english" />{{ t('tool.dictEnglish') }}</label>
+          <label><input v-model="dictionaryLanguage" type="radio" value="japanese" />{{ t('tool.dictJapanese') }}</label>
+          <label><input v-model="dictionaryLanguage" type="radio" value="cantonese" />{{ t('tool.dictCantonese') }}</label>
+        </div>
+        <div v-if="dictionaryLanguage === 'chinese'" class="dictionary-help">
+          <p>{{ t('tool.dictChineseHelp1') }}</p>
+          <p>{{ t('tool.dictChineseHelp2') }}</p>
+          <p>{{ t('tool.dictChineseHelp3') }}</p>
+          <p>{{ t('tool.dictChineseHelp4') }}</p>
+          <p>{{ t('tool.dictChineseHelp5') }}</p>
+        </div>
+        <div v-else-if="dictionaryLanguage === 'english'" class="dictionary-help">
+          <p>{{ t('tool.dictEnglishHelp1') }}</p>
+          <p>{{ t('tool.dictEnglishHelp2') }}</p>
+          <p>{{ t('tool.dictEnglishHelp3') }}</p>
+        </div>
+        <div v-else-if="dictionaryLanguage === 'japanese'" class="dictionary-help">
+          <p>{{ t('tool.dictJapaneseHelp1') }}</p>
+          <p>{{ t('tool.dictJapaneseHelp2') }}</p>
+          <p>{{ t('tool.dictJapaneseHelp3') }}</p>
+          <p>{{ t('tool.dictJapaneseHelp4') }}</p>
+        </div>
+        <div v-else class="dictionary-help">
+          <p>{{ t('tool.dictCantoneseHelp1') }}</p>
+          <p>{{ t('tool.dictCantoneseHelp2') }}</p>
+          <p>{{ t('tool.dictCantoneseHelp3') }}</p>
+        </div>
+      </div>
+
+      <div v-else-if="toolPanel === 'autocompose'" class="tool-editor-content auto-compose-panel">
+        <div class="auto-compose-hint">{{ t('tool.autoComposeHint') }}</div>
+        <div class="panel-toolbar">
+          <button
+            type="button"
+            :class="{ active: autoComposePanelState?.tab === 'eyes' }"
+            @click="setAutoComposeTab('eyes')"
+          >
+            {{ t('tool.autoComposeEditEyes') }}
+          </button>
+          <button
+            type="button"
+            :class="{ active: autoComposePanelState?.tab === 'potentials' }"
+            @click="setAutoComposeTab('potentials')"
+          >
+            {{ t('tool.autoComposePotential') }}
+          </button>
+        </div>
+        <div v-if="autoComposePanelState && autoComposePanelState.tab === 'eyes'" class="timbre-layout">
+          <div class="arrange-list eye-preset-list">
+            <div
+              v-for="(eye, eyeIndex) in autoComposeEyes"
+              :key="eyeIndex"
+              class="eye-preset-item"
+              :class="{ selected: eyeIndex === autoComposePanelState.selectedEye }"
+              @click="autoComposePanelState.selectedEye = eyeIndex"
+            >
+              <svg
+                v-if="autoComposeEyeThumbs[eyeIndex]"
+                width="150"
+                height="50"
+                class="eye-thumbnail"
+                xmlns="http://www.w3.org/2000/svg"
+                version="1.1"
+              >
+                <polyline
+                  :points="autoComposeEyeThumbs[eyeIndex].points"
+                  fill="none"
+                  stroke="rgb(0 50 0)"
+                  stroke-width="1"
+                />
+                <circle
+                  v-for="(anchor, anchorIndex) in autoComposeEyeThumbs[eyeIndex].anchors"
+                  :key="anchorIndex"
+                  :cx="anchor.x"
+                  :cy="anchor.y"
+                  r="3"
+                  fill="rgba(180, 20, 0, 0.1)"
+                  stroke="rgba(180, 20, 0, 0.6)"
+                  stroke-width="1"
+                />
+              </svg>
+              <div>{{ eye.名称 }}</div>
+            </div>
+            <div class="panel-toolbar">
+              <button type="button" @click="autoComposeEyeAdd">{{ t('tool.eyePresetAdd') }}</button>
+              <button
+                type="button"
+                :disabled="autoComposeEyes.length <= 1"
+                @click="autoComposeEyeDelete"
+              >
+                {{ t('tool.eyePresetDelete') }}
+              </button>
+            </div>
+          </div>
+          <div v-if="autoComposeSelectedEye" class="arrange-detail">
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.name') }}</span>
+              <input
+                type="text"
+                :value="autoComposeSelectedEye.名称"
+                @input="setField(autoComposeSelectedEye, '名称', readFieldInput($event, 'text'))"
+              />
+              <span class="form-label">{{ t('tool.comment') }}</span>
+              <input
+                type="text"
+                class="wide-input"
+                :value="autoComposeSelectedEye.注释"
+                @input="setField(autoComposeSelectedEye, '注释', readFieldInput($event, 'text'))"
+              />
+            </div>
+            <div
+              v-for="(segment, segmentIndex) in autoComposeSelectedSegments"
+              :key="segmentIndex"
+              class="eye-segment-card"
+            >
+              <div class="form-row">
+                <b>#{{ segmentIndex + 1 }}</b>
+                <button
+                  type="button"
+                  :disabled="autoComposeSelectedSegments.length <= 1"
+                  @click="autoComposeSegmentDelete(segmentIndex)"
+                >
+                  {{ t('tool.delete') }}
+                </button>
+              </div>
+              <div class="form-row">
+                <span class="form-label">{{ t('tool.eyeStart') }}</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  :value="segment['开始']"
+                  @input="setField(segment, '开始', readFieldInput($event, 'number'))"
+                />
+                <span class="form-label">{{ t('tool.eyePeakAt') }}</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  :value="segment['峰的时间']"
+                  @input="setField(segment, '峰的时间', readFieldInput($event, 'number'))"
+                />
+                <span class="form-label">{{ t('tool.eyeEnd') }}</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  :value="segment['结束']"
+                  @input="setField(segment, '结束', readFieldInput($event, 'number'))"
+                />
+                <span class="form-label">{{ t('tool.eyePeak') }}</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  :value="segment['峰值']"
+                  @input="setField(segment, '峰值', readFieldInput($event, 'number'))"
+                />
+              </div>
+              <div class="form-row">
+                <span class="form-label">{{ t('tool.eyeLeftSharp') }}</span>
+                <input
+                  type="number"
+                  step="0.05"
+                  :value="segment['左尖锐']"
+                  @input="setField(segment, '左尖锐', readFieldInput($event, 'number'))"
+                />
+                <span class="form-label">{{ t('tool.eyeRightSharp') }}</span>
+                <input
+                  type="number"
+                  step="0.05"
+                  :value="segment['右尖锐']"
+                  @input="setField(segment, '右尖锐', readFieldInput($event, 'number'))"
+                />
+                <span class="form-label">{{ t('tool.eyeStartBase') }}</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  :value="segment['开始基值']"
+                  @input="setField(segment, '开始基值', readFieldInput($event, 'number'))"
+                />
+                <span class="form-label">{{ t('tool.eyeEndBase') }}</span>
+                <input
+                  type="number"
+                  step="0.01"
+                  :value="segment['结束基值']"
+                  @input="setField(segment, '结束基值', readFieldInput($event, 'number'))"
+                />
+              </div>
+            </div>
+            <button type="button" @click="autoComposeSegmentAdd">{{ t('tool.eyeSegmentAdd') }}</button>
+          </div>
+        </div>
+        <div
+          v-else-if="autoComposePanelState && autoComposePanelState.tab === 'potentials'"
+          class="timbre-layout"
+        >
+          <div class="arrange-list eye-preset-list">
+            <div
+              v-for="(curve, curveIndex) in autoComposePotentials"
+              :key="curveIndex"
+              class="eye-preset-item"
+              :class="{ selected: curveIndex === autoComposePanelState.selectedPotential }"
+              @click="autoComposePanelState.selectedPotential = curveIndex"
+            >
+              #{{ curveIndex + 1 }}
+            </div>
+            <div class="panel-toolbar">
+              <button type="button" @click="autoComposePotentialAdd">{{ t('tool.potentialAdd') }}</button>
+              <button
+                type="button"
+                :disabled="autoComposePotentials.length <= 1"
+                @click="autoComposePotentialDelete"
+              >
+                {{ t('tool.potentialDelete') }}
+              </button>
+            </div>
+          </div>
+          <div v-if="autoComposeSelectedPotential" class="arrange-detail">
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.curveStartX') }}</span>
+              <input
+                type="number"
+                step="0.01"
+                :value="autoComposeSelectedPotential['m开始x']"
+                @input="setField(autoComposeSelectedPotential, 'm开始x', readFieldInput($event, 'number'))"
+              />
+              <span class="form-label">{{ t('tool.curvePeakX') }}</span>
+              <input
+                type="number"
+                step="0.01"
+                :value="autoComposeSelectedPotential['m峰的x']"
+                @input="setField(autoComposeSelectedPotential, 'm峰的x', readFieldInput($event, 'number'))"
+              />
+              <span class="form-label">{{ t('tool.curveEndX') }}</span>
+              <input
+                type="number"
+                step="0.01"
+                :value="autoComposeSelectedPotential['m结束x']"
+                @input="setField(autoComposeSelectedPotential, 'm结束x', readFieldInput($event, 'number'))"
+              />
+              <span class="form-label">{{ t('tool.eyePeak') }}</span>
+              <input
+                type="number"
+                step="0.01"
+                :value="autoComposeSelectedPotential['m峰值']"
+                @input="setField(autoComposeSelectedPotential, 'm峰值', readFieldInput($event, 'number'))"
+              />
+            </div>
+            <div class="form-row">
+              <span class="form-label">{{ t('tool.eyeLeftSharp') }}</span>
+              <input
+                type="number"
+                step="0.05"
+                :value="autoComposeSelectedPotential['m左尖锐']"
+                @input="setField(autoComposeSelectedPotential, 'm左尖锐', readFieldInput($event, 'number'))"
+              />
+              <span class="form-label">{{ t('tool.eyeRightSharp') }}</span>
+              <input
+                type="number"
+                step="0.05"
+                :value="autoComposeSelectedPotential['m右尖锐']"
+                @input="setField(autoComposeSelectedPotential, 'm右尖锐', readFieldInput($event, 'number'))"
+              />
+              <label>
+                <input
+                  type="checkbox"
+                  :checked="autoComposeSelectedPotential['m增加'] !== false"
+                  @change="setField(autoComposeSelectedPotential, 'm增加', readFieldInput($event, 'bool'))"
+                />
+                {{ t('tool.eyeIncrease') }}
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="markerEditor"
+      ref="markerEditorPanelRef"
+      class="marker-editor"
+      :style="markerEditorStyle"
+    >
+      <div class="marker-icon-picker">
+        <img
+          v-for="icon in MARKER_ICON_OPTIONS"
+          :key="icon.name"
+          :src="icon.src"
+          :alt="icon.name"
+          width="20"
+          height="20"
+          draggable="false"
+          :class="{ selected: markerEditorMarker?.icon === icon.name }"
+          :style="{ filter: `hue-rotate(${(markerEditorMarker?.hue ?? 0) * 180}deg)` }"
+          @click="setMarkerIcon(icon.name)"
+        />
+      </div>
+      <input
+        v-model="markerEditorContent"
+        class="marker-content-input"
+        type="text"
+        @focus="onMarkerContentFocus"
+      />
+      <br /><span class="marker-editor-gap"></span><br />
+      <div class="marker-slider-row">
+        <span class="marker-slider-label">{{ t('editor.markerOpacity') }}</span>
+        <input
+          type="range"
+          min="0.25"
+          max="1"
+          step="0.01"
+          :value="markerEditorMarker?.opacity ?? 1"
+          @input="onMarkerOpacityInput"
+        />
+      </div>
+      <br /><span class="marker-editor-gap"></span><br />
+      <div class="marker-slider-row">
+        <span class="marker-slider-label">{{ t('editor.markerHue') }}</span>
+        <input
+          type="range"
+          min="-1"
+          max="1"
+          step="0.01"
+          :value="markerEditorMarker?.hue ?? 0"
+          @input="onMarkerHueInput"
+        />
+      </div>
+    </div>
+
+    <iframe
+      v-if="iframePanel === 'help'"
+      class="legacy-panel-iframe"
+      src="/_506.htm"
+      title="help"
+    ></iframe>
+    <iframe
+      v-else-if="iframePanel === 'api'"
+      class="legacy-panel-iframe"
+      src="/api.htm"
+      title="API"
+    ></iframe>
+
     <div v-if="panel" class="welcome-overlay message-overlay">
       <img class="welcome-bg" src="/_12/_13_5.jpg" alt="" />
       <div class="welcome-center">
@@ -3204,6 +6765,438 @@ onMounted(() => {
   width: 100%;
   box-sizing: border-box;
   padding-bottom: 150px;
+}
+
+.tool-editor-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 15000;
+  overflow: auto;
+  background: transparent;
+}
+
+.tool-editor-bg {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  object-fit: cover;
+}
+
+.tool-editor-back {
+  text-align: right;
+  width: 100%;
+}
+
+.tool-editor-back-btn {
+  display: inline-block;
+  position: fixed;
+  right: 24px;
+  top: 0;
+  cursor: pointer;
+  text-align: center;
+  line-height: 1.2;
+}
+
+.tool-editor-back-btn img {
+  display: block;
+  width: 32px;
+  height: 32px;
+  margin: 0 auto;
+}
+
+.tool-editor-title {
+  font-size: xx-large;
+  text-align: center;
+  margin-top: 4px;
+  margin-bottom: 10px;
+}
+
+.tool-editor-title.dictionary-title {
+  margin-top: 30px;
+  margin-bottom: 0;
+}
+
+.tool-editor-content {
+  padding: 0 24px 40px;
+  box-sizing: border-box;
+}
+
+.panel-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.arrange-layout,
+.timbre-layout {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+}
+
+.arrange-list {
+  width: 210px;
+  min-height: 240px;
+  max-height: 70vh;
+  overflow: auto;
+  border: 1px solid rgb(0 0 0 / 0.25);
+  background: rgb(255 255 255 / 0.35);
+  flex-shrink: 0;
+}
+
+.arrange-list-item {
+  padding: 4px 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.arrange-list-item.selected {
+  background: rgb(70 140 255 / 0.35);
+  font-weight: bold;
+}
+
+.arrange-detail {
+  flex: 1;
+  min-width: 0;
+  background: rgb(255 255 255 / 0.35);
+  border: 1px solid rgb(0 0 0 / 0.2);
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+.form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.form-label {
+  min-width: 70px;
+  text-align: right;
+  display: inline-block;
+}
+
+.wide-input {
+  width: 420px;
+  max-width: 100%;
+}
+
+.tiny-input {
+  width: 70px;
+}
+
+.slot-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 8px;
+}
+
+.legacy-table {
+  border-collapse: collapse;
+  width: 100%;
+  background: rgb(255 255 255 / 0.3);
+}
+
+.legacy-table th,
+.legacy-table td {
+  border: 1px solid rgb(0 0 0 / 0.2);
+  padding: 3px 6px;
+  text-align: center;
+}
+
+.legacy-table input[type='number'],
+.legacy-table input[type='text'] {
+  width: 72px;
+}
+
+.file-label {
+  display: inline-block;
+  padding: 2px 10px;
+  border: 1px solid rgb(0 0 0 / 0.35);
+  border-radius: 3px;
+  background: rgb(255 255 255 / 0.55);
+  cursor: pointer;
+}
+
+.timbre-list {
+  width: 260px;
+}
+
+.dictionary-languages {
+  display: flex;
+  gap: 10px;
+  justify-content: flex-end;
+  align-items: center;
+  margin: 0 0 12px;
+  padding-right: 20px;
+}
+
+.dictionary-help p {
+  text-indent: 2em;
+  margin: 6px 0;
+}
+
+.audio-preview audio {
+  width: 100%;
+  max-width: 640px;
+}
+
+.auto-compose-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  padding: 5px 0;
+  min-height: 80px;
+  box-sizing: border-box;
+}
+
+.auto-compose-row-btn {
+  display: inline-block;
+  width: 70px;
+  text-align: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.auto-compose-row-btn img {
+  width: 32px;
+  height: 32px;
+}
+
+.beat-config-span {
+  display: inline-block;
+  background-color: rgb(255 150 150 / 0.1);
+  vertical-align: top;
+}
+
+.beat-tokens-line {
+  line-height: 1.5;
+}
+
+.beat-syllable,
+.beat-separator {
+  white-space: pre;
+}
+
+.beat-caption {
+  display: inline-block;
+  text-align: center;
+  width: 100%;
+}
+
+.eye-curve-col {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 4px;
+  vertical-align: top;
+}
+
+.eye-curve-label-block {
+  display: inline-block;
+  text-align: center;
+  vertical-align: top;
+}
+
+.eye-icon {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+
+.eye-dropdown {
+  display: inline-block;
+  position: relative;
+  vertical-align: top;
+}
+
+.eye-dropdown-trigger {
+  display: inline-block;
+  cursor: pointer;
+  text-align: center;
+}
+
+.eye-thumb-wrap {
+  display: inline-flex;
+  align-items: flex-start;
+}
+
+.eye-thumbnail {
+  display: block;
+  width: 150px;
+  height: 50px;
+  background-color: rgb(0 0 255 / 0.03);
+}
+
+.eye-dropdown-arrow {
+  width: 15px;
+  height: 18px;
+  margin-top: 16px;
+}
+
+.eye-dropdown-name {
+  display: block;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.eye-dropdown-list {
+  position: absolute;
+  z-index: 200;
+  left: 15px;
+  top: 0;
+  background: rgb(230 230 230 / 0.95);
+  border: 1px solid gray;
+  max-height: 420px;
+  overflow: auto;
+  white-space: nowrap;
+}
+
+.eye-dropdown-item {
+  padding: 4px 8px;
+  cursor: pointer;
+  border: 1px outset;
+  text-align: center;
+}
+
+.eye-dropdown-item:hover {
+  background: rgb(200 250 200);
+}
+
+.eye-dropdown-item.selected {
+  background: rgb(200 200 255);
+}
+
+.auto-compose-detail-link {
+  cursor: pointer;
+}
+
+.tech-timbre-select {
+  max-width: 88px;
+  font-size: 12px;
+}
+
+.auto-compose-panel .panel-toolbar button.active {
+  font-weight: bold;
+  background: rgb(200 200 255 / 0.6);
+}
+
+.auto-compose-hint {
+  margin: 4px 0 10px;
+}
+
+.eye-preset-list {
+  width: 190px;
+}
+
+.eye-preset-item {
+  padding: 6px;
+  cursor: pointer;
+  text-align: center;
+  border-bottom: 1px solid rgb(0 0 0 / 0.1);
+}
+
+.eye-preset-item.selected {
+  background: rgb(70 140 255 / 0.35);
+}
+
+.eye-segment-card {
+  border: 1px solid rgb(0 0 0 / 0.2);
+  padding: 8px;
+  margin-bottom: 8px;
+  background: rgb(255 255 255 / 0.25);
+}
+
+.marker-editor {
+  position: absolute;
+  z-index: 30000;
+  border-style: outset;
+  border-width: 2px;
+  padding: 17px;
+  background-color: rgba(235, 235, 235, 0.83);
+  white-space: nowrap;
+}
+
+.marker-icon-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: 50px;
+  height: 20px;
+  margin-bottom: 5px;
+}
+
+.marker-icon-picker img {
+  width: 20px;
+  height: 20px;
+  cursor: pointer;
+  box-sizing: border-box;
+}
+
+.marker-icon-picker img.selected {
+  outline: 2px solid rgb(30, 100, 220);
+  outline-offset: 1px;
+}
+
+.marker-content-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.marker-editor-gap {
+  display: inline-block;
+  height: 8px;
+}
+
+.marker-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.marker-slider-label {
+  display: inline-block;
+  width: 80px;
+  text-align: right;
+}
+
+.marker-slider-row input[type='range'] {
+  width: 200px;
+}
+
+.marker-toolbar-spacer {
+  display: inline-block;
+  width: 80px;
+  height: 5px;
+}
+
+.score-head.marker-delete-hover {
+  background-color: rgb(255 100 100 / 0.2);
+}
+
+.legacy-panel-iframe {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  z-index: 15000;
+  background: transparent;
+}
+
+.tool-item.disabled {
+  opacity: 0.3;
+  pointer-events: none;
 }
 
 .background-dim {
@@ -3749,7 +7742,7 @@ onMounted(() => {
   padding: 4px 8px;
   width: 100%;
   box-sizing: border-box;
-  overflow-x: auto;
+  overflow: hidden;
   white-space: nowrap;
 }
 
@@ -3775,8 +7768,8 @@ onMounted(() => {
   display: inline-block;
   vertical-align: top;
   text-align: center;
-  font-size: 16px;
-  margin-right: 4px;
+  font-size: 13.3333px;
+  margin-right: 2px;
 }
 
 .technique-drag {
@@ -3799,15 +7792,15 @@ onMounted(() => {
 .sub-instrument {
   display: inline-block;
   vertical-align: top;
-  width: 250px;
+  width: 140px;
   text-align: center;
-  padding-top: 14px;
+  padding-top: 8px;
   white-space: nowrap;
 }
 
 .sub-instrument-title {
   display: block;
-  font-size: 15px;
+  font-size: 13px;
   line-height: 1.2;
 }
 
@@ -3820,7 +7813,7 @@ onMounted(() => {
 }
 
 .sub-instrument-select {
-  width: 180px;
+  width: 100px;
 }
 
 .sub-instrument-audition,

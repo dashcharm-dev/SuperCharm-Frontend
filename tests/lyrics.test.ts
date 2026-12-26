@@ -73,7 +73,14 @@ function loadData(): PhonemizerData {
   const englishEntries = readGzipJson<Array<[string, import('../src/core/types').EnglishWordSyllable[]]>>(
     'english-word-map.json.gz',
   );
-  data.englishWords = new Map(englishEntries);
+  const englishExtraEntries = readGzipJson<Array<[string, import('../src/core/types').EnglishWordSyllable[]]>>(
+    'english-word-map-extra.json.gz',
+  );
+  const englishWords = new Map(englishExtraEntries);
+  for (const entry of englishEntries) englishWords.set(entry[0], entry[1]);
+  data.englishWords = englishWords;
+  const cantoneseEntries = readGzipJson<Array<[string, string]>>('cantonese-word-map.json.gz');
+  data.cantoneseWords = new Map(cantoneseEntries);
   return data;
 }
 
@@ -233,6 +240,35 @@ describe('lyric input parsing', () => {
     expect(row['语种']).toBe('japanese');
   });
 
+  it('fills English words missing from the legacy short map with complete pronunciation', () => {
+    const row = createBlankRow('english', true, 0);
+    applyLyricToRow(row, 'this is a test', 'english', data);
+    const notes = row['音符'] as Array<Record<string, unknown>>;
+    expect(notes).toHaveLength(4);
+    const syllables = notes.map((note) => note['音节发音'] as Record<string, unknown>);
+    expect(syllables.map((syllable) => syllable['音符显示'])).toEqual([
+      'this',
+      'is',
+      'a',
+      'test',
+    ]);
+    expect(syllables[0]['左核心辅音']).toBe('ð');
+    expect(syllables[0]['核心元音']).toBe('i');
+    expect(syllables[0]['右附属辅音']).toBe('s');
+    expect(syllables[3]['左核心辅音']).toBe('tʰ');
+    expect(syllables[3]['核心元音']).toBe('ɛ');
+    expect(syllables[3]['右附属辅音']).toBe('stʰ');
+    for (const syllable of syllables) {
+      expect(syllable['发音详细参数']).toBeTruthy();
+    }
+    const plan = interpretProject({ 声乐曲: [row] }, data);
+    for (let index = 0; index < 4; index += 1) {
+      expect(plan.requests[0]?.baked_stages[`n${index}`]?.core.length).toBeGreaterThan(0);
+    }
+    const rowView = buildRowViews({ 声乐曲: [row] }).rows[0];
+    expect(rowView.summary).toBe('this is a test');
+  });
+
   it('matches the original English syllable fields from the genuine fixture', () => {
     const fixture = JSON.parse(
       zlib
@@ -268,6 +304,8 @@ describe('lyric input parsing', () => {
         expect(actual[key], `note ${index} ${key}`).toEqual(expected[key]);
       }
     }
+    const rowView = buildRowViews({ 声乐曲: [row] }).rows[0];
+    expect(rowView.summary).toBe('Would you, just give it a chance');
   });
 
   it('regenerates the original detailed pronunciation parameters from a stripped fixture', () => {

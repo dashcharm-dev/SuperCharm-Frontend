@@ -40,6 +40,8 @@ export async function loadPhonemizerData(base = '/data'): Promise<PhonemizerData
         pinyinPhrases,
         chineseSimplified,
         englishWordEntries,
+        englishExtraWordEntries,
+        cantoneseWordEntries,
       ] = await Promise.all([
         fetchMaybeGzipJson(`${base}/mandarin-lexicon.json.gz`),
         fetch(`${base}/mandarin-stage-templates.json`),
@@ -47,6 +49,8 @@ export async function loadPhonemizerData(base = '/data'): Promise<PhonemizerData
         fetchMaybeGzipJson(`${base}/pinyin-phrases.json.gz`),
         fetchMaybeGzipJson(`${base}/chinese-simplified.json.gz`),
         fetchMaybeGzipJson(`${base}/english-word-map.json.gz`),
+        fetchMaybeGzipJson(`${base}/english-word-map-extra.json.gz`),
+        fetchMaybeGzipJson(`${base}/cantonese-word-map.json.gz`),
       ]);
       if (!templatesResponse.ok) {
         throw new Error(`failed to load stage templates: HTTP ${templatesResponse.status}`);
@@ -65,10 +69,29 @@ export async function loadPhonemizerData(base = '/data'): Promise<PhonemizerData
         pinyinPhrases: (pinyinPhrases as PinyinResources['pinyinPhrases']) ?? {},
         chineseSimplified: (chineseSimplified as PinyinResources['chineseSimplified']) ?? {},
       };
-      if (Array.isArray(englishWordEntries)) {
-        data.englishWords = new Map(
-          englishWordEntries as Array<[string, EnglishWordSyllable[]]>,
-        );
+      if (Array.isArray(englishWordEntries) || Array.isArray(englishExtraWordEntries)) {
+        const englishWords = new Map<string, EnglishWordSyllable[]>();
+        for (const source of [englishWordEntries, englishExtraWordEntries]) {
+          if (!Array.isArray(source)) continue;
+          for (const entry of source as Array<[string, EnglishWordSyllable[]]>) {
+            if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !Array.isArray(entry[1])) {
+              continue;
+            }
+            if (!englishWords.has(entry[0])) englishWords.set(entry[0], entry[1]);
+          }
+        }
+        data.englishWords = englishWords;
+      }
+      if (Array.isArray(cantoneseWordEntries)) {
+        const cantoneseWords = new Map<string, string>();
+        for (const entry of cantoneseWordEntries as Array<[string, string]>) {
+          if (!Array.isArray(entry)) continue;
+          const word = entry[0];
+          const jyutping = entry[1];
+          if (typeof word !== 'string' || typeof jyutping !== 'string') continue;
+          if (!cantoneseWords.has(word)) cantoneseWords.set(word, jyutping);
+        }
+        data.cantoneseWords = cantoneseWords;
       }
       return data;
     })().catch((error) => {

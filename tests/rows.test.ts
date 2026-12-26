@@ -10,6 +10,7 @@ import {
   pitchToStaffYFloat,
   pitchToViewY,
   viewYToPitch,
+  viewYToPitchExact,
 } from '../src/core/rows';
 import { parseDscText } from '../src/core/dsc';
 import sampleProject from './fixtures/sample-project.json';
@@ -73,6 +74,43 @@ describe('rows view model', () => {
     const row = buildRowViews(project).rows[0];
     expect(row.summary).toBe('XX，。');
     expect(row.notes.map((note) => note.display)).toEqual(['X', 'X', '，', '。']);
+  });
+
+  it('parses original row markers and inverts continuous staff coordinates', () => {
+    const project = parseDscText(
+      JSON.stringify({
+        声乐曲: [
+          {
+            每分钟拍数: 120,
+            标记: [
+              {
+                时间: 1.25,
+                音高: 60.5,
+                图标: '旗子',
+                不透明: 0.75,
+                色相: -0.5,
+                内容: '高潮',
+              },
+            ],
+            音符: [],
+          },
+        ],
+      }),
+    );
+    const row = buildRowViews(project).rows[0];
+    expect(row.markers).toEqual([
+      {
+        rawIndex: 0,
+        time: 1.25,
+        pitch: 60.5,
+        icon: '旗子',
+        opacity: 0.75,
+        hue: -0.5,
+        content: '高潮',
+      },
+    ]);
+    const y = pitchToViewY(60.5, STAFF_SCROLL_ROW_DEFAULT);
+    expect(viewYToPitchExact(y, STAFF_SCROLL_ROW_DEFAULT)).toBeCloseTo(60.5, 9);
   });
 
   it('advances karaoke progress across notes', () => {

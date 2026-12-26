@@ -79,6 +79,7 @@ export interface PhonemizerData {
   stageTemplates?: Record<string, StageTemplate>;
   pinyin?: PinyinResources;
   englishWords?: Map<string, EnglishWordSyllable[]>;
+  cantoneseWords?: Map<string, string>;
 }
 
 export interface TimbreValuePoint {

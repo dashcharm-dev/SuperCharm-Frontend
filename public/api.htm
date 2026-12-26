@@ -1,0 +1,43 @@
+<html>
+<head>
+    <script src="languages.js"></script>
+</head>
+<body onload="TranslateAll();" style="background-image: url(_8.jpg); background-size: 100% 100%; " onkeyup="if(event.key=='Escape'){ if(parent) parent.closeApiPanel();}">
+    <div style="text-align: right; width: 100%;">
+        <label id="backToEditorBtn" style="display: inline-block; cursor: pointer; text-align: center; position: fixed; top: 0px;" onclick="if(parent) parent.closeApiPanel();">
+            <img src="_735.png" title="L(返回到歌曲编辑器（Esc）)" style="width:32px;height:32px;" /><br />
+            <span>L(返回)</span>
+        </label>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+    </div><br />
+    <div style="text-align:center;font-size:xx-large">API</div>
+    <span onclick="window.open('api_example.htm','_blank')" style="cursor: pointer; color: blue; text-decoration: underline;">API example</span><br />
+    <br />
+    <div>Internal network penetrate: </div>
+    <div style="border-width:1px;border-style:inset;display:inline-block;">
+        <span>State: </span>
+        <span id="spanElId85"></span><br />
+        <span>Keep alive recevied from asp server: </span>
+        <span id="spanElId116">0</span><br />
+        <span>Keep alive sent to asp server: </span>
+        <span id="spanElId162">0</span><br />
+    </div>
+    <br /><br />
+    <div>Log: </div>
+    <pre id="elId196" style="border-width: 1px; border-style: inset; display: inline-block;"></pre>
+    <script>
+        function onKeepAliveToAway() {
+            spanElId116.innerHTML = Number(spanElId116.innerHTML) + 1;
+        }
+        function onKeepAliveFromAway() {
+            spanElId162.innerHTML = Number(spanElId162.innerHTML) + 1;
+        }
+        function onAwayDisconnected() {
+            spanElId85.innerHTML = "off";
+        }
+        function onAwayConnected() {
+            spanElId85.innerHTML = "on";
+        }
+        onAwayDisconnected();
+    </script>
+</body>
+</html>

@@ -4,7 +4,7 @@ import { DEFAULT_BEAT_CONFIG } from './defaultBeatConfig';
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Raw = Record<string, any>;
 
-interface EyeSegmentConfig {
+export interface EyeSegmentConfig {
   start: number;
   peakAt: number;
   end: number;
@@ -15,7 +15,7 @@ interface EyeSegmentConfig {
   endBase: number;
 }
 
-interface EyeAuxConfig {
+export interface EyeAuxConfig {
   start: number;
   peakAt: number;
   end: number;
@@ -25,14 +25,14 @@ interface EyeAuxConfig {
   increase: boolean;
 }
 
-interface EyeConfig {
+export interface EyeConfig {
   name: string;
   comment: string;
   segments: EyeSegmentConfig[];
   aux: EyeAuxConfig[];
 }
 
-interface PotentialCurveConfig {
+export interface PotentialCurveConfig {
   start: number;
   peakAt: number;
   end: number;
@@ -264,6 +264,14 @@ function normalizeSpacing(values: number[], minGap = 0.03) {
     const next = values[i + 1] - minGap;
     if (values[i] > next) values[i] = next;
   }
+}
+
+export function getEyePresets(project: Raw): EyeConfig[] {
+  return cloneJson(parseEyes(project));
+}
+
+export function getPotentialPresets(project: Raw): PotentialCurveConfig[] {
+  return cloneJson(parsePotentials(project));
 }
 
 function parseEyes(project: Raw): EyeConfig[] {

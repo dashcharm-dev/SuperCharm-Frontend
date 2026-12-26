@@ -72,3 +72,86 @@ describe('dsc standard-request conversion', () => {
     expect(parsed['歌曲名称']).toBe('x');
   });
 });
+
+it('extends a tied syllable across following tie notes and keeps their pitch track', () => {
+  const syllable = (display: string, nucleus: string, toContinue: boolean) => ({
+    休止符: false,
+    音符显示: display,
+    核心元音: nucleus,
+    发音详细参数: {
+      核心发音小段数组: [
+        {
+          类型: '普通声带音',
+          开始音标: nucleus,
+          结束音标: nucleus,
+          持续时间: 1000,
+          继续: true,
+          待续: toContinue,
+        },
+      ],
+      后面的音节过度发音小段: null,
+    },
+  });
+  const project = {
+    声乐曲: [
+      {
+        每分钟拍数: 120,
+        音符: [
+          {
+            音高: 60,
+            时长: 1,
+            连音: false,
+            左侧过度时长: 0,
+            右侧过度时长: 0.05,
+            音节发音: syllable('一', 'i', false),
+          },
+          {
+            音高: 64,
+            时长: 0.5,
+            连音: true,
+            左侧过度时长: 0.05,
+            右侧过度时长: 0,
+            音节发音: { 休止符: false, 音符显示: '', 原文: '' },
+          },
+          {
+            音高: 62,
+            时长: 0.5,
+            连音: false,
+            左侧过度时长: 0,
+            右侧过度时长: 0,
+            音节发音: syllable('二', 'a', false),
+          },
+        ],
+      },
+    ],
+  };
+  const request = interpretProject(project, loadData()).requests[0];
+  expect(request.notes.map((note) => note.id)).toEqual(['n0', 'n2']);
+  expect(request.notes[0].start_seconds).toBe(0);
+  expect(request.notes[0].end_seconds).toBeCloseTo(0.75, 12);
+  expect(request.notes[1].start_seconds).toBeCloseTo(0.75, 12);
+  expect(request.notes[1].end_seconds).toBeCloseTo(1, 12);
+  expect(request.pitch_notes).toEqual([
+    {
+      midi: 60,
+      start_seconds: 0,
+      end_seconds: 0.5,
+      transition_left_seconds: 0,
+      transition_right_seconds: 0.025,
+    },
+    {
+      midi: 64,
+      start_seconds: 0.5,
+      end_seconds: 0.75,
+      transition_left_seconds: 0.025,
+      transition_right_seconds: 0,
+    },
+    {
+      midi: 62,
+      start_seconds: 0.75,
+      end_seconds: 1,
+      transition_left_seconds: 0,
+      transition_right_seconds: 0,
+    },
+  ]);
+});

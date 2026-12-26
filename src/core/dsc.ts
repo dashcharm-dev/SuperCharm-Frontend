@@ -11,6 +11,7 @@ import type {
   StageTemplate,
   StageTemplateStage,
   SynthesisNote,
+  SynthesisPitchNote,
   SynthesisPlan,
   SynthesisRequest,
   TechniqueEvent,
@@ -401,6 +402,8 @@ function fallbackCoreStage(nucleus: string): BakedStageSegment {
 
 interface RowNotesResult {
   notes: SynthesisNote[];
+  pitchNotes: SynthesisPitchNote[];
+  hasTies: boolean;
   following: Record<string, FollowingTransition>;
   coreContinuations: Record<string, CoreContinuation>;
   bakedStages: Record<string, { core: BakedStageSegment[] }>;
@@ -415,13 +418,15 @@ function rowNotes(
   frontendData: PhonemizerData,
 ): RowNotesResult {
   const notesOut: SynthesisNote[] = [];
+  const pitchNotes: SynthesisPitchNote[] = [];
+  let hasTies = false;
   const following: Record<string, FollowingTransition> = {};
   const coreContinuations: Record<string, CoreContinuation> = {};
   const bakedStages: Record<string, { core: BakedStageSegment[] }> = {};
   const phonemeSpecs: Record<string, PhonemeSpec[]> = {};
   const notes = row['音符'];
   if (!Array.isArray(notes)) {
-    return { notes: notesOut, following, coreContinuations, bakedStages, phonemeSpecs };
+    return { notes: notesOut, pitchNotes, hasTies, following, coreContinuations, bakedStages, phonemeSpecs };
   }
   const putClear = row['当前音节开始的清擦音放在前面的音节'] !== false;
   let cursor = 0;
@@ -432,6 +437,24 @@ function rowNotes(
     const durationSeconds = durationBeats * beatSeconds;
     const startSeconds = rowStartSeconds + cursor;
     cursor += durationSeconds;
+    if (truthy(note['连音'])) {
+      hasTies = true;
+      const previous = notesOut[notesOut.length - 1];
+      if (previous && durationSeconds > 0) {
+        const tiedEnd = startSeconds + durationSeconds;
+        const tiedRight = Math.max(0, num(note['右侧过度时长'])) * beatSeconds;
+        previous.end_seconds = Math.max(previous.end_seconds, tiedEnd);
+        previous.transition_right_seconds = tiedRight;
+        pitchNotes.push({
+          midi: num(note['音高'], 60.0),
+          start_seconds: startSeconds,
+          end_seconds: tiedEnd,
+          transition_left_seconds: Math.max(0, num(note['左侧过度时长'])) * beatSeconds,
+          transition_right_seconds: tiedRight,
+        });
+      }
+      continue;
+    }
     const rawSyllable = note['音节发音'];
     const syllable: Dict = isDict(rawSyllable) ? rawSyllable : {};
     const isRest = truthy(syllable['休止符']) || truthy(note['休止符']);
@@ -456,6 +479,13 @@ function rowNotes(
     const earlyEndSeconds = Math.max(0, num(note['右侧吐字提前结束'])) * beatSeconds;
     if (earlyEndSeconds > 0) parsedNote.early_end_seconds = earlyEndSeconds;
     notesOut.push(parsedNote);
+    pitchNotes.push({
+      midi: parsedNote.midi,
+      start_seconds: parsedNote.start_seconds,
+      end_seconds: parsedNote.end_seconds,
+      transition_left_seconds: parsedNote.transition_left_seconds,
+      transition_right_seconds: parsedNote.transition_right_seconds,
+    });
     const fields = {
       onset: textOrEmpty(syllable['左核心辅音']),
       nucleus: textOrEmpty(syllable['核心元音']),
@@ -511,7 +541,7 @@ function rowNotes(
       }
     }
   }
-  return { notes: notesOut, following, coreContinuations, bakedStages, phonemeSpecs };
+  return { notes: notesOut, pitchNotes, hasTies, following, coreContinuations, bakedStages, phonemeSpecs };
 }
 
 function rowTechniques(
@@ -709,6 +739,7 @@ export function interpretProject(
       sample_rate: SAMPLE_RATE,
       total_seconds: info.rowSamples / SAMPLE_RATE,
       notes: notesSorted,
+      ...(rowResult.hasTies ? { pitch_notes: rowResult.pitchNotes } : {}),
       voice,
       timbre,
       timbre_filter: tone !== null ? timbreFilter(tone) : null,

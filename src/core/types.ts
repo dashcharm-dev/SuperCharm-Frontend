@@ -154,6 +154,14 @@ export interface SynthesisNote {
   early_end_seconds?: number;
 }
 
+export interface SynthesisPitchNote {
+  midi: number;
+  start_seconds: number;
+  end_seconds: number;
+  transition_left_seconds: number;
+  transition_right_seconds: number;
+}
+
 export interface TechniqueEvent {
   type: string;
   start: number;
@@ -223,6 +231,7 @@ export interface SynthesisRequest {
   sample_rate: 16000;
   total_seconds: number;
   notes: SynthesisNote[];
+  pitch_notes?: SynthesisPitchNote[];
   voice: VoiceParams;
   timbre: TimbreCurves;
   timbre_filter: TimbreFilterValue;

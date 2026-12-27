@@ -283,6 +283,8 @@ export default {
   'diction.phones': 'Phones',
   'diction.params': 'Transition',
   'diction.zoom': 'Zoom',
+  'theme.dark': 'Switch to dark mode',
+  'theme.light': 'Switch to light mode',
   'toolbar.singer': 'Engine / Singer',
   'toolbar.background': 'Background',
   'background.local': 'Local',

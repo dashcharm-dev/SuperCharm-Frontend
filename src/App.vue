@@ -10,6 +10,7 @@ import { buildMidiFile } from './core/midiExport';
 import { buildSimplifiedProject } from './core/simpleExport';
 import { buildUfdata } from './core/ufdata';
 import { isBand, isDraftBand } from './core/timbreGrab';
+import ThemeSwitch from './ThemeSwitch.vue';
 import TimbreGrab from './TimbreGrab.vue';
 import { createThicknessData, readThickness } from './core/thickness';
 import { clearTemporary, readTemporary, saveTemporary } from './core/tempProject';
@@ -5431,6 +5432,7 @@ onMounted(() => {
 </script>
 
 <template>
+  <ThemeSwitch />
   <div class="legacy-shell" :class="`locale-${locale}`">
     <img v-if="localBackground" :key="localBackground" :src="localBackground"
       class="local-background" alt="" draggable="false" />
@@ -5940,6 +5942,7 @@ onMounted(() => {
                 v-if="pitchPath"
                 :d="pitchPath"
                 fill="none"
+                class="pitch-curve"
                 stroke="rgb(0 0 0 / 0.55)"
                 stroke-width="1"
               />
@@ -5949,6 +5952,7 @@ onMounted(() => {
                   y1="0"
                   :x2="note.endX"
                   :y2="STAFF_HEIGHT"
+                  class="duration-line"
                   stroke="rgb(0,180,0)"
                   stroke-width="1"
                 />
@@ -6032,6 +6036,7 @@ onMounted(() => {
               </g>
               <line
                 v-if="playheadX !== null"
+                class="playhead"
                 :x1="playheadX"
                 y1="0"
                 :x2="playheadX"
@@ -6673,7 +6678,7 @@ onMounted(() => {
     </div>
 
     <img v-if="avatar" class="tone-avatar" :src="avatar" alt="" :style="{
-      opacity: timbrePanel.opacity, filter: 'brightness(' + (1+timbrePanel.whitening) + ')',
+      opacity: timbrePanel.opacity, filter: 'brightness(' + (1+timbrePanel.whitening) + ') var(--avatar-tone, )',
     }" />
     <DictionEditor v-if="diction" :title="diction.title" :stages="diction.stages" @close="closeDiction" />
     <div v-if="toolPanel" class="tool-editor-overlay" :class="{ 'compose-overlay': toolPanel === 'autocompose', 'compose-sub': composeSubpage }">

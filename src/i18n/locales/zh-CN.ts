@@ -282,6 +282,8 @@ export default {
   'diction.phones': '音标口型',
   'diction.params': '参数变化示意',
   'diction.zoom': '缩放',
+  'theme.dark': '切换到深色模式',
+  'theme.light': '切换到浅色模式',
   'toolbar.singer': '人声引擎 / 声库',
   'toolbar.background': '背景图片',
   'background.local': '本地图片',

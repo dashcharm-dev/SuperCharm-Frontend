@@ -282,6 +282,8 @@ export default {
   'diction.phones': '音標口型',
   'diction.params': '參數變化示意',
   'diction.zoom': '縮放',
+  'theme.dark': '切換至深色模式',
+  'theme.light': '切換至淺色模式',
   'toolbar.singer': '人聲引擎 / 聲庫',
   'toolbar.background': '背景圖片',
   'background.local': '本機圖片',

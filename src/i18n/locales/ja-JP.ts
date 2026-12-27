@@ -282,6 +282,8 @@ export default {
   'diction.phones': '音素',
   'diction.params': 'パラメータ',
   'diction.zoom': '拡大',
+  'theme.dark': 'ダークモードに切り替え',
+  'theme.light': 'ライトモードに切り替え',
   'toolbar.singer': 'エンジン / 音源',
   'toolbar.background': '背景画像',
   'background.local': 'ローカル',

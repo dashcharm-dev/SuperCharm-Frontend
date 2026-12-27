@@ -282,6 +282,8 @@ export default {
   'diction.phones': '발음',
   'diction.params': '전환',
   'diction.zoom': '확대',
+  'theme.dark': '다크 모드로 전환',
+  'theme.light': '라이트 모드로 전환',
   'toolbar.singer': '엔진 / 음원',
   'toolbar.background': '배경 이미지',
   'background.local': '내 이미지',

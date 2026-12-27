@@ -281,7 +281,7 @@ function appendSyllablesForWord(
   word: KuromojiToken,
 ): void {
   const surface = word.surface_form ?? '';
-  let pronunciation = word.pronunciation ?? '';
+  let pronunciation = word.pronunciation || word.reading || '';
   if (!pronunciation) {
     if (isAutoKanaEncoded(surface)) pronunciation = kanaFallback(surface);
     else return;
@@ -327,7 +327,7 @@ export function tokenizeJapaneseText(
         const display = fallback.slice(match.prevIdx, match.sliceEnd + 1);
         out.push({
           display,
-          origin: display,
+          origin: segment.slice(match.prevIdx, match.sliceEnd + 1),
           native: display,
           onset: key.onset,
           nucleus: key.nucleus,

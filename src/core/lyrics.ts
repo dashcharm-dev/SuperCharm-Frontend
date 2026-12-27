@@ -183,7 +183,9 @@ export function createBlankProject(
 }
 
 export function normalizeLyricText(text: string): string {
-  let out = text;
+  let out = text
+    .replace(/[Ａ-Ｚａ-ｚ＇－．\uFF61-\uFF9F]+/g, (run) => run.normalize('NFKC'))
+    .replace(/([A-Za-z])[’‘ʼ](?=[A-Za-z])/g, "$1'");
   out = out.replaceAll('✾', '*');
   out = out.replace(/^⌒+/, '');
   out = out.replace(/\s+/g, ' ');
@@ -464,6 +466,16 @@ function resolveEnglishSyllables(
 ): EnglishWordSyllable[] {
   const direct = lookupEnglishWord(piece, data);
   if (direct) return direct;
+  // Keep the hyphen in the displayed spelling, never in a consonant cluster.
+  if (piece.includes('-')) {
+    return piece.split('-').flatMap((part, index) => {
+      const syllables = resolveEnglishSyllables(part, data);
+      if (!index) return syllables;
+      const [spelling, ...phones] = syllables[0];
+      const first: EnglishWordSyllable = ['-' + spelling, ...phones];
+      return [first, ...syllables.slice(1)];
+    });
+  }
   if (data?.englishWords) {
     for (let split = piece.length - 2; split >= 2; split -= 1) {
       const left = lookupEnglishWord(piece.slice(0, split), data);
@@ -642,45 +654,35 @@ function synthesizeEnglishFallback(word: string): EnglishWordSyllable[] {
 
 function tokenizeEnglish(group: string, data: PhonemizerData | null): LyricToken[] {
   const tokens: LyricToken[] = [];
-  for (const rawPiece of group.split(' ')) {
-    if (!rawPiece) continue;
-    const pieces: string[] = [];
-    if (rawPiece.endsWith(',') || rawPiece.endsWith('.')) {
-      pieces.push(rawPiece.slice(0, -1), rawPiece.slice(-1));
-    } else {
-      pieces.push(rawPiece);
+  for (const piece of group.match(/[A-Za-z]+(?:['-][A-Za-z]+)*|[,.]/g) ?? []) {
+    if (piece === ',' || piece === '.') {
+      tokens.push(makeRestToken(piece));
+      continue;
     }
-    for (const piece of pieces) {
-      if (!piece) continue;
-      if (piece === ',' || piece === '.') {
-        tokens.push(makeRestToken(piece));
-        continue;
+    const syllables = resolveEnglishSyllables(piece, data);
+    let offset = 0;
+    for (let index = 0; index < syllables.length; index += 1) {
+      const entry = syllables[index] as EnglishWordSyllable;
+      const token = blankToken();
+      const spellingLength = entry[0].length;
+      const onset = entry[2] ?? '';
+      let nucleus = entry[3] ?? '';
+      token.native = `${entry[1] ?? ''}${onset}${nucleus}${entry[4] ?? ''}${entry[5] ?? ''}`;
+      if (onset === 'f' && nucleus.startsWith('u')) {
+        nucleus = `ʋ${nucleus.slice(1)}`;
       }
-      const syllables = resolveEnglishSyllables(piece, data);
-      let offset = 0;
-      for (let index = 0; index < syllables.length; index += 1) {
-        const entry = syllables[index] as EnglishWordSyllable;
-        const token = blankToken();
-        const spellingLength = entry[0].length;
-        const onset = entry[2] ?? '';
-        let nucleus = entry[3] ?? '';
-        token.native = `${entry[1] ?? ''}${onset}${nucleus}${entry[4] ?? ''}${entry[5] ?? ''}`;
-        if (onset === 'f' && nucleus.startsWith('u')) {
-          nucleus = `ʋ${nucleus.slice(1)}`;
-        }
-        token.leftAux = convertEnglishPhoneme(entry[1] ?? '');
-        token.onset = convertEnglishPhoneme(onset);
-        token.nucleus = convertEnglishPhoneme(nucleus);
-        token.coda = convertEnglishPhoneme(entry[4] ?? '').replaceAll('l', 'ɫ');
-        token.rightAux = convertEnglishPhoneme(entry[5] ?? '');
-        token.display = piece.substr(offset, spellingLength);
-        offset += spellingLength;
-        token.origin = piece;
-        token.continuation = index;
-        token.wordEnd = index === syllables.length - 1;
-        token.auxDisplay = '';
-        tokens.push(token);
-      }
+      token.leftAux = convertEnglishPhoneme(entry[1] ?? '');
+      token.onset = convertEnglishPhoneme(onset);
+      token.nucleus = convertEnglishPhoneme(nucleus);
+      token.coda = convertEnglishPhoneme(entry[4] ?? '').replaceAll('l', 'ɫ');
+      token.rightAux = convertEnglishPhoneme(entry[5] ?? '');
+      token.display = piece.substr(offset, spellingLength);
+      offset += spellingLength;
+      token.origin = piece;
+      token.continuation = index;
+      token.wordEnd = index === syllables.length - 1;
+      token.auxDisplay = '';
+      tokens.push(token);
     }
   }
   return tokens;

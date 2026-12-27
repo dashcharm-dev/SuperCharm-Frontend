@@ -1,14 +1,22 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue';
 import { locale, localeOptions, setLocale, t } from './i18n';
 import type { Locale, MessageKey } from './i18n';
 import './core/plugins';
+import { audioUrl, decodeGlobalAudio, mixGlobalAudio, normalizeAudio, type GlobalLane } from './core/globalAudio';
 import { requestHealth, requestMidiSynthesis } from './bridge/api';
 import { parseDscText } from './core/dsc';
 import { buildMidiFile } from './core/midiExport';
 import { buildSimplifiedProject } from './core/simpleExport';
 import { buildUfdata } from './core/ufdata';
-import { autoComposeProject, getEyePresets, getPotentialPresets } from './core/autocompose';
+import { isBand, isDraftBand } from './core/timbreGrab';
+import TimbreGrab from './TimbreGrab.vue';
+import { createThicknessData, readThickness } from './core/thickness';
+import HarmonicEditor from './HarmonicEditor.vue';
+import { clearTemporary, readTemporary, saveTemporary } from './core/tempProject';
+import ToneCurves from './ToneCurves.vue';
+import CurvePlot from './CurvePlot.vue';
+import { valueEye, composeDraft, saveComposeDraft, autoComposeProject, getEyePresets, getPotentialPresets } from './core/autocompose';
 import type { EyeAuxConfig, EyeConfig, EyeSegmentConfig } from './core/autocompose';
 import { DEFAULT_BEAT_CONFIG } from './core/defaultBeatConfig';
 import { createDefaultTimbre } from './core/defaultTimbre';
@@ -34,7 +42,8 @@ import {
   viewYToPitchExact,
 } from './core/rows';
 import type { RowMarkerView, RowNoteView, RowTechniqueView, RowView } from './core/rows';
-import { mixInstrumentRow } from './core/midi';
+import { instruments } from './core/instruments';
+import { mixInstrumentRow, parseInstrumentSlots } from './core/midi';
 import { decodeWavPcm16, encodeWavPcm16 } from './core/wav';
 import { applyAmplitudeEnvelope, applyEcho, softLimitSample } from './core/exportChain';
 import { ProjectHistory } from './core/projectHistory';
@@ -56,13 +65,31 @@ interface AutoComposeEyeModel {
   [key: string]: unknown;
 }
 
+const ComposeSteps = defineAsyncComponent(() => import('./ComposeSteps.vue'));
+
+const composeMenu = [
+  ['eyes', 329, 'tool.autoComposeEditEyes'],
+  ['paragraphs', 313, 'tool.paragraphs'],
+  ['potentials', 322, 'tool.autoComposePotential'],
+  ['lengths', 318, 'tool.lengths'],
+  ['mapping', 315, 'tool.mapping'],
+  ['pauses', 327, 'tool.pauses'],
+  ['beats', 336, 'tool.beats'],
+  ['middle', 314, 'tool.middle'],
+  ['ending', 317, 'tool.ending'],
+  ['compose', 335, 'toolbar.autoCompose'],
+] as const;
+
+type ComposeStep = (typeof composeMenu)[number][0];
+
 interface AutoComposePanelState {
   eyes: AutoComposeEyeModel[];
   potentials: Array<Record<string, unknown>>;
   selectedEye: number;
   selectedSegment: number;
   selectedPotential: number;
-  tab: 'eyes' | 'potentials';
+  tab: ComposeStep | null;
+  lines: ReturnType<typeof composeDraft>;
 }
 
 interface BeatToken {
@@ -329,66 +356,6 @@ function markerIconSrc(icon: string): string {
   return MARKER_ICON_OPTIONS.find((item) => item.name === icon)?.src ?? '/_738.png';
 }
 
-function evaluateDomeSegment(
-  x: number,
-  start: number,
-  peakAt: number,
-  end: number,
-  peak: number,
-  leftSharp: number,
-  rightSharp: number,
-  startBase: number,
-  endBase: number,
-): number {
-  let angle: number;
-  let sharp: number;
-  if (x <= peakAt) {
-    angle = Math.abs(peakAt - start) < 1e-12 ? 0 : (-Math.PI / 2) * ((peakAt - x) / (peakAt - start));
-    sharp = leftSharp;
-  } else {
-    angle = Math.abs(end - peakAt) < 1e-12 ? 0 : (Math.PI / 2) * ((x - peakAt) / (end - peakAt));
-    sharp = rightSharp;
-  }
-  const span = end - start;
-  const base = span === 0 ? startBase : startBase + ((endBase - startBase) * (x - start)) / span;
-  const value = Math.pow(Math.max(0, Math.cos(angle)), sharp) * peak + base;
-  return Math.max(0, Math.min(1, value));
-}
-
-function evaluateEyeCurves(segments: EyeSegmentConfig[], aux: EyeAuxConfig[], normX: number): number {
-  let total = 0;
-  for (const segment of segments) {
-    if (normX < segment.start || normX > segment.end) continue;
-    total += evaluateDomeSegment(
-      normX,
-      segment.start,
-      segment.peakAt,
-      segment.end,
-      segment.peak,
-      segment.leftSharp,
-      segment.rightSharp,
-      segment.startBase,
-      segment.endBase,
-    );
-  }
-  for (const item of aux) {
-    if (normX < item.start || normX > item.end) continue;
-    const dome = evaluateDomeSegment(
-      normX,
-      item.start,
-      item.peakAt,
-      item.end,
-      item.peak,
-      item.leftSharp,
-      item.rightSharp,
-      0,
-      0,
-    );
-    total += item.increase ? dome : -dome;
-  }
-  return total;
-}
-
 function buildEyeThumbnail(eye: EyeConfig): EyeThumbnail {
   const width = 150;
   const height = 50;
@@ -399,7 +366,7 @@ function buildEyeThumbnail(eye: EyeConfig): EyeThumbnail {
   const points: string[] = [];
   for (let x = x0; x <= x1; x += 1) {
     const normX = (x - x0) / (x1 - x0);
-    let value = evaluateEyeCurves(eye.segments, eye.aux, normX);
+    let value = valueEye(eye, normX);
     if (value < -0.5) value = -0.5;
     if (value > 1) value = 1;
     const y = y0 + ySpan * (1 - value);
@@ -409,7 +376,7 @@ function buildEyeThumbnail(eye: EyeConfig): EyeThumbnail {
   for (const segment of eye.segments) {
     for (const t of [segment.start, segment.end]) {
       const normX = Math.max(0, Math.min(1, t));
-      let value = evaluateEyeCurves(eye.segments, eye.aux, normX);
+      let value = valueEye(eye, normX);
       if (value < -0.5) value = -0.5;
       if (value > 1) value = 1;
       anchors.push({
@@ -483,8 +450,17 @@ const annotateResizeCursor = computed(() => {
   return 'url("/_503.cur"), e-resize';
 });
 const toolPanel = ref<ToolPanelKind | null>(null);
+const dictionaryText = ref('');
+const dictionaryPreview = computed(() =>
+  getActiveG2PEngine().analyzeLyrics({
+    text: dictionaryText.value,
+    language: dictionaryLanguage.value,
+  }),
+);
 const dictionaryLanguage = ref<'chinese' | 'english' | 'japanese' | 'cantonese'>('chinese');
 const audioPanel = ref<Record<string, unknown>>({});
+const globalPreview = computed(() => audioUrl(audioPanel.value));
+let importingAudio: FileReader | undefined;
 const timbrePanel = ref<TimbrePanelState>({ list: [], selected: 0, opacity: 1, whitening: 0 });
 const beatPanel = ref<BeatPanelState>({ data: {}, selectedPattern: 0, selectedSection: 'loop' });
 const arrangePanel = ref<ArrangePanelState>({ tracks: [], selected: 0 });
@@ -519,7 +495,7 @@ const toolPanelTitle = computed(() => {
     case 'dictionary':
       return t('tool.dictionaryTitle');
     case 'autocompose':
-      return t('tool.autoComposeTitle');
+      return t(composeMenu.find(([id]) => id === autoComposePanelState.value?.tab)?.[2] ?? 'tool.autoComposeTitle');
     default:
       return '';
   }
@@ -534,6 +510,8 @@ const language = ref('chinese');
 const editingLyric = ref(false);
 const showDownloadMenu = ref(false);
 const mode = ref('vocal');
+const beatMode = computed(() => mode.value.includes('beat') || mode.value.includes('instrument'));
+const originalBeatNames = new WeakMap<BeatPatternModel, string>();
 const backendStatus = ref<'checking' | 'online' | 'offline'>('checking');
 const backendDetail = ref('');
 const openFileName = ref('');
@@ -582,11 +560,12 @@ const iframePanel = ref<'help' | 'github' | null>(null);
 const commentHover = ref(false);
 const commentVersion = ref(0);
 const projectHistory = new ProjectHistory();
-const TEMP_PROJECT_STORAGE_KEY = 'supercharm.tempProject.v1';
+
 const isPlaying = ref(false);
 const soloRowIndex = ref<number | null>(null);
 const currentTime = ref(0);
 const busy = ref(false);
+const tempFailed = ref(false);
 const statusText = ref('');
 const exportUrl = ref<string | null>(null);
 const exportBlob = ref<Blob | null>(null);
@@ -635,6 +614,7 @@ const eyeThumbnails = computed<Record<string, EyeThumbnail>>(() => {
 
 const timbreNameOptions = computed<string[]>(() => {
   void rows.value;
+  void rawDataVersion.value;
   const raw = projectDocument?.['音色'];
   if (Array.isArray(raw)) {
     const names = raw
@@ -727,6 +707,8 @@ const rowBeatTokens = computed<BeatToken[]>(() => {
   return tokens;
 });
 
+const composeSubpage = computed(() => toolPanel.value === 'autocompose' && autoComposePanelState.value?.tab);
+const defaultEyeNames = getEyePresets({}).map(item => item.name);
 const autoComposeEyes = computed<AutoComposeEyeModel[]>(() => autoComposePanelState.value?.eyes ?? []);
 const autoComposeSelectedEye = computed<AutoComposeEyeModel | null>(() => {
   const state = autoComposePanelState.value;
@@ -2499,17 +2481,65 @@ function rowText(row: RowView): string {
   return row.summary || t('editor.emptyRow');
 }
 
+function finishPendingLyrics() {
+  if (editingLyric.value || lyricCommitTimer !== null) commitLyricsAndHide();
+}
+
 function selectRow(index: number) {
+  finishPendingLyrics();
   activeRowIndex.value = index;
 }
 
 function collapseRow() {
+  finishPendingLyrics();
   activeRowIndex.value = -1;
 }
 
-function onFollowChange(event: Event) {
-  const row = activeRow.value;
-  if (row) row.followPrevious = (event.target as HTMLInputElement).checked;
+const rowSettings = computed(() => {
+  void rawDataVersion.value;
+  void activeRow.value;
+  return { ...currentRawRow() };
+});
+
+const rowBeatNames = computed(() => {
+  void rawDataVersion.value;
+  const list = asDict(projectDocument?.打节拍).打节拍;
+  const entries = Array.isArray(list) ? list : DEFAULT_BEAT_CONFIG.打节拍;
+  return [...new Set([activeRow.value?.beatMethod ?? '', ...entries.map(item => String(asDict(item).名称 ?? ''))])];
+});
+
+function changeRowSetting(field: string, event?: Event) {
+  const current = currentRawRow();
+  if (!current) return;
+  const input = event?.target as HTMLInputElement | undefined;
+  const modes = ['纯音乐', '说唱', '纯朗读'];
+  const value = input?.type === 'checkbox' ? input.checked :
+    input?.type === 'range' || field === '调号' ? Number(input?.value) : input?.value;
+  const bpm = field === '每分钟拍数';
+  const next = bpm && Number(value) > 130 ? Number(value) * 2 - 130 : value;
+  const delta = bpm && mode.value.includes('import') && input
+    ? Number(next) - Number(current[field] ?? 120) : 0;
+  for (const item of rawRowsArray()) {
+    const row = asDict(item);
+    if (input && !delta && row !== current) continue;
+    if (field === '角色') {
+      if (row['纯音乐']) continue;
+      const roles = Array.isArray(row[field]) ? [...row[field]] : [];
+      roles[0] = Array.isArray(current[field]) ? current[field][0] : activeRow.value?.role;
+      row[field] = roles;
+    } else {
+      if (field === '纯音乐' && value && (!Array.isArray(row.乐器) || !row.乐器[0])) {
+        row.乐器 = [...instrumentSlots.value];
+      }
+      if (modes.includes(field) && value) for (const key of modes) row[key] = false;
+      row[field] = delta ? Math.max(40, Math.min(270, Number(row[field] ?? 120) + delta))
+        : input ? next : current[field] ?? (bpm ? 120 : 60);
+    }
+  }
+  refreshProjectViews(activeRow.value?.index ?? -1);
+  rawDataVersion.value++;
+  pushProjectHistory();
+  saveTempProject();
 }
 
 function rawRowsArray(): unknown[] {
@@ -2531,6 +2561,7 @@ function refreshProjectViews(selectRawIndex: number): void {
 }
 
 function copyRow() {
+  finishPendingLyrics();
   if (!projectDocument || !activeRow.value) return;
   const rawRows = rawRowsArray();
   const rawRow = rawRows[activeRow.value.index];
@@ -2539,6 +2570,7 @@ function copyRow() {
 }
 
 function pasteRow() {
+  finishPendingLyrics();
   if (!projectDocument || !activeRow.value || !copiedRow.value) return;
   const rawRows = rawRowsArray();
   const target = rawRows[activeRow.value.index];
@@ -2556,6 +2588,7 @@ function pasteRow() {
 }
 
 function deleteRow() {
+  finishPendingLyrics();
   if (!projectDocument || !activeRow.value) return;
   const rawRows = rawRowsArray();
   if (rawRows.length <= 1) return;
@@ -2566,6 +2599,7 @@ function deleteRow() {
 }
 
 function insertRow() {
+  finishPendingLyrics();
   const rawRows = rawRowsArray();
   const selectedRawIndex = activeRow.value ? activeRow.value.index : -1;
   let srcRawIndex = selectedRawIndex;
@@ -2826,7 +2860,8 @@ async function runStartup() {
         : String(g2pResult.reason);
     return;
   }
-  const savedTemplate = loadTempProject();
+  restoreAvatarSettings();
+  const savedTemplate = await loadTempProject();
   if (savedTemplate) {
     applyProjectDocument(savedTemplate, { resetHistory: true });
   } else {
@@ -3021,6 +3056,7 @@ function updateTimbreField(key: string, event: Event) {
 }
 
 function openToolPanel(kind: ToolPanelKind) {
+  finishPendingLyrics();
   closeMarkerEditor();
   stopPlayback();
   const project = ensureProjectDocument();
@@ -3029,15 +3065,9 @@ function openToolPanel(kind: ToolPanelKind) {
   } else if (kind === 'timbre') {
     const rawTimbres = Array.isArray(project['音色']) ? project['音色'] : [];
     const list = rawTimbres.length > 0 ? cloneValue(rawTimbres) : [cloneValue(asDict(createDefaultTimbre()))];
-    let opacity = 1;
-    let whitening = 0;
-    try {
-      const saved = JSON.parse(localStorage.getItem('supercharm.timbrePreview') ?? '{}') as Record<string, unknown>;
-      opacity = toNumber(saved['opacity'], 1);
-      whitening = toNumber(saved['whitening'], 0);
-    } catch {
-      // ignore invalid local preview settings
-    }
+    const { opacity, whitening } = timbrePanel.value;
+    previewError.value = '';
+    oldToneNames = list.map(item => String(asDict(item).名称));
     timbrePanel.value = {
       list: list.map((item) => asDict(item)),
       selected: 0,
@@ -3045,20 +3075,16 @@ function openToolPanel(kind: ToolPanelKind) {
       whitening,
     };
   } else if (kind === 'beat') {
+    previewError.value='';
     beatPanel.value = {
       data: normalizeBeatData(project['打节拍']),
       selectedPattern: 0,
       selectedSection: 'loop',
     };
+    for (const pattern of beatPatternList.value) originalBeatNames.set(pattern, pattern.名称);
   } else if (kind === 'importAudio') {
     const raw = asDict(project['全局音频']);
-    audioPanel.value = {
-      被人声滤波干湿比: toNumber(raw['被人声滤波干湿比'], 1),
-      音量: toNumber(raw['音量'], 1),
-      平移: toNumber(raw['平移'], 0),
-      文件名: raw['文件名'] ?? null,
-      原始数据: raw['原始数据'] ?? '',
-    };
+    audioPanel.value = normalizeAudio(raw);
   } else if (kind === 'autocompose') {
     const eyes = getEyePresets(project).map((eye) => ({
       名称: eye.name,
@@ -3098,10 +3124,14 @@ function openToolPanel(kind: ToolPanelKind) {
       selectedEye: 0,
       selectedSegment: 0,
       selectedPotential: 0,
-      tab: 'eyes',
+      tab: null,
+      lines: composeDraft(project),
     };
   } else {
-    dictionaryLanguage.value = 'chinese';
+    const lang = currentRawRow()?.['语种'] ?? language.value;
+    dictionaryLanguage.value =
+      lang === 'english' || lang === 'japanese' || lang === 'cantonese' ? lang : 'chinese';
+    dictionaryText.value = activeRowLyric.value;
   }
   toolPanel.value = kind;
   document.body.style.overflow = 'hidden';
@@ -3116,23 +3146,47 @@ function applyToolPanel(close: boolean) {
     project['编曲'] = serializeArrangement(arrangePanel.value.tracks);
     changed = true;
   } else if (kind === 'timbre') {
-    project['音色'] = cloneValue(timbrePanel.value.list);
+    if (!commitTones(project)) return;
+    stopPreview();
     try {
       localStorage.setItem(
         'supercharm.timbrePreview',
-        JSON.stringify({ opacity: timbrePanel.value.opacity, whitening: timbrePanel.value.whitening }),
+        JSON.stringify({ show: showAvatar.value, opacity: timbrePanel.value.opacity, whitening: timbrePanel.value.whitening }),
       );
     } catch {
       // ignore storage failures
     }
     changed = true;
   } else if (kind === 'beat') {
+    stopPreview();
+    const patterns = beatPatternList.value;
+    const names = patterns.map(p=>p.名称.trim());
+    if (names.some(n=>!n) || new Set(names).size!==names.length) {
+      previewError.value=t('tool.beatNameError');
+      return;
+    }
+    const replacements = new Map(patterns.map((p,i)=>[originalBeatNames.get(p),names[i]]));
+    for(const item of rawRowsArray()){
+      const row=asDict(item);
+      const name=String(row.打节拍配置名称 ?? '');
+      row.打节拍配置名称=replacements.get(name) ?? (names.includes(name) ? name : names[0]);
+    }
+    patterns.forEach((p,i)=>{p.名称=names[i];originalBeatNames.set(p,names[i]);});
     project['打节拍'] = cloneValue(beatPanel.value.data);
+    refreshProjectViews(activeRow.value?.index ?? -1);
+    rawDataVersion.value++;
     changed = true;
   } else if (kind === 'importAudio') {
-    project['全局音频'] = cloneValue(audioPanel.value);
+    if (importingAudio?.readyState === FileReader.LOADING) {
+      importingAudio.addEventListener('load', () => {
+        if (toolPanel.value === 'importAudio') applyToolPanel(close);
+      }, { once: true });
+      return;
+    }
+    project['全局音频'] = normalizeAudio(audioPanel.value);
     changed = true;
   } else if (kind === 'autocompose' && autoComposePanelState.value) {
+    saveComposeDraft(project, autoComposePanelState.value.lines);
     project['谱曲'] = {
       ...asDict(project['谱曲']),
       眼睛: cloneValue(autoComposePanelState.value.eyes),
@@ -3156,7 +3210,12 @@ function applyToolPanel(close: boolean) {
 }
 
 function closeToolPanel() {
+  if (grabIndex.value !== null) { grabEditor.value?.save(); return; }
   const kind = toolPanel.value;
+  if (kind === 'autocompose' && autoComposePanelState.value?.tab) {
+    autoComposePanelState.value.tab = null;
+    return;
+  }
   applyToolPanel(true);
   if (kind === 'timbre') {
     refreshProjectPlan(ensureProjectDocument());
@@ -3223,15 +3282,49 @@ function openAutoComposePanel() {
   openToolPanel('autocompose');
 }
 
-function setAutoComposeTab(tab: 'eyes' | 'potentials') {
-  if (autoComposePanelState.value) autoComposePanelState.value.tab = tab;
+function selectComposeStep(step: ComposeStep) {
+  const state = autoComposePanelState.value;
+  if (!state) return;
+  if (step !== 'compose') {
+    state.tab = step;
+    return;
+  }
+  if (!window.confirm(t('toolbar.autoComposeTitle'))) return;
+  applyToolPanel(true);
+  runAutoCompose();
+  saveTempProject();
+}
+
+function duplicateEye(index: number) {
+  const state = autoComposePanelState.value;
+  if (!state) return;
+  const eye = cloneValue(state.eyes[index]);
+  const name = eye.名称 + ' - ' + t('tool.copySuffix');
+  eye.名称 = name;
+  let n = 2;
+  while (state.eyes.some(item => item.名称 === eye.名称)) eye.名称 = name + ' ' + n++;
+  state.selectedEye = state.eyes.push(eye) - 1;
+}
+
+function renameEye(eye: AutoComposeEyeModel, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const name = input.value.trim();
+  const state = autoComposePanelState.value;
+  if (!state || !name || state.eyes.some(item => item !== eye && item.名称 === name)) {
+    input.value = eye.名称;
+    return;
+  }
+  for (const line of state.lines) {
+    if (line.auto.眼睛曲线名称 === eye.名称) line.auto.眼睛曲线名称 = name;
+  }
+  eye.名称 = name;
 }
 
 function autoComposeEyeAdd() {
   const state = autoComposePanelState.value;
   if (!state) return;
   state.eyes.push({
-    名称: t('common.untitled'),
+    名称: t('tool.eyePresetAdd') + (state.eyes.length + 1),
     注释: '',
     眼睛数组: [
       {
@@ -3251,11 +3344,15 @@ function autoComposeEyeAdd() {
   state.selectedSegment = 0;
 }
 
-function autoComposeEyeDelete() {
+function autoComposeEyeDelete(index: number) {
   const state = autoComposePanelState.value;
   if (!state || state.eyes.length <= 1) return;
-  state.eyes.splice(state.selectedEye, 1);
-  state.selectedEye = Math.max(0, Math.min(state.selectedEye, state.eyes.length - 1));
+  if (defaultEyeNames.includes(state.eyes[index].名称)) return;
+  const [removed] = state.eyes.splice(index, 1);
+  for (const line of state.lines) {
+    if (line.auto.眼睛曲线名称 === removed.名称) line.auto.眼睛曲线名称 = '';
+  }
+  if (index <= state.selectedEye) state.selectedEye = Math.max(0, state.selectedEye - 1);
   state.selectedSegment = 0;
 }
 
@@ -3312,6 +3409,58 @@ function autoComposePotentialDelete() {
     0,
     Math.min(state.selectedPotential, state.potentials.length - 1),
   );
+}
+
+const instrumentSlots = computed(() => {
+  void rawDataVersion.value;
+  const raw = rowSettings.value.乐器;
+  return Array.from({ length: 5 }, (_, i) => String(
+    (Array.isArray(raw) ? raw[i] : i === 0 ? raw : '') || (i === 0 ? 'MidiInstrument✾defalult✾72' : ''),
+  ));
+});
+const instrumentOptions = computed(() => instruments.map(([id, zh, en]) => ({
+  value: 'MidiInstrument✾defalult✾' + id,
+  label: locale.value.startsWith('zh') ? zh : en,
+})));
+
+async function auditionInstrument(value: string) {
+  stopPreview();
+  const run = previewRun;
+  const slot = parseInstrumentSlots(value)[0];
+  if (!slot) return;
+  try {
+    const pitches = slot.pitch_override === null ? [48, 60, 72, 60, 62, 64] : [60];
+    const pcm = await requestMidiSynthesis({
+      format: 'supercharm-midi-request-v1', bpm: 88, program: slot.program,
+      pitch_override: slot.pitch_override,
+      notes: pitches.map((midi, i) => ({
+        midi, duration_beats: pitches.length === 1 || i % 3 === 2 ? 1 : .5,
+        rest: false, early_end_beats: 0,
+      })),
+    });
+    if (run !== previewRun) return;
+    const bytes = encodeWavPcm16(pcm, 16000);
+    preview = new Audio(URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: 'audio/wav' })));
+    preview.onended = stopPreview;
+    await preview.play();
+  } catch (error) {
+    if (run !== previewRun) return;
+    stopPreview();
+    openPanel(t('panel.synthesizeFailed'), String(error));
+  }
+}
+
+function changeInstrument(slot: number, event: Event) {
+  const raw = currentRawRow();
+  if (!raw) return;
+  const slots = [...instrumentSlots.value];
+  slots[slot] = (event.target as HTMLSelectElement).value;
+  raw.乐器 = slots;
+  refreshProjectViews(activeRow.value?.index ?? -1);
+  rawDataVersion.value++;
+  pushProjectHistory();
+  saveTempProject();
+  void auditionInstrument(slots[slot]);
 }
 
 function onTimbreSlotChange(slot: number, event: Event) {
@@ -3478,6 +3627,38 @@ function arrangeRemoveNote(index: number) {
   arrangeSelectedTrack.value?.userDefine.notes.splice(index, 1);
 }
 
+function uniqueBeatName(name: string) {
+  let result = name;
+  for (let i = 2; beatPatternList.value.some(p => p.名称 === result); i++) result = name + i;
+  return result;
+}
+
+async function renderBeats(...args: Parameters<typeof import('./core/beatAudio').renderBeats>) {
+  return (await import('./core/beatAudio')).renderBeats(...args);
+}
+
+async function previewBeat() {
+  stopPreview();
+  const pattern=beatCurrentPattern.value;
+  if (!pattern) return;
+  const run=previewRun;
+  previewError.value='';
+  previewBusy.value=true;
+  try {
+    const length=Math.min(120, Math.max(1, Number(pattern.开始长度) + 2*toNumber(pattern.周期长度,2)));
+    const row={音符:[{时长:length}], 每分钟拍数:88, 打节拍配置名称:pattern.名称};
+    const samples=await renderBeats([row],{...beatPanel.value.data,打节拍:[pattern]},Math.round(length*16000*60/88));
+    if (run!==previewRun) return;
+    if (!samples) throw new Error(t('panel.emptyLanes'));
+    const bytes=encodeWavPcm16(Int16Array.from(samples,v=>32767*softLimitSample(v)),16000);
+    preview=new Audio(URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer],{type:'audio/wav'})));
+    preview.onended=stopPreview;
+    await preview.play();
+  } catch(error) {
+    if (run===previewRun) {stopPreview(); previewError.value=String(error);}
+  }
+}
+
 function beatAddPattern() {
   const patterns = beatPatternList.value;
   const template = patterns[beatPanel.value.selectedPattern];
@@ -3492,6 +3673,7 @@ function beatAddPattern() {
       音符数组: [],
     },
   );
+  next.名称 = uniqueBeatName(next.名称);
   patterns.push(next);
   beatPanel.value.data['打节拍'] = patterns;
   beatPanel.value.selectedPattern = patterns.length - 1;
@@ -3558,6 +3740,7 @@ function beatImportConfig(event: Event) {
       if (!Array.isArray(parsed['音符数组'])) parsed['音符数组'] = [];
       if (typeof parsed['开始长度'] !== 'number') parsed['开始长度'] = 0;
       const patterns = beatPatternList.value;
+      parsed.名称 = uniqueBeatName(String(parsed.名称 || file.name));
       patterns.push(parsed);
       beatPanel.value.data['打节拍'] = patterns;
       beatPanel.value.selectedPattern = patterns.length - 1;
@@ -3572,9 +3755,12 @@ function onImportAudioFile(event: Event) {
   const input = event.target as HTMLInputElement | null;
   const file = input?.files?.[0];
   if (!file) return;
+  importingAudio?.abort();
   const reader = new FileReader();
+  importingAudio = reader;
+  reader.onerror = () => openPanel(t('panel.openFailed'), file.name);
   reader.onload = () => {
-    audioPanel.value['原始数据'] = typeof reader.result === 'string' ? reader.result : '';
+    audioPanel.value['原始数据'] = typeof reader.result === 'string' ? reader.result.split(',')[1] : '';
     audioPanel.value['文件名'] = file.name;
   };
   reader.readAsDataURL(file);
@@ -3582,7 +3768,7 @@ function onImportAudioFile(event: Event) {
 }
 
 function exportGlobalAudio() {
-  const raw = audioPanel.value['原始数据'];
+  const raw = globalPreview.value;
   if (typeof raw !== 'string' || !raw) return;
   const link = document.createElement('a');
   link.href = raw;
@@ -3593,32 +3779,232 @@ function exportGlobalAudio() {
 }
 
 function clearGlobalAudio() {
+  importingAudio?.abort();
   audioPanel.value['原始数据'] = '';
   audioPanel.value['文件名'] = null;
 }
 
+const grabEditor = ref<InstanceType<typeof TimbreGrab> | null>(null);
+const grabIndex = ref<number | null>(null);
+const grabDraft = ref<Record<string, unknown>>({});
+function startGrab(index:number, draft:Record<string, unknown> = {}) {
+  grabDraft.value = draft;
+  grabIndex.value = index;
+}
+function finishGrab() {
+  grabIndex.value = null;
+  grabDraft.value = {};
+}
+function downloadGrabDraft(data:Record<string, unknown>) {
+  saveLegacyTextFile(t('tool.grab') + '.dsc_timbre_grab', JSON.stringify(data));
+}
+const toneUpload = ref<HTMLInputElement>();
+const toneClipboard = ref<Record<string, unknown> | null>(null);
+const showAvatar = ref(false);
+function restoreAvatarSettings() {
+  try {
+    const saved = asDict(JSON.parse(localStorage.getItem('supercharm.timbrePreview') ?? '{}'));
+    showAvatar.value = Boolean(saved.show);
+    timbrePanel.value.opacity = toNumber(saved.opacity, .6);
+    timbrePanel.value.whitening = toNumber(saved.whitening, .3);
+  } catch {
+    showAvatar.value = false;
+  }
+}
+const avatar = computed(() => {
+  void rawDataVersion.value;
+  const tones = projectDocument?.['音色'];
+  const selected = toolPanel.value === 'timbre' ? timbreSelected.value :
+    Array.isArray(tones) ? tones.find(tone => tone.名称 === activeRow.value?.role) ?? tones[0] : null;
+  return showAvatar.value && selected?.头像 ? 'data:image/png;base64,' + selected.头像 : '';
+});
+let oldToneNames: string[] = [];
+const previewBusy = ref(false);
+const previewError = ref('');
+let preview: HTMLAudioElement | null = null;
+let previewRun = 0;
+function stopPreview() {
+  ++previewRun;
+  if (preview) {
+    preview.pause();
+    URL.revokeObjectURL(preview.src);
+    preview = null;
+  }
+  previewBusy.value = false;
+}
+async function auditionTone() {
+  stopPreview();
+  const run = previewRun;
+  const tone = timbreSelected.value;
+  if (!tone) return;
+  previewError.value = '';
+  previewBusy.value = true;
+  try {
+    const doc = createBlankProject();
+    doc.音色 = [cloneValue(tone)];
+    const row = (doc.声乐曲 as Record<string, unknown>[])[0];
+    row.角色 = [tone.名称, '', '', '', ''];
+    applyLyricWithG2P(row, '啊', 'chinese');
+    Object.assign((row.音符 as object[])[0], { 时长: 1.5, 音高: 60 });
+    const plan = createPlanForProject(doc);
+    if (!plan?.requests.length) throw new Error(t('panel.playHint'));
+    const audio = await getActiveSynthesisBackend().synthesizeRequest(plan.requests[0]);
+    if (run !== previewRun) return;
+    preview = new Audio(URL.createObjectURL(audio));
+    preview.onended = stopPreview;
+    await preview.play();
+  } catch (e) {
+    if (run === previewRun) {
+      stopPreview();
+      previewError.value = String(e);
+    }
+  }
+}
+
+function uniqueTone(name: string) {
+  let next = name;
+  for (let n = 2; timbrePanel.value.list.some(tone => tone.名称 === next); n++) next = name + n;
+  return next;
+}
+
+function newRecordedVoice() {
+  const voice = createDefaultTimbre();
+  asDict(voice.滤波).控制点数组 = [];
+  return voice;
+}
+
+const addingZhao = ref(false);
+const hasThicknessVoice = computed(() => timbrePanel.value.list.some(tone => tone.类型 === '厚度'));
+async function addZhaoVoice() {
+  if (addingZhao.value || hasThicknessVoice.value) return;
+  const state = timbrePanel.value;
+  addingZhao.value = true;
+  previewError.value = '';
+  try {
+    const response = await fetch('/data/unfiltered-vocal-source.bin');
+    if (!response.ok) throw new Error(t('panel.openFailed'));
+    const data = createThicknessData(await response.arrayBuffer());
+    if (!readThickness(data)) throw new Error(t('tool.unsupportedThickness'));
+    if (toolPanel.value !== 'timbre' || state !== timbrePanel.value || hasThicknessVoice.value) return;
+    state.selected = state.list.push({
+      ...newRecordedVoice(), 类型: '厚度', 名称: uniqueTone('赵磊'),
+      注释: t('tool.zhaoDescription'), 音色: { 数据: data },
+    }) - 1;
+  } catch (error) {
+    previewError.value = String(error);
+  } finally {
+    addingZhao.value = false;
+  }
+}
+
+function saveGrab(data: Record<string, unknown>) {
+  const state = timbrePanel.value;
+  const index = grabIndex.value;
+  if (index === null) return;
+  if (index < 0) {
+    const fresh = newRecordedVoice();
+    fresh.名称 = uniqueTone(t('tool.grab'));
+    fresh.注释 = String(data.原始文件名);
+    state.selected = state.list.push(fresh) - 1;
+  }
+  Object.assign(state.list[index < 0 ? state.selected : index], { 类型: '攫取', 音色: data });
+  finishGrab();
+}
+
+async function importTones() {
+  const input = toneUpload.value;
+  if (!input?.files) return;
+  previewError.value = '';
+  const state = timbrePanel.value;
+  for (const file of Array.from(input.files)) {
+    try {
+      const data = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+      if (data && Array.isArray(data.N倍频数组)) {
+        if (!data.原始数据 || !data.N倍频数组.every(isDraftBand))
+          throw new Error(t('tool.noBands'));
+        if (!data.N倍频数组.length || !data.N倍频数组.every(isBand)) {
+          if (input.files.length !== 1) throw new Error(t('tool.noBands'));
+          startGrab(-1,data);
+        } else {
+          startGrab(-1);
+          saveGrab(data);
+        }
+      } else {
+        if (data?.签名 !== '大市唱音色1.0' || !data.音色 || typeof data.音色 !== 'object')
+          throw new Error(t('panel.openFailed'));
+        data.名称 = uniqueTone(String(data.名称 || file.name));
+        state.selected = state.list.push(data) - 1;
+      }
+    } catch (e) { previewError.value = file.name + ' ' + String(e); }
+  }
+  input.value = '';
+}
+function exportTone(grab = false) {
+  const item = timbreSelected.value;
+  if (!item) return;
+  downloadBlob(new Blob([JSON.stringify(grab ? item.音色 : item)], { type: 'application/json' }),
+    String(item.名称) + (grab ? '.dsc_timbre_grab' : '.dsc.timbre'));
+}
+function choosePortrait(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  const tone = timbreSelected.value;
+  if (!file || !tone) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    tone.头像 = String(reader.result).split(',')[1];
+    showAvatar.value = true;
+  };
+  reader.readAsDataURL(file);
+  input.value = '';
+}
+
+function pasteTone() {
+  if (!toneClipboard.value) return;
+  const copy = cloneValue(toneClipboard.value);
+  copy.名称 = uniqueTone(String(copy.名称) + ' - ' + t('tool.copySuffix'));
+  timbrePanel.value.selected = timbrePanel.value.list.push(copy) - 1;
+}
+
+function commitTones(project: Record<string, unknown>) {
+  const names = timbrePanel.value.list.map(tone => String(tone.名称 ?? '').trim());
+  if (names.some(name => !name) || new Set(names).size !== names.length) {
+    previewError.value = t('tool.toneNameError');
+    return false;
+  }
+  timbrePanel.value.list.forEach((tone,i) => { tone.名称 = names[i]; });
+  for (const row of rawRowsArray()) {
+    const roles = asDict(row).角色;
+    if (!Array.isArray(roles)) continue;
+    roles.forEach((role,i) => {
+      if (!role) return;
+      const pos = oldToneNames.indexOf(role);
+      if (pos >= 0) roles[i] = names[pos];
+      else if (!names.includes(role)) roles[i] = i === 0 ? names[0] : '';
+    });
+  }
+  oldToneNames = names;
+  project.音色 = cloneValue(timbrePanel.value.list);
+  rawDataVersion.value += 1;
+  refreshProjectViews(activeRow.value?.index ?? -1);
+  return true;
+}
+
 function addTimbre() {
   const fresh = cloneValue(asDict(createDefaultTimbre()));
-  fresh['名称'] = `${t('common.untitled')}${timbrePanel.value.list.length + 1}`;
+  fresh['名称'] = uniqueTone(t('common.untitled'));
   timbrePanel.value.list.push(fresh);
   timbrePanel.value.selected = timbrePanel.value.list.length - 1;
 }
 
-function addTimbreFromSelected() {
-  const current = timbreSelected.value;
-  if (current) {
-    const copy = cloneValue(current);
-    copy['名称'] = `${String(current['名称'] || t('common.untitled'))} - ${t('tool.copySuffix')}`;
-    timbrePanel.value.list.push(copy);
-    timbrePanel.value.selected = timbrePanel.value.list.length - 1;
-  } else {
-    addTimbre();
-  }
+function copyTimbre() {
+  toneClipboard.value = cloneValue(timbreSelected.value);
 }
 
 function deleteTimbre() {
   if (timbrePanel.value.list.length <= 1) return;
   const index = timbrePanel.value.selected;
+  oldToneNames.splice(index, 1);
   timbrePanel.value.list.splice(index, 1);
   timbrePanel.value.selected = Math.max(0, Math.min(index, timbrePanel.value.list.length - 1));
 }
@@ -3670,6 +4056,7 @@ function applyProjectDocument(
   options: { fileName?: string; resetHistory?: boolean } = {},
 ): void {
   projectDocument = project;
+  rawDataVersion.value++;
   fileAuthor.value = typeof project['作者'] === 'string' ? project['作者'] : '';
   fileOrganization.value = typeof project['组织'] === 'string' ? project['组织'] : '';
   fileDescription.value = typeof project['说明'] === 'string' ? project['说明'] : '';
@@ -3700,23 +4087,27 @@ function applyProjectDocument(
 function saveTempProject(): void {
   if (!projectDocument) return;
   try {
-    localStorage.setItem(TEMP_PROJECT_STORAGE_KEY, JSON.stringify(projectDocument));
+    void saveTemporary(JSON.stringify(projectDocument)).then(
+      () => { tempFailed.value = false; },
+      () => { tempFailed.value = true; },
+    );
   } catch {
-    // ignore storage failures
+    tempFailed.value = true;
   }
 }
 
 function clearTempProject(): void {
   try {
-    localStorage.removeItem(TEMP_PROJECT_STORAGE_KEY);
+    clearTemporary();
+    tempFailed.value = false;
   } catch {
     // ignore storage failures
   }
 }
 
-function loadTempProject(): Record<string, unknown> | null {
+async function loadTempProject(): Promise<Record<string, unknown> | null> {
   try {
-    const text = localStorage.getItem(TEMP_PROJECT_STORAGE_KEY);
+    const text = await readTemporary();
     if (!text) return null;
     const project = JSON.parse(text) as unknown;
     if (project && typeof project === 'object' && !Array.isArray(project)) {
@@ -3878,14 +4269,15 @@ function onLyricFocus() {
 }
 
 function onLyricKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key !== 'Enter' && event.key !== 'Escape') return;
   event.preventDefault();
-  cancelLyricCommit();
-  editingLyric.value = false;
   lyricInput.value?.blur();
+  commitLyricsAndHide();
 }
 
 function onLyricBlur(event: FocusEvent) {
+  if (!editingLyric.value) return;
   const related = event.relatedTarget as Node | null;
   if ((related && lyricsBlockRef.value?.contains(related)) || lyricPointerInside) {
     return;
@@ -4018,6 +4410,7 @@ function stopSource() {
 }
 
 function stopPlayback() {
+  stopPreview();
   stopMonitor();
   stopSource();
   isPlaying.value = false;
@@ -4185,6 +4578,8 @@ function mixPlanAudio(
   decoded: Array<{ sampleRate: number; channels: number; samples: Int16Array }>,
   instruments: Array<{ row: InstrumentRowPlan; samples: Float64Array }>,
   currentPlan: BackendPlan,
+  imported?: GlobalLane,
+  beat?: Float64Array,
 ): Int16Array {
   const sampleRate = decoded[0]?.sampleRate ?? 16000;
   let length = Math.max(currentPlan.totalSamples, 0);
@@ -4196,7 +4591,14 @@ function mixPlanAudio(
     const wav = decoded[lane.request_index];
     if (wav) length = Math.max(length, lane.start_sample + wav.samples.length);
   }
+  if (imported && !beat && !currentPlan.requests.length && !currentPlan.instruments?.length) {
+    length = Math.max(1, imported.samples.length + imported.offset);
+  }
   const sum = new Float64Array(length);
+  if (imported) mixGlobalAudio(sum, imported);
+  if (beat) {
+    for (let i = 0; i < Math.min(beat.length, sum.length); i++) sum[i] += beat[i];
+  }
   for (const lane of currentPlan.rowLanes) {
     const wav = decoded[lane.request_index];
     if (!wav) continue;
@@ -4237,22 +4639,33 @@ async function ensureSynthesized() {
   if (exportBlob.value && exportUrl.value) return;
   const backend =
     getSynthesisBackend(currentPlan.backendId) ?? getActiveSynthesisBackend();
-  const [decoded, instrumentLanes] = await Promise.all([
+  const selectedMode = mode.value;
+  const run = synthRun;
+  const withImport = selectedMode.includes('import');
+  const importOnly = selectedMode === 'import_global_audio';
+  const withVoice = selectedMode.includes('vocal');
+  const requests = withVoice ? currentPlan.requests : [];
+  const unsupported = requests.map(asDict).find(r => r.unsupportedThickness !== undefined);
+  if (unsupported) throw new Error(t('tool.unsupportedThickness') + ' · ' + unsupported.unsupportedThickness);
+  const [decoded, instrumentLanes, imported, beat] = await Promise.all([
     Promise.all(
-      currentPlan.requests.map(async (request) => {
+      requests.map(async (request) => {
         const blob = await backend.synthesizeRequest(request);
         return decodeWavPcm16(await blob.arrayBuffer());
       }),
     ),
-    synthesizeInstruments(currentPlan.instruments ?? []),
+    synthesizeInstruments(importOnly || selectedMode === 'beat' ? [] : currentPlan.instruments ?? []),
+    withImport ? decodeGlobalAudio(asDict(projectDocument?.全局音频)) : undefined,
+    beatMode.value ? renderBeats(projectDocument?.声乐曲,normalizeBeatData(projectDocument?.打节拍),currentPlan.totalSamples) : undefined,
   ]);
-  if (decoded.length === 0 && instrumentLanes.length === 0) throw new Error(t('panel.emptyLanes'));
+  if (run !== synthRun || selectedMode !== mode.value || currentPlan !== plan.value) return;
+  if (!beat && !imported && decoded.length === 0 && instrumentLanes.length === 0) throw new Error(t('panel.emptyLanes'));
   instrumentSoloSamples.clear();
   for (const lane of instrumentLanes) {
     instrumentSoloSamples.set(lane.row.row_index, lane.samples);
   }
   const sampleRate = decoded[0]?.sampleRate ?? 16000;
-  const mixed = mixPlanAudio(decoded, instrumentLanes, currentPlan);
+  const mixed = mixPlanAudio(decoded, instrumentLanes, currentPlan, imported, beat);
   mixedSamplesCache = mixed;
   waveformVersion.value += 1;
   const wav = encodeWavPcm16(mixed, sampleRate);
@@ -4260,7 +4673,7 @@ async function ensureSynthesized() {
   if (exportUrl.value) URL.revokeObjectURL(exportUrl.value);
   exportBlob.value = blob;
   exportUrl.value = URL.createObjectURL(blob);
-  const laneCount = decoded.length + instrumentLanes.length;
+  const laneCount = decoded.length + instrumentLanes.length + (imported ? 1 : 0) + (beat ? 1 : 0);
   synthInfo.value = `${t('status.synthesized')} ${laneCount} ${t('status.lane')} / ${mixed.length} ${t('status.sample')} / ${(mixed.length / sampleRate).toFixed(2)} ${t('status.second')}`;
   statusText.value = synthInfo.value;
   await nextTick();
@@ -4636,10 +5049,14 @@ onMounted(() => {
   };
   window.addEventListener('keydown', (event) => {
     syncModifierKeys(event);
-    if (event.key !== 'Escape') return;
+    if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) return;
+    if (event.isComposing || event.keyCode === 229) return;
+    if (!welcomeDismissed.value || panel.value || iframePanel.value) return;
     if (toolPanel.value) closeToolPanel();
     else if (markerEditor.value) closeMarkerEditor();
     else if (fileInfoOpen.value) closeFileInfo();
+    else if (eyeDropdownOpen.value) eyeDropdownOpen.value = false;
+    else if (activeRow.value) collapseRow();
   });
   window.addEventListener('keyup', syncModifierKeys);
   window.addEventListener('pointermove', syncModifierKeys);
@@ -4806,7 +5223,7 @@ onMounted(() => {
 
         <span class="tool-item mode-item">
           <span>{{ t('toolbar.mode') }}</span><br />
-          <select v-model="mode" class="retro-select mode-select">
+          <select v-model="mode" class="retro-select mode-select" @change="cancelSynthesis(); clearExport()">
             <option v-for="opt in MODE_OPTIONS" :key="opt.value" :value="opt.value">
               {{ t(opt.labelKey) }}
             </option>
@@ -4992,8 +5409,7 @@ onMounted(() => {
         class="lyric-input"
         :placeholder="t('editor.lyricPlaceholder')"
         @focus="onLyricFocus"
-        @keydown.enter.prevent="onLyricKeydown"
-        @keydown.esc.prevent="onLyricKeydown"
+        @keydown="onLyricKeydown"
         @blur="onLyricBlur"
       />
       <div v-show="editingLyric" class="lyric-extra">
@@ -5009,6 +5425,7 @@ onMounted(() => {
         &nbsp;&nbsp;&nbsp;
         <span class="clickable" @click="insertLyric(',')">{{ t('editor.insertRest') }}</span>
       </div>
+      <div v-if="tempFailed" role="alert" style="position:fixed;bottom:0;left:0;background:white;color:darkred;z-index:9999">{{ t('tool.saveError') }}</div>
       <div class="visually-hidden" aria-live="polite">{{ statusText }} {{ synthInfo }}</div>
       <br /><br />
 
@@ -5408,10 +5825,11 @@ onMounted(() => {
                 {{ t('editor.pureMusicSubInstrument') }}{{ n }}
               </span>
               <span class="sub-instrument-row">
-                <select class="retro-select sub-instrument-select">
+                <select class="retro-select sub-instrument-select" :value="instrumentSlots[n]" @change="changeInstrument(n,$event)">
                   <option value="">{{ t('editor.notUse') }}</option>
+                  <option v-for="item in instrumentOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
                 </select>
-                <span class="sub-instrument-audition">{{ t('editor.audition') }}</span>
+                <button class="sub-instrument-audition" :disabled="!instrumentSlots[n]" @click="auditionInstrument(instrumentSlots[n])">{{ t('editor.audition') }}</button>
               </span>
             </span>
           </template>
@@ -5447,12 +5865,12 @@ onMounted(() => {
             <label class="param-line">
               <input type="checkbox" checked /> {{ t('editor.auto') }}
             </label>
-            <select class="retro-select key-select">
-              <option>∮ 1=C4</option>
+            <select class="retro-select key-select" :value="rowSettings.调号 ?? 60" :disabled="!!rowSettings.调号自动" @change="changeRowSetting('调号',$event)">
+              <option v-for="n in 48" :key="n" :value="84-n">∮ 1={{ ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'][(84-n)%12] }}{{ Math.floor((84-n)/12)-1 }}</option>
             </select>
             <span class="param-line">
               <span>{{ t('editor.keySignature') }}</span>
-              <img src="/_308.png" class="copy-all" :title="t('editor.copyToAll')" alt="" />
+              <img src="/_308.png" class="copy-all" @click="changeRowSetting('调号')" :title="t('editor.copyToAll')" alt="" />
             </span>
           </span>
 
@@ -5463,69 +5881,67 @@ onMounted(() => {
               type="range"
               min="40"
               max="200"
-              :value="Math.round(activeRow.bpm)"
+              :value="Math.round(activeRow.bpm > 130 ? (activeRow.bpm + 130)/2 : activeRow.bpm)" @change="changeRowSetting('每分钟拍数',$event)"
             /><br />
             <span class="param-line">
               <span>{{ t('editor.beatsPerMinute') }}</span>
-              <img src="/_308.png" class="copy-all" :title="t('editor.copyToAll')" alt="" />
+              <img src="/_308.png" class="copy-all" @click="changeRowSetting('每分钟拍数')" :title="t('editor.copyToAll')" alt="" />
             </span>
           </span>
 
           <span v-if="activeRow.pureMusic" class="row-params-col instrument-col">
             <span class="param-label">{{ t('editor.pureMusicInstrument') }}</span><br />
             <span class="param-line">
-              <select class="retro-select instrument-select">
-                <option :value="activeRow.instrument">
-                  {{ activeRow.instrument || t('editor.notUse') }}
-                </option>
+              <select class="retro-select instrument-select" :value="instrumentSlots[0]" @change="changeInstrument(0,$event)">
+                <option v-for="item in instrumentOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
               </select>
-              <span class="param-action">{{ t('editor.audition') }}</span>
+              <button class="param-action" @click="auditionInstrument(instrumentSlots[0])">{{ t('editor.audition') }}</button>
             </span>
           </span>
 
           <span class="row-params-col volumes-col">
             <span class="volume-line">
               <span>{{ activeRow.pureMusic ? t('editor.mainMelodyVolume') : t('editor.vocalVolume') }}</span>
-              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings['声乐曲音量'] ?? 0.84)" @change="changeRowSetting('声乐曲音量',$event)" />
               <span>{{ t('editor.beatMelodyVolume') }}</span>
-              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings['打节拍旋律音量'] ?? 0.8)" @change="changeRowSetting('打节拍旋律音量',$event)" />
             </span>
             <span class="volume-line">
               <span>{{ t('editor.arrangeVolume') }}</span>
-              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings['编曲修饰音量'] ?? 0.8)" @change="changeRowSetting('编曲修饰音量',$event)" />
               <span>{{ t('editor.beatDrumVolume') }}</span>
-              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.8" />
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings['打节拍鼓音量'] ?? 0.8)" @change="changeRowSetting('打节拍鼓音量',$event)" />
             </span>
           </span>
 
           <span class="row-params-col toggles-col">
             <label class="param-toggle">
-              <input type="checkbox" />
+              <input type="checkbox" :checked="!!rowSettings['说唱']" @change="changeRowSetting('说唱',$event)" />
               <span>{{ t('editor.rap') }}</span>
             </label>
             <label class="param-toggle">
-              <input type="checkbox" :checked="activeRow.pureMusic" />
+              <input type="checkbox" :checked="!!rowSettings['纯音乐']" @change="changeRowSetting('纯音乐',$event)" />
               <span>{{ t('editor.pureMusicLabel') }}</span>
             </label>
             <label class="param-toggle">
-              <input type="checkbox" />
+              <input type="checkbox" :checked="!!rowSettings['纯朗读']" @change="changeRowSetting('纯朗读',$event)" />
               <span>{{ t('editor.pureReading') }}</span>
             </label>
           </span>
 
-          <span v-if="activeRow.pureMusic" class="row-params-col beat-col">
+          <span v-if="activeRow.pureMusic || beatMode" class="row-params-col beat-col">
             <span class="param-line">
               <span>{{ t('editor.beatMethod') }}</span>
-              <select class="retro-select beat-method-select">
-                <option>{{ activeRow.beatMethod || '—' }}</option>
+              <select class="retro-select beat-method-select" :value="activeRow.beatMethod || rowBeatNames.find(Boolean)" @change="changeRowSetting('打节拍配置名称',$event)">
+                <option v-for="name in rowBeatNames" :key="name" :value="name">{{ name || '—' }}</option>
               </select>
             </span>
             <span class="param-line">
               <span>{{ t('editor.beatLink') }}</span>
-              <select class="retro-select beat-link-select">
-                <option>{{ t('editor.auto') }}</option>
-                <option>{{ t('editor.beatRestart') }}</option>
-                <option>{{ t('editor.beatContinue') }}</option>
+              <select class="retro-select beat-link-select" :value="activeRow.beatLink || '自动'" @change="changeRowSetting('打节拍衔接',$event)">
+                <option value="自动">{{ t('editor.auto') }}</option>
+                <option value="重新开始">{{ t('editor.beatRestart') }}</option>
+                <option value="继续上一行">{{ t('editor.beatContinue') }}</option>
               </select>
             </span>
             <span class="param-label">{{ t('editor.beatSection') }}</span>
@@ -5534,18 +5950,18 @@ onMounted(() => {
           <span v-if="!activeRow.pureMusic" class="row-params-col vocal-col">
             <span class="param-line">
               <span>{{ t('editor.role') }}</span>
-              <select class="retro-select role-select">
-                <option>{{ activeRow.role || '—' }}</option>
+              <select class="retro-select role-select" :value="timbreNameOptions.includes(activeRow.role) ? activeRow.role : timbreNameOptions[0]" @change="onTimbreSlotChange(0,$event)">
+                <option v-for="name in timbreNameOptions" :key="name">{{ name }}</option>
               </select>
-              <img src="/_308.png" class="copy-all" :title="t('editor.copyToAll')" alt="" />
+              <img src="/_308.png" class="copy-all" @click="changeRowSetting('角色')" :title="t('editor.copyToAll')" alt="" />
             </span>
             <label class="param-toggle">
-              <input type="checkbox" />
+              <input type="checkbox" :checked="!!rowSettings['当前音节开始的清擦音放在前面的音节']" @change="changeRowSetting('当前音节开始的清擦音放在前面的音节',$event)" />
               <span>{{ t('editor.consonantAdvance') }}</span>
             </label>
             <span class="param-line">
               <span>{{ t('editor.clearRelativeVolume') }}</span>
-              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings['声乐曲清擦相对音量'] ?? 1)" @change="changeRowSetting('声乐曲清擦相对音量',$event)" />
             </span>
           </span>
 
@@ -5554,7 +5970,7 @@ onMounted(() => {
               <input
                 type="checkbox"
                 :checked="activeRow.followPrevious"
-                @change="onFollowChange"
+                @change="changeRowSetting('跟随上一行一起播放',$event)"
               />
               <span>{{ t('editor.followPrevious') }}</span>
             </label>
@@ -5563,16 +5979,16 @@ onMounted(() => {
           <span class="row-params-col wet-col">
             <span class="param-line">
               <span>{{ activeRow.pureMusic ? t('editor.arrangeWet') : t('editor.vocalFilterWet') }}</span>
-              <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+              <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings[activeRow.pureMusic ? '编曲修饰被人声滤波干湿比' : '被上面的人声滤波干湿比'] ?? 0.5)" @change="changeRowSetting(activeRow.pureMusic ? '编曲修饰被人声滤波干湿比' : '被上面的人声滤波干湿比',$event)" />
             </span>
             <template v-if="activeRow.pureMusic">
               <span class="param-line">
                 <span>{{ t('editor.beatMelodyWet') }}</span>
-                <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+                <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings['打节拍旋律被人声滤波干湿比'] ?? 0.5)" @change="changeRowSetting('打节拍旋律被人声滤波干湿比',$event)" />
               </span>
               <span class="param-line">
                 <span>{{ t('editor.beatDrumWet') }}</span>
-                <input class="retro-range" type="range" min="0" max="1" step="0.01" value="0.5" />
+                <input class="retro-range" type="range" min="0" max="1" step="0.01" :value="Number(rowSettings['打节拍鼓被人声滤波干湿比'] ?? 0.5)" @change="changeRowSetting('打节拍鼓被人声滤波干湿比',$event)" />
               </span>
             </template>
             <template v-else>
@@ -5731,7 +6147,7 @@ onMounted(() => {
             <img src="/_258.png" alt="" /><br />
             <span>{{ t('editor.insertRow') }}</span>
           </span>
-          <span class="row-action" @click="collapseRow">
+          <span class="row-action" title="Esc" aria-keyshortcuts="Escape" @click="collapseRow">
             <img src="/_35.png" alt="" /><br />
             <span>{{ t('editor.collapseRow') }}</span>
           </span>
@@ -5858,10 +6274,18 @@ onMounted(() => {
       <div v-if="!welcomeError" class="welcome-copyright">{{ t('welcome.copyright') }}</div>
     </div>
 
-    <div v-if="toolPanel" class="tool-editor-overlay">
-      <img class="tool-editor-bg" :src="toolPanelBg" alt="" />
+    <img v-if="avatar" class="tone-avatar" :src="avatar" alt="" :style="{
+      opacity: timbrePanel.opacity, filter: 'brightness(' + (1+timbrePanel.whitening) + ')',
+    }" />
+    <div v-if="toolPanel" class="tool-editor-overlay" :class="{ 'compose-overlay': toolPanel === 'autocompose', 'compose-sub': composeSubpage }">
+      <img class="tool-editor-bg" :src="toolPanelBg" :style="avatar ? { opacity: .75 } : undefined" alt="" />
       <div class="tool-editor-back">
-        <span class="tool-editor-back-btn" :title="t('tool.backTitle')" @click="closeToolPanel">
+        <button v-if="toolPanel === 'autocompose'" class="compose-save" type="button"
+          :title="t('toolbar.tempSaveTitle')" @click="applyToolPanel(false)">
+          <img src="/_34.png" width="32" height="32" alt="" />
+          {{ t('toolbar.tempSave') }}
+        </button>
+        <span class="tool-editor-back-btn" :title="toolPanel === 'autocompose' && autoComposePanelState?.tab ? t('tool.composeBack') : t('tool.backTitle')" @click="closeToolPanel">
           <img src="/_735.png" width="32" height="32" alt="" /><br />
           <span>{{ t('fileInfo.back') }}</span>
         </span>
@@ -5870,6 +6294,7 @@ onMounted(() => {
         class="tool-editor-title"
         :class="{ 'dictionary-title': toolPanel === 'dictionary' }"
       >
+        <img v-if="composeSubpage" :src="'/_311/_' + composeMenu.find(item => item[0] === composeSubpage)?.[1] + '.png'" width="48" height="48" alt="" />
         {{ toolPanelTitle }}
       </div>
 
@@ -6074,6 +6499,19 @@ onMounted(() => {
       </div>
 
       <div v-else-if="toolPanel === 'timbre'" class="tool-editor-content">
+        <TimbreGrab v-if="grabIndex !== null" ref="grabEditor"
+          :source="grabIndex < 0 ? grabDraft : asDict(timbreSelected?.音色)" @save="saveGrab" @download="downloadGrabDraft" @cancel="finishGrab" />
+        <div class="tone-tools">
+          <label><input v-model="showAvatar" type="checkbox" />{{ t('tool.showAvatar') }}</label>
+          <div>
+            <label>{{ t('tool.timbreOpacity') }}<input v-model.number="timbrePanel.opacity" :disabled="!showAvatar" type="range" min=".2" max="1" step=".01" /></label><br />
+            <label>{{ t('tool.timbreWhitening') }}<input v-model.number="timbrePanel.whitening" :disabled="!showAvatar" type="range" min="0" max=".8" step=".01" /></label>
+          </div>
+          <button type="button" :title="t('toolbar.tempSaveTitle')" @click="applyToolPanel(false)">
+            <img src="/_34.png" width="32" height="32" alt="" /><br />{{ t('toolbar.tempSave') }}
+          </button>
+        </div>
+        <div v-if="previewError" role="alert" class="tone-error">{{ previewError }}</div>
         <div class="timbre-layout">
           <div class="arrange-list timbre-list">
             <div
@@ -6086,12 +6524,19 @@ onMounted(() => {
               {{ entry['名称'] }}
             </div>
             <div class="panel-toolbar">
-              <button type="button" @click="addTimbre">{{ t('tool.timbreAdd') }}</button>
-              <button type="button" @click="addTimbreFromSelected">{{ t('tool.timbreCopy') }}</button>
+              <button type="button" @click="copyTimbre">{{ t('tool.timbreCopy') }}</button>
               <button type="button" @click="deleteTimbre">{{ t('tool.timbreDelete') }}</button>
             </div>
           </div>
           <div v-if="timbreSelected" class="arrange-detail">
+            <div class="form-row">
+              <label>{{ t('tool.avatar') }}<input type="file" accept="image/*" @change="choosePortrait" /></label>
+              <label>{{ t('tool.color') }}<input v-model="timbreSelected.颜色" size="10" /></label>
+              <button v-if="timbreSelected.类型 === '攫取'" type="button" @click="startGrab(timbrePanel.selected)">{{ t('tool.extract') }}</button>
+              <button type="button" @click="previewBusy ? stopPreview() : auditionTone()">{{ t(previewBusy ? 'toolbar.stop' : 'editor.audition') }}</button>
+              <button type="button" @click="exportTone()">{{ t('toolbar.download') }} .dsc.timbre</button>
+              <button v-if="timbreSelected.类型 === '攫取'" type="button" @click="exportTone(true)">{{ t('tool.grab') }} .dsc_timbre_grab</button>
+            </div>
             <div class="form-row">
               <label>
                 <input
@@ -6178,27 +6623,22 @@ onMounted(() => {
                 :value="timbreSelected['第二倍频振幅']"
                 @input="updateTimbreField('第二倍频振幅', $event)"
               />
-              <span class="form-label">{{ t('tool.timbreOpacity') }}</span>
-              <input
-                v-model.number="timbrePanel.opacity"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-              />
-              <span class="form-label">{{ t('tool.timbreWhitening') }}</span>
-              <input
-                v-model.number="timbrePanel.whitening"
-                type="range"
-                min="0"
-                max="1"
-                step="0.01"
-              />
             </div>
-            <div class="form-row">
-              <button type="button" @click="applyToolPanel(false)">{{ t('toolbar.tempSave') }}</button>
-            </div>
+            <HarmonicEditor v-if="['厚度','攫取'].includes(String(timbreSelected.类型))"
+              :key="timbrePanel.selected" :source="asDict(timbreSelected.音色)" :binary="timbreSelected.类型 === '厚度'" />
+            <ToneCurves :tone="timbreSelected" />
           </div>
+        </div>
+        <div class="panel-toolbar">
+          <button type="button" @click="addTimbre">{{ t('tool.newComputed') }}</button>
+          <button type="button" @click="startGrab(-1)">{{ t('tool.newGrab') }}</button>
+          <button type="button" :disabled="addingZhao || hasThicknessVoice"
+            :title="hasThicknessVoice ? t('tool.oneThickness') : ''" @click="addZhaoVoice">
+            {{ t('tool.newZhao') }}
+          </button>
+          <button type="button" :disabled="!toneClipboard" @click="pasteTone">{{ t('tool.pasteTone') }}</button>
+          <input ref="toneUpload" type="file" multiple hidden accept=".timbre,.dsc_timbre_grab" @change="importTones" />
+          <button type="button" @click="toneUpload?.click()">{{ t('tool.uploadTone') }}</button>
         </div>
       </div>
 
@@ -6216,6 +6656,10 @@ onMounted(() => {
               {{ pattern['名称'] }}
             </option>
           </select>
+          <button type="button" @click="previewBusy ? stopPreview() : previewBeat()">
+            {{ t(previewBusy ? 'toolbar.stop' : 'editor.audition') }}
+          </button>
+          <span v-if="previewError" role="alert" class="tone-error">{{ previewError }}</span>
           <button type="button" @click="beatExportConfig">{{ t('tool.beatExport') }}</button>
           <label class="file-label">
             {{ t('tool.beatImport') }}
@@ -6261,17 +6705,23 @@ onMounted(() => {
               @input="setField(beatCurrentPattern, '周期长度', readFieldInput($event, 'number'))"
             />
             <span class="form-label">{{ t('tool.beatCycleMode') }}</span>
-            <input
-              type="text"
+            <select
               :value="beatCurrentPattern['周期音高循环方式']"
-              @input="setField(beatCurrentPattern, '周期音高循环方式', readFieldInput($event, 'text'))"
-            />
-            <span class="form-label">{{ t('tool.beatCycleCount') }}</span>
-            <input
-              type="number"
-              :value="beatCurrentPattern['周期音高循环周期数']"
-              @input="setField(beatCurrentPattern, '周期音高循环周期数', readFieldInput($event, 'number'))"
-            />
+              @change="setField(beatCurrentPattern, '周期音高循环方式', readFieldInput($event, 'text'))"
+            >
+              <option value="自然段">{{ t('tool.beatParagraph') }}</option>
+              <option value="句子">{{ t('tool.beatSentence') }}</option>
+              <option value="n个周期">{{ t('tool.beatCycles') }}</option>
+            </select>
+            <template v-if="beatCurrentPattern['周期音高循环方式'] === 'n个周期'">
+              <span class="form-label">{{ t('tool.beatCycleCount') }}</span>
+              <select
+                :value="beatCurrentPattern['周期音高循环周期数']"
+                @change="setField(beatCurrentPattern, '周期音高循环周期数', readFieldInput($event, 'number'))"
+              >
+                <option v-for="count in 60" :key="count" :value="count">{{ count }}</option>
+              </select>
+            </template>
           </div>
           <div class="form-row">
             <label>
@@ -6376,7 +6826,7 @@ onMounted(() => {
           <input
             type="range"
             min="0"
-            max="2"
+            max="1"
             step="0.01"
             :value="audioPanel['音量']"
             @input="setField(audioPanel, '音量', readFieldInput($event, 'number'))"
@@ -6387,19 +6837,19 @@ onMounted(() => {
           <span class="form-label">{{ t('tool.shift') }}</span>
           <input
             type="range"
-            min="-1"
-            max="1"
-            step="0.05"
+            min="-80000"
+            max="80000"
+            step="1"
             :value="audioPanel['平移']"
             @input="setField(audioPanel, '平移', readFieldInput($event, 'number'))"
           />
-          <button type="button" @click="setField(audioPanel, '平移', -1)">{{ t('tool.shiftMinus') }}</button>
+          <button type="button" @click="setField(audioPanel, '平移', -16000)">{{ t('tool.shiftMinus') }}</button>
           <button type="button" @click="setField(audioPanel, '平移', 0)">{{ t('tool.shiftNone') }}</button>
-          <button type="button" @click="setField(audioPanel, '平移', 1)">{{ t('tool.shiftPlus') }}</button>
-          <span>{{ Number(audioPanel['平移'] ?? 0).toFixed(2) }}</span>
+          <button type="button" @click="setField(audioPanel, '平移', 16000)">{{ t('tool.shiftPlus') }}</button>
+          <span>{{ (Number(audioPanel['平移'] ?? 0)/16000).toFixed(4) + ' s' }}</span>
         </div>
         <div class="form-row audio-preview">
-          <audio v-if="typeof audioPanel['原始数据'] === 'string' && audioPanel['原始数据']" :src="String(audioPanel['原始数据'])" controls></audio>
+          <audio v-if="globalPreview" :src="globalPreview" :volume="Math.min(1, Number(audioPanel.音量))" controls></audio>
         </div>
       </div>
 
@@ -6410,6 +6860,17 @@ onMounted(() => {
           <label><input v-model="dictionaryLanguage" type="radio" value="english" />{{ t('tool.dictEnglish') }}</label>
           <label><input v-model="dictionaryLanguage" type="radio" value="japanese" />{{ t('tool.dictJapanese') }}</label>
           <label><input v-model="dictionaryLanguage" type="radio" value="cantonese" />{{ t('tool.dictCantonese') }}</label>
+        </div>
+        <label class="dictionary-query">
+          {{ t('tool.pronunciationPreview') }}
+          <input v-model="dictionaryText" :placeholder="t('editor.lyricPlaceholder')" />
+        </label>
+        <div class="dictionary-result" aria-live="polite">
+          <span v-for="(part, index) in dictionaryPreview" :key="index" :title="part.origin">
+            <b>{{ part.display }}</b>
+            <small>{{ part.rest ? '—' : part.native }}</small>
+          </span>
+          <span v-if="dictionaryText.trim() && !dictionaryPreview.length">{{ t('tool.noPronunciation') }}</span>
         </div>
         <div v-if="dictionaryLanguage === 'chinese'" class="dictionary-help">
           <p>{{ t('tool.dictChineseHelp1') }}</p>
@@ -6437,86 +6898,44 @@ onMounted(() => {
       </div>
 
       <div v-else-if="toolPanel === 'autocompose'" class="tool-editor-content auto-compose-panel">
-        <div class="auto-compose-hint">{{ t('tool.autoComposeHint') }}</div>
-        <div class="panel-toolbar">
-          <button
-            type="button"
-            :class="{ active: autoComposePanelState?.tab === 'eyes' }"
-            @click="setAutoComposeTab('eyes')"
-          >
-            {{ t('tool.autoComposeEditEyes') }}
-          </button>
-          <button
-            type="button"
-            :class="{ active: autoComposePanelState?.tab === 'potentials' }"
-            @click="setAutoComposeTab('potentials')"
-          >
-            {{ t('tool.autoComposePotential') }}
-          </button>
-        </div>
-        <div v-if="autoComposePanelState && autoComposePanelState.tab === 'eyes'" class="timbre-layout">
-          <div class="arrange-list eye-preset-list">
-            <div
-              v-for="(eye, eyeIndex) in autoComposeEyes"
-              :key="eyeIndex"
-              class="eye-preset-item"
-              :class="{ selected: eyeIndex === autoComposePanelState.selectedEye }"
-              @click="autoComposePanelState.selectedEye = eyeIndex"
-            >
-              <svg
-                v-if="autoComposeEyeThumbs[eyeIndex]"
-                width="150"
-                height="50"
-                class="eye-thumbnail"
-                xmlns="http://www.w3.org/2000/svg"
-                version="1.1"
-              >
-                <polyline
-                  :points="autoComposeEyeThumbs[eyeIndex].points"
-                  fill="none"
-                  stroke="rgb(0 50 0)"
-                  stroke-width="1"
-                />
-                <circle
-                  v-for="(anchor, anchorIndex) in autoComposeEyeThumbs[eyeIndex].anchors"
-                  :key="anchorIndex"
-                  :cx="anchor.x"
-                  :cy="anchor.y"
-                  r="3"
-                  fill="rgba(180, 20, 0, 0.1)"
-                  stroke="rgba(180, 20, 0, 0.6)"
-                  stroke-width="1"
-                />
-              </svg>
-              <div>{{ eye.名称 }}</div>
-            </div>
-            <div class="panel-toolbar">
-              <button type="button" @click="autoComposeEyeAdd">{{ t('tool.eyePresetAdd') }}</button>
-              <button
-                type="button"
-                :disabled="autoComposeEyes.length <= 1"
-                @click="autoComposeEyeDelete"
-              >
-                {{ t('tool.eyePresetDelete') }}
-              </button>
-            </div>
+        <div v-if="!autoComposePanelState?.tab" class="compose-home">
+          <div>{{ t('tool.autoComposeHint') }}</div>
+          <div class="compose-menu">
+            <button v-for="[step, icon, label] in composeMenu" :key="step" type="button"
+              :disabled="step === 'compose' && (busy || converting || !autoComposePanelState?.lines.length)"
+              :title="t(label)" @click="selectComposeStep(step)">
+              <img :src="'/_311/_' + icon + '.png'" width="64" height="64" alt="" />
+              {{ t(label) }}
+            </button>
           </div>
-          <div v-if="autoComposeSelectedEye" class="arrange-detail">
-            <div class="form-row">
-              <span class="form-label">{{ t('tool.name') }}</span>
-              <input
-                type="text"
-                :value="autoComposeSelectedEye.名称"
-                @input="setField(autoComposeSelectedEye, '名称', readFieldInput($event, 'text'))"
-              />
-              <span class="form-label">{{ t('tool.comment') }}</span>
-              <input
-                type="text"
-                class="wide-input"
-                :value="autoComposeSelectedEye.注释"
-                @input="setField(autoComposeSelectedEye, '注释', readFieldInput($event, 'text'))"
-              />
+          <p>{{ t('tool.composeAdvice') }}<br />{{ t('tool.composeEditor') }}</p>
+        </div>
+        <ComposeSteps v-else-if="autoComposePanelState.tab !== 'eyes' && autoComposePanelState.tab !== 'potentials'"
+          :step="autoComposePanelState.tab" :lines="autoComposePanelState.lines"
+          :eyes="autoComposePanelState.eyes" :potentials="autoComposePanelState.potentials" />
+        <div v-else-if="autoComposePanelState.tab === 'eyes'" class="eye-page">
+          <div>{{ t('tool.eyeIntro') }}</div>
+          <section v-for="(eye, i) in autoComposeEyes" :key="i">
+            <div class="eye-info">
+              <label>{{ t('tool.name') }}<input :disabled="defaultEyeNames.includes(eye.名称)" :value="eye.名称" @change="renameEye(eye,$event)" /></label>
+              <label>{{ t('tool.comment') }}<input v-model="eye.注释" :disabled="defaultEyeNames.includes(eye.名称)" /></label>
+              <template v-if="i !== autoComposePanelState.selectedEye">
+                <svg viewBox="0 0 150 50" width="120" height="40" @click="autoComposePanelState.selectedEye = i">
+                  <polyline :points="autoComposeEyeThumbs[i].points" fill="none" stroke="darkgreen" />
+                </svg>
+                <button type="button" :title="t('tool.autoComposeEditEyes')" @click="autoComposePanelState.selectedEye = i"><img src="/_31.png" alt="" /></button>
+                <button type="button" :disabled="defaultEyeNames.includes(eye.名称) || autoComposeEyes.length < 2" :title="t('tool.delete')" @click="autoComposeEyeDelete(i)"><img src="/_21.png" alt="" /></button>
+              </template>
             </div>
+            <template v-if="i === autoComposePanelState.selectedEye">
+              <div v-if="defaultEyeNames.includes(eye.名称)" class="eye-warning">
+                <img src="/_602.png" width="32" height="32" alt="" />{{ t('tool.eyeLocked') }}
+              </div>
+              <CurvePlot :eye="eye" :locked="defaultEyeNames.includes(eye.名称)" />
+              <button type="button" @click="duplicateEye(i)">{{ t('tool.copy') }}</button>
+              <button type="button" :disabled="defaultEyeNames.includes(eye.名称) || autoComposeEyes.length < 2" @click="autoComposeEyeDelete(i)">{{ t('tool.eyePresetDelete') }}</button>
+              <details v-if="!defaultEyeNames.includes(eye.名称)">
+                <summary>{{ t('editor.eyeCurveDetail') }}</summary>
             <div
               v-for="(segment, segmentIndex) in autoComposeSelectedSegments"
               :key="segmentIndex"
@@ -6594,12 +7013,15 @@ onMounted(() => {
               </div>
             </div>
             <button type="button" @click="autoComposeSegmentAdd">{{ t('tool.eyeSegmentAdd') }}</button>
-          </div>
+              </details>
+            </template>
+          </section>
+          <button type="button" :title="t('tool.eyePresetAdd')" @click="autoComposeEyeAdd"><img src="/_0.png" width="25" height="25" alt="" />{{ t('tool.eyePresetAdd') }}</button>
         </div>
-        <div
-          v-else-if="autoComposePanelState && autoComposePanelState.tab === 'potentials'"
-          class="timbre-layout"
-        >
+        <template v-else>
+          <div>{{ t('tool.forceIntro') }}</div>
+          <CurvePlot :potentials="autoComposePotentials" />
+          <div class="timbre-layout">
           <div class="arrange-list eye-preset-list">
             <div
               v-for="(curve, curveIndex) in autoComposePotentials"
@@ -6678,6 +7100,7 @@ onMounted(() => {
             </div>
           </div>
         </div>
+        </template>
       </div>
     </div>
 
@@ -6767,6 +7190,14 @@ onMounted(() => {
   padding-bottom: 150px;
 }
 
+.tone-avatar { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; z-index: -1; }
+.tone-tools { display: flex; align-items: center; gap: 18px; margin-bottom: 12px; }
+.tone-tools button { border: 0; background: transparent; font: inherit; cursor: pointer; }
+.tone-error { color: darkred; }
+@media(min-width: 1380px) {
+  .tone-tools { position: fixed; top: 0; right: 95px; }
+  .tone-tools + .timbre-layout { margin-top: 40px; }
+}
 .tool-editor-overlay {
   position: fixed;
   inset: 0;
@@ -6941,6 +7372,36 @@ onMounted(() => {
   padding-right: 20px;
 }
 
+.dictionary-query {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.dictionary-query input {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+}
+
+.dictionary-result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 10px 0;
+  max-height: 150px;
+  overflow: auto;
+}
+
+.dictionary-result span {
+  display: grid;
+  text-align: center;
+  padding: 4px 8px;
+  background: #fff;
+  color: #24364a;
+  border: 1px solid #a3b4bf;
+}
+
 .dictionary-help p {
   text-indent: 2em;
   margin: 6px 0;
@@ -7085,15 +7546,62 @@ onMounted(() => {
   font-size: 12px;
 }
 
-.auto-compose-panel .panel-toolbar button.active {
+.compose-overlay .tool-editor-bg { object-fit: fill; }
+.compose-overlay .tool-editor-title {
+  font-size: 2em;
   font-weight: bold;
-  background: rgb(200 200 255 / 0.6);
+  margin: 12px 150px 46px;
+}
+.compose-overlay .tool-editor-back {
+  position: sticky;
+  top: 0;
+  height: 0;
+  z-index: 2;
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+  padding-right: 24px;
+  box-sizing: border-box;
+}
+.compose-overlay .tool-editor-back-btn { position: static; }
+.compose-overlay .tool-editor-back-btn img { display: block; }
+.compose-overlay .tool-editor-back-btn br { display: none; }
+.compose-save, .compose-menu button {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.compose-save { height: fit-content; }
+.compose-menu button:disabled { opacity: .55; cursor: default; }
+.compose-menu button:hover:not(:disabled), .compose-save:hover { background: #ffffff80; }
+.compose-save img, .compose-menu img { display: block; margin: auto; }
+.compose-home { margin: 0 -16px; }
+.compose-menu { display: flex; flex-wrap: wrap; gap: 18px; margin: 22px 0 48px; }
+.compose-home p { text-align: right; font-size: small; line-height: 1.5; color: #0008; }
+@media (max-width: 640px) {
+  .compose-overlay .tool-editor-title { margin: 0 0 20px; padding-top: 60px; }
 }
 
-.auto-compose-hint {
-  margin: 4px 0 10px;
+.compose-sub .tool-editor-bg { opacity: .9; }
+.compose-sub .tool-editor-title {
+  display: flex; justify-content: center; align-items: center; gap: 18px;
+  height: 60px; position: sticky; top: 0; margin: 0 0 20px;
+  border: 2px outset; border-radius: 10px; font-weight: normal;
+  backdrop-filter: blur(10px); z-index: 2;
 }
-
+.compose-sub .tool-editor-back { z-index: 5; }
+.compose-sub .tool-editor-content { padding-inline: 0; }
+.eye-info { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 24px 0; }
+.eye-info input { width: 120px; box-sizing: border-box; }
+.eye-info label + label input { width: 300px; }
+.eye-info button, .eye-page > button { border: 0; background: none; padding: 0; cursor: pointer; }
+.eye-info button img { width: 16px; height: 16px; }
+.eye-info button:disabled { cursor: not-allowed; filter: grayscale(1); }
+.eye-warning { display: inline-block; position: sticky; top: 64px; padding: 10px; background: #c8ff004d; border-bottom: 1px solid #ccc; font-size: larger; z-index: 1; }
 .eye-preset-list {
   width: 190px;
 }

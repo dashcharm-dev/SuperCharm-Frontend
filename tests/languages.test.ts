@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createPhonemizerData } from '../src/core/phonemizer';
-import { applyLyricToRow, createBlankRow } from '../src/core/lyrics';
+import { analyzeLyrics, applyLyricToRow, createBlankRow } from '../src/core/lyrics';
 import { setJapaneseTokenizer } from '../src/core/japaneseTokenizer';
 import type { G2pTable, PhonemizerData, StageTemplate } from '../src/core/types';
 
@@ -200,6 +200,28 @@ describe('multilingual lyric parsing', () => {
     const results = legacy?.generate?.(notes, 'japanese');
     expect(results).toBeTruthy();
     expect(results?.[0]?.detail).toBeTruthy();
+  });
+
+  it('handles compact English punctuation and full-width contractions', () => {
+    const parts = analyzeLyrics('Ｄｏｎ’ｔ,stop..now', 'english', data);
+    expect(parts.filter((part) => !part.continuation).map((part) => part.origin))
+      .toEqual(["Don't", ',', 'stop', '.', '.', 'now']);
+    expect(parts.filter((part) => part.rest)).toHaveLength(3);
+    expect(parts[0].native).toBe(analyzeLyrics("Don't", 'english', data)[0].native);
+  });
+
+  it('keeps hyphens in spelling but out of phonemes', () => {
+    const joined = analyzeLyrics('hello-world', 'english', data);
+    expect(joined.map((part) => part.display).join('')).toBe('hello-world');
+    expect(joined.map((part) => part.native))
+      .toEqual(analyzeLyrics('hello world', 'english', data).map((part) => part.native));
+  });
+
+  it('normalizes half-width voiced kana and keeps long vowels in mixed lyrics', () => {
+    const parts = analyzeLyrics('ｹﾞｰﾑ hello', 'japanese', data);
+    expect(parts.slice(0, 3).map((part) => part.native)).toEqual(['ゲ', 'ー', 'ム']);
+    expect(parts[1].nucleus).toBe(parts[0].nucleus);
+    expect(parts[3].origin).toBe('hello');
   });
 
   it('reads Japanese kanji words with kuromoji readings', () => {

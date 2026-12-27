@@ -332,7 +332,7 @@ function onRollTouch(event: TouchEvent) {
   const strip = scoreStrip.value;
   // Some mobile browsers ignore touch-action on individual SVG shapes.
   if (event.cancelable && !panOnly.value && event.target instanceof Element &&
-      event.target.closest('.staff-note, .duration-hit, .score-svg circle, .staff-marker')) {
+      (cancelTechniqueDrag || event.target.closest('.staff-note, .duration-hit, .score-svg circle, .staff-marker'))) {
     event.preventDefault();
   }
   if (!strip || event.touches.length !== 2) {
@@ -341,6 +341,7 @@ function onRollTouch(event: TouchEvent) {
   }
   if (event.cancelable) event.preventDefault();
   cancelNoteDrag?.();
+  cancelTechniqueDrag?.();
   const [a, b] = Array.from(event.touches);
   const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
   const x = (a.clientX + b.clientX) / 2 - strip.getBoundingClientRect().left;
@@ -1897,6 +1898,7 @@ function commitTechniqueEdit(row: RowView) {
   }
   clearExport();
   pushProjectHistory();
+  saveTempProject();
 }
 
 function applyMarkerToRaw(raw: Record<string, unknown>, marker: RowMarkerView) {
@@ -2212,12 +2214,73 @@ const markerToolButtonTitle = computed(() =>
   markerDragPreviewVisible.value ? t('editor.markerDragTitle') : t('editor.mark'),
 );
 
+let cancelTechniqueDrag: (() => void) | undefined;
+const techniqueDropX = ref<number | null>(null);
+
+function trackTechniquePointer(
+  event: PointerEvent,
+  move: (e: PointerEvent) => void,
+  complete: (e: PointerEvent) => void,
+  rollback: () => void,
+) {
+  const target = event.currentTarget as Element;
+  const id = event.pointerId;
+  const onMove = (e: PointerEvent) => {
+    if (e.pointerId === id) move(e);
+  };
+  const finish = (e?: PointerEvent) => {
+    if (e && e.pointerId !== id) return;
+    cancelTechniqueDrag = undefined;
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', finish);
+    window.removeEventListener('pointercancel', finish);
+    window.removeEventListener('lostpointercapture', finish);
+    if (target.hasPointerCapture(id)) target.releasePointerCapture(id);
+    if (e?.type === 'pointerup') complete(e);
+    else rollback();
+  };
+  target.setPointerCapture(id);
+  cancelTechniqueDrag = () => finish();
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', finish);
+  window.addEventListener('pointercancel', finish);
+  window.addEventListener('lostpointercapture', finish);
+}
+
+// The visible controls are only 6–8 px across. Pick the closest one on
+// touch so overlapping hit areas don't hide neighbouring parameters.
+function pickTechniquePoint(event: PointerEvent) {
+  if (event.pointerType !== 'touch' || panOnly.value || !event.isPrimary) return;
+  const rect = (event.currentTarget as SVGSVGElement).getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  let nearest = 16;
+  let begin: (() => void) | undefined;
+  for (const handle of techniqueHandles.value) {
+    const distance = Math.hypot(x - handle.cx, y - handle.cy);
+    if (distance < nearest) {
+      nearest = distance;
+      begin = () => startTechniqueHandleDrag(event, handle);
+    }
+  }
+  for (const control of techniqueControls.value) {
+    const distance = Math.hypot(x - control.x, y - control.y);
+    if (distance < nearest) {
+      nearest = distance;
+      begin = () => startTechniqueControlDrag(event, control);
+    }
+  }
+  begin?.();
+}
+
 function startTechniqueHandleDrag(event: PointerEvent, handle: TechniqueHandle) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || !event.isPrimary || panOnly.value || cancelTechniqueDrag) return;
+  finishPendingLyrics();
   const row = activeRow.value;
   if (!row) return;
   const tech = row.techniques[handle.eventIndex];
   if (!tech) return;
+  const snapshot = { ...tech };
   const target = event.currentTarget as Element | null;
   const svg = target?.closest('svg') as SVGSVGElement | null;
   if (!svg) return;
@@ -2280,23 +2343,20 @@ function startTechniqueHandleDrag(event: PointerEvent, handle: TechniqueHandle) 
       tech.peak = clampNumber(tech.peak + invDelta, 0, 1);
     }
   };
-  const onUp = () => {
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onUp);
-    window.removeEventListener('pointercancel', onUp);
-    commitTechniqueEdit(row);
-  };
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onUp);
-  window.addEventListener('pointercancel', onUp);
+  trackTechniquePointer(event, onMove, () => {
+    const keys = Object.keys(snapshot) as (keyof RowTechniqueView)[];
+    if (keys.some(key => tech[key] !== snapshot[key])) commitTechniqueEdit(row);
+  }, () => Object.assign(tech, snapshot));
 }
 
 function startTechniqueControlDrag(event: PointerEvent, control: TechniqueControl) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || !event.isPrimary || panOnly.value || cancelTechniqueDrag) return;
+  finishPendingLyrics();
   const row = activeRow.value;
   if (!row) return;
   const tech = row.techniques[control.eventIndex];
   if (!tech) return;
+  const snapshot = { ...tech };
   const target = event.currentTarget as Element | null;
   const svg = target?.closest('svg') as SVGSVGElement | null;
   if (!svg) return;
@@ -2373,25 +2433,25 @@ function startTechniqueControlDrag(event: PointerEvent, control: TechniqueContro
       }
     }
   };
-  const onUp = () => {
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onUp);
-    window.removeEventListener('pointercancel', onUp);
-    commitTechniqueEdit(row);
-  };
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onUp);
-  window.addEventListener('pointercancel', onUp);
+  trackTechniquePointer(event, onMove, () => {
+    const keys = Object.keys(snapshot) as (keyof RowTechniqueView)[];
+    if (keys.some(key => tech[key] !== snapshot[key])) commitTechniqueEdit(row);
+  }, () => Object.assign(tech, snapshot));
 }
 
 function startTechniqueCreateDrag(event: PointerEvent, type: string) {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || !event.isPrimary || panOnly.value || cancelTechniqueDrag) return;
+  finishPendingLyrics();
   const row = activeRow.value;
   if (!row) return;
   const svg = document.querySelector('.technique-svg') as SVGSVGElement | null;
   if (!svg) return;
   event.preventDefault();
   document.body.style.cursor = 'grabbing';
+  const reset = () => {
+    techniqueDropX.value = null;
+    document.body.style.cursor = '';
+  };
   const onMove = (moveEvent: PointerEvent) => {
     const rect = svg.getBoundingClientRect();
     const inside =
@@ -2399,13 +2459,11 @@ function startTechniqueCreateDrag(event: PointerEvent, type: string) {
       moveEvent.clientX <= rect.right &&
       moveEvent.clientY >= rect.top &&
       moveEvent.clientY <= rect.bottom;
+    techniqueDropX.value = inside ? moveEvent.clientX - rect.left : null;
     document.body.style.cursor = inside ? 'crosshair' : 'grabbing';
   };
   const onUp = (upEvent: PointerEvent) => {
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onUp);
-    window.removeEventListener('pointercancel', onUp);
-    document.body.style.cursor = '';
+    reset();
     const rect = svg.getBoundingClientRect();
     if (!rect.width || !rect.height) return;
     if (
@@ -2441,12 +2499,11 @@ function startTechniqueCreateDrag(event: PointerEvent, type: string) {
       driveGain: 1,
       driveSharp: 0.75,
     };
+    if (techniqueView.value !== type) techniqueView.value = 'techniques';
     row.techniques.push(tech);
     commitTechniqueEdit(row);
   };
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onUp);
-  window.addEventListener('pointercancel', onUp);
+  trackTechniquePointer(event, onMove, onUp, reset);
 }
 
 const playheadX = computed<number | null>(() => {
@@ -5866,6 +5923,7 @@ onMounted(() => {
           <div class="technique-line">
             <svg
               class="technique-svg"
+              @pointerdown.capture="pickTechniquePoint"
               :width="staffWidth"
               :height="techniqueHeight"
               :viewBox="`0 0 ${staffWidth} ${techniqueHeight}`"
@@ -5907,6 +5965,8 @@ onMounted(() => {
                 :stroke="curve.stroke"
                 stroke-width="1"
               />
+              <line v-if="techniqueDropX !== null" :x1="techniqueDropX" :x2="techniqueDropX"
+                y1="0" :y2="techniqueHeight" stroke="#176e50" stroke-width="2" pointer-events="none" />
               <circle
                 v-for="handle in techniqueHandles"
                 :key="handle.key"
@@ -5963,7 +6023,7 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="technique-toolbar">
+        <div class="technique-toolbar" :class="{ 'pan-only': panOnly }">
           <span class="tech-mode-group">
             <span class="tech-mode-row">
               <img src="/_592.png" alt="" />
@@ -5978,7 +6038,7 @@ onMounted(() => {
           </span>
           <span v-for="tech in techniqueToolbarItems" :key="tech.key" class="technique-item">
             <span class="technique-drag" @pointerdown="startTechniqueCreateDrag($event, tech.key)">
-              <img :src="tech.icon" alt="" /><br />
+              <img :src="tech.icon" draggable="false" alt="" /><br />
               <span>{{ t(tech.labelKey) }}{{ 'suffix' in tech ? tech.suffix : '' }}</span>
             </span>
             <select
@@ -8254,6 +8314,8 @@ onMounted(() => {
 .score-strip.pan-only svg { pointer-events: none; }
 @media (max-width: 760px), (any-pointer: coarse) {
   .pitch-hit { display: block; }
+  .technique-svg circle { r: 5px; }
+  .technique-drag { min-width: 44px; -webkit-touch-callout: none; }
   .duration-hit { stroke-width: 26px; }
   .roll-tools {
     display: flex;
@@ -8503,6 +8565,12 @@ onMounted(() => {
   user-select: none;
 }
 
+.technique-toolbar.pan-only .technique-drag {
+  opacity: .45;
+  touch-action: auto;
+  cursor: default;
+}
+.technique-drag > * { pointer-events: none; }
 .technique-drag img {
   width: 32px;
   height: 32px;
@@ -8985,7 +9053,19 @@ onMounted(() => {
   .lyric-label { line-height: 44px; }
   .lyric-input { min-height: 40px; background: rgb(255 255 255 / 40%); }
   .row-line { line-height: 2; overflow-wrap: anywhere; }
-  .technique-toolbar, .score-head { overflow-x: auto; }
+  .score-head { overflow-x: auto; }
+  .technique-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px 5px;
+    overflow: visible;
+    white-space: normal;
+  }
+  .tech-mode-group { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 8px; }
+  .technique-item { max-width: 94px; overflow-wrap: anywhere; }
+  .technique-item .tech-timbre-select { display: block; margin: 0 auto; }
+  .tech-timbre-select + br { display: none; }
   .row-actions { flex-wrap: wrap; justify-content: center; }
   .row-params { justify-content: center; }
   .row-params-col { flex-wrap: wrap; }

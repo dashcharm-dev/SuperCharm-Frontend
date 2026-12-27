@@ -112,22 +112,111 @@ def classic(bank, notes, pitches, length):
     return output
 
 
-def session(file):
-    import onnxruntime as ort
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 4
-    # Several legacy ONNX exports crash ORT's graph optimizer during session creation.
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
-    return ort.InferenceSession(str(file), opts, providers=['CPUExecutionProvider'])
+def options():
+    from voicebanks import read_yaml
+    path = Path(__file__).resolve().parent.parent / 'config.yaml'
+    return read_yaml(path).get('onnx') or {}
 
 
 @lru_cache(maxsize=1)
-def models(acoustic, vocoder):
-    return session(acoustic), session(vocoder)
+def runtime():
+    cfg = options()
+    local = Path(__file__).resolve().parent.parent / '.runtime.local'
+    if local.is_dir() and cfg.get('provider', 'auto').lower() in ('auto', 'directml'):
+        sys.path.insert(0, str(local))
+    import onnxruntime as ort
+    return ort, cfg
+
+
+def session(file, cpu=False):
+    ort, cfg = runtime()
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 4
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    providers = ['CPUExecutionProvider']
+    requested = cfg.get('provider', 'auto').lower()
+    for name, provider in [('cuda', 'CUDAExecutionProvider'), ('directml', 'DmlExecutionProvider')]:
+        if not cpu and requested in ('auto', name) and provider in ort.get_available_providers():
+            providers.insert(0, (provider, {'device_id': int(cfg.get('device_id', 0))}))
+            if name == 'directml':
+                opts.enable_mem_pattern = False
+                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            break
+    try:
+        result = ort.InferenceSession(str(file), opts, providers=providers)
+    except Exception:
+        if len(providers) == 1:
+            raise
+        return session(file, True)
+    print(file.name, result.get_providers()[0], file=sys.stderr, flush=True)
+    return result
+
+
+@lru_cache(maxsize=1)
+def duration_models(encoder, predictor):
+    return session(encoder, True), session(predictor, True)
+
+
+def allocate(words, pair, frame):
+    # word_div groups phonemes by syllable. Keep every word boundary on the score.
+    counts = [len(seq) for seq, _, _ in words]
+    predicted = None
+    if pair:
+        encoder, predictor, vocab, unit = pair
+        try:
+            enc, dur = duration_models(encoder, predictor)
+            tokens = [vocab[p] for seq, _, _ in words for p in seq]
+            word_dur = [max(1, round(n * frame / unit)) for _, n, _ in words]
+            midi = [round(m) for seq, _, m in words for _ in seq]
+            features = enc.run(None, dict(tokens=np.array([tokens], np.int64),
+                word_div=np.array([counts], np.int64), word_dur=np.array([word_dur], np.int64)))
+            inputs = dict(zip([i.name for i in enc.get_outputs()], features))
+            inputs['ph_midi'] = np.array([midi], np.int64)
+            predicted = dur.run(None, inputs)[0].reshape(-1)
+            if len(predicted) != len(tokens) or not np.isfinite(predicted).all():
+                raise ValueError('invalid predicted durations')
+        except Exception as exc:
+            print('Duration fallback:', exc, file=sys.stderr)
+            predicted = None
+    offset = 0
+    durations = []
+    for seq, n, _ in words:
+        size = len(seq)
+        if size == 1:
+            durations.append(n)
+        elif predicted is not None:
+            weights = np.maximum(predicted[offset:offset + size], .001)
+            cuts = np.rint(np.cumsum(weights) / weights.sum() * (n - size)).astype(int)
+            durations.extend((1 + np.diff(np.r_[0, cuts])).tolist())
+        else:
+            # Fricatives and aspirated initials take longer than stops.
+            onset = .105 if seq[0] in ('sh','ch','s','x','f','h','q','t','p','k','c') else .065
+            count = max(1, min(round(onset / frame), n // size))
+            durations.extend([count] * (size - 1) + [n - count * (size - 1)])
+        offset += size
+    return durations
+
+
+@lru_cache(maxsize=1)
+def models(acoustic, vocoder, cpu=False):
+    return session(acoustic, cpu), session(vocoder, cpu)
 
 
 def diffuse(bank, notes, pitches, length):
     acoustic, vocoder = models(bank['model'], bank['vocoder'])
+    try:
+        return synthesize_groups(bank, notes, pitches, length, acoustic, vocoder)
+    except (ValueError, KeyError):
+        raise
+    except Exception as exc:
+        if all(m.get_providers() == ['CPUExecutionProvider'] for m in (acoustic, vocoder)):
+            raise
+        print('GPU inference failed, retrying on CPU:', exc, file=sys.stderr)
+        cpu = models(bank['model'], bank['vocoder'], True)
+        return synthesize_groups(bank, notes, pitches, length, *cpu)
+
+
+def synthesize_groups(bank, notes, pitches, length, acoustic, vocoder):
     settings, vocab = bank['settings'], bank['vocab']
     rate = int(settings['sample_rate'])
     frame = int(settings['hop_size']) / rate
@@ -140,25 +229,20 @@ def diffuse(bank, notes, pitches, length):
         groups[-1].append(note)
     for group in groups:
         origin = group[0][0] - 8 * frame
-        tokens, durations = [], []
-
-        def add(phone, count):
-            if count > 0:
-                tokens.append(vocab[phone])
-                durations.append(count)
+        words = []
 
         cursor = 0
         for start, end, midi, text in group:
             seq = phones(text, vocab)
             a = max(cursor, round((start - origin) / frame))
             b = max(a + len(seq), round((end - origin) / frame))
-            add('SP', a - cursor)
-            onset = max(1, min(6, (b - a) // len(seq)))
-            for phone in seq[:-1]:
-                add(phone, onset)
-            add(seq[-1], b - a - onset * (len(seq) - 1))
+            if a > cursor:
+                words.append((['SP'], a - cursor, midi))
+            words.append((seq, b - a, midi))
             cursor = b
-        add('SP', 8)
+        words.append((['SP'], 8, group[-1][2]))
+        tokens = [vocab[p] for seq, _, _ in words for p in seq]
+        durations = allocate(words, bank['duration'] if runtime()[1].get('use_duration', True) else None, frame)
         times = origin + np.arange(cursor + 8) * frame
         f0 = pitch_curve(pitches, times).astype(np.float32)[None, :]
         depth = bank['cfg'].get('max_depth') or 1000

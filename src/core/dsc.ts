@@ -315,6 +315,33 @@ function templateBakedSegment(stage: StageTemplateStage): BakedStageSegment {
   return segment;
 }
 
+export function editableStages(lyric: string, syllable: Dict, data: PhonemizerData): Dict[] {
+  const detail = syllable['发音详细参数'];
+  const stored = isDict(detail) ? detail['核心发音小段数组'] : null;
+  if (Array.isArray(stored) && stored.some(isDict)) return stored.filter(isDict);
+  const template = templateForNote(lyric, syllable, data);
+  if (!template?.stages.length) {
+    const symbol = textOrEmpty(syllable['核心元音']) || lyric;
+    return [{ 类型: '普通声带音', 开始音标: symbol, 结束音标: symbol, 持续时间: 1000 }];
+  }
+  return template.stages.map(stage => {
+    const [a, b, c] = templateBakedSegment(stage).volume_envelope ?? [];
+    return {
+      类型: stage.stageType, 开始音标: stage.startKey, 结束音标: stage.endKey,
+      持续时间: stage.geo, 继续: !!stage.cfl, 待续: !!stage.ctr,
+      清擦音实际长度: num(stage.cfGeo), 浊辅音前声带音实际长度: num(stage.preVoicedGeo),
+      开始控制点时间: num(stage.sct), 开始控制点频率: num(stage.scf),
+      结束控制点时间: num(stage.ect), 结束控制点频率: num(stage.ecf),
+      音量包络: a && b && c ? {
+        开始位置x: a.x, 开始位置y: a.y, 开始方向相对x: a.right_dx, 开始方向相对y: a.right_dy,
+        中间位置x: b.x, 中间位置y: b.y, 中间左方向相对x: b.left_dx, 中间左方向相对y: b.left_dy,
+        中间右方向相对x: b.right_dx, 中间右方向相对y: b.right_dy,
+        结束位置x: c.x, 结束位置y: c.y, 结束方向相对x: c.left_dx, 结束方向相对y: c.left_dy,
+      } : undefined,
+    };
+  });
+}
+
 function templateForNote(
   lyric: string,
   syllable: Dict,

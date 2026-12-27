@@ -30,8 +30,18 @@ vocoder_root: 'D:\Banks\Dependencies'
 - 启动时递归识别 character.txt 或 character.yaml。修改配置或声库后重启前端服务。只使用可信来源的模型和声音素材，声库放在项目目录以外。配置文件不提交，非回环监听不启用本地引擎。
 - 传统声库读取 oto.ini、prefix.map、prefix/*.map 和常用 subbanks 音域，使用 WORLD 处理音高、辅音和时长。优先匹配歌词别名，其次尝试普通话拼音。⚠ 表示有条目无法使用，悬停可看数量。缺失别名会终止该次转换。
 - DiffSinger 使用 dsconfig.yaml 指定的声学模型、音素表及 ONNX 声码器。优先使用库内 dsvocoder，否则在 vocoder_root 下按名称查找，默认使用 Singers 的同级 Dependencies。支持本机测试的中文音素表、speedup 和 steps 输入。空闲 60 秒后释放模型。
-- 当前为独立 CPU 实现，使用谱面时长和音高，支持连音。暂未实现独立时长、音高、方差预测器、多说话人嵌入、完整多语种音素器、VCV/跨音符拼接规则和全部技巧。单行最长 900 秒，单音节最长 60 秒。传统声库及模型覆盖范围取决于具体素材。
+- 当前为独立实现，使用谱面时长和音高，支持连音。自动识别配套的 linguistic 和 dur 模型进行音素时长预测，缺失时使用规则分配。暂未实现独立音高、方差预测器、多说话人嵌入、完整多语种音素器、VCV/跨音符拼接规则和全部技巧。单行最长 900 秒，单音节最长 60 秒。传统声库及模型覆盖范围取决于具体素材。
 - 运行 `python -B server/test_singers.py` 测试解析和合成。设置环境变量 SINGER_TEST_CONFIG 为 config.yaml 后还会逐库合成短音并检查采样率、时长和非静音。
+
+### 本地 GPU 推理
+
+Windows 可在项目根目录运行以下命令，单独安装 DirectML，保留原来的 CPU 环境。
+
+~~~powershell
+python -m pip install --target .runtime.local --no-deps onnxruntime-directml==1.21.0
+~~~
+
+按 config.example.yaml 添加 onnx 段，provider 可选 auto、directml、cuda、cpu。device_id 是当前机器的适配器编号，双显卡机器可分别试 0、1。CUDA 需要另行准备兼容的 onnxruntime-gpu 和 CUDA 运行库，建议通过 SINGER_PYTHON 指定专用环境并避免同时加载 DirectML。声学模型和声码器优先使用所选设备，实际执行提供程序会打印在启动终端中。时长模型和传统声库使用 CPU。use_duration 默认开启，可关闭以对比规则分配。修改后重启本地服务。
 
 ## 与后端的关系
 

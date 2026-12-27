@@ -5,7 +5,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createPhonemizerData } from '../src/core/phonemizer';
-import { interpretProject, parseDscText } from '../src/core/dsc';
+import { editableStages, interpretProject, parseDscText } from '../src/core/dsc';
 import type { G2pTable, PhonemizerData } from '../src/core/types';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,6 +29,19 @@ interface GoldenPlan {
 }
 
 describe('dsc standard-request conversion', () => {
+  it('round-trips edited stage geometry and keeps the source template intact', () => {
+    const data = loadData();
+    data.stageTemplates = JSON.parse(fs.readFileSync(
+      path.join(ROOT, 'public/data/mandarin-stage-templates.json'), 'utf8')).templates;
+    const stages = editableStages('公', { 原生表音法的音节: 'gong1' }, data);
+    expect(stages).toHaveLength(3);
+    expect(stages[0].音量包络).toHaveProperty('中间位置x');
+    stages[2].开始控制点时间 = .42;
+    const syllable = JSON.parse(JSON.stringify({ 发音详细参数: { 核心发音小段数组: stages } }));
+    expect(editableStages('公', syllable, data)[2].开始控制点时间).toBe(.42);
+    expect(data.stageTemplates?.gong.stages[2].sct).toBe(.3);
+  });
+
   it('matches the Python dsc_interpreter golden plan', () => {
     const data = loadData();
     const projectText = fs.readFileSync(

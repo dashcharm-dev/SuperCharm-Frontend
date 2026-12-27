@@ -40,7 +40,10 @@ function startWorker(id, root, deps) {
   let idle;
   let pending;
   let stderr = '';
-  child.stderr.setEncoding('utf8').on('data', text => { stderr = (stderr + text).slice(-2048); });
+  child.stderr.setEncoding('utf8').on('data', text => {
+    process.stderr.write(text);
+    stderr = (stderr + text).slice(-2048);
+  });
   function stop(error) {
     clearTimeout(idle);
     if (!child.killed) child.kill();

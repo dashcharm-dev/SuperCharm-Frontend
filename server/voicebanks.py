@@ -17,14 +17,26 @@ def inside(root, name):
     return file
 
 
-def decoded(file, encoding):
+def decoded(file, encoding, samples=None):
     data = file.read_bytes()
     charset = re.search(rb'(?m)^#Charset:\s*([-\w]+)', data[:1024])
     if charset:
         encoding = charset[1].decode()
     if data.startswith(b'\xef\xbb\xbf'):
         encoding = 'utf-8-sig'
-    return data.decode(encoding, errors='replace').splitlines()
+    for raw in data.splitlines():
+        line = raw.decode(encoding, errors='replace')
+        if samples and '=' in line and line.split('=', 1)[0].strip().casefold() not in samples:
+            # Mixed encodings occur even within one oto.ini. Require a real match.
+            for codec in ('utf-8-sig', 'gb18030', 'cp932'):
+                try:
+                    candidate = raw.decode(codec)
+                except UnicodeError:
+                    continue
+                if candidate.split('=', 1)[0].strip().casefold() in samples:
+                    line = candidate
+                    break
+        yield line
 
 
 def classic(root, cfg, encoding):
@@ -39,9 +51,9 @@ def classic(root, cfg, encoding):
     for oto in sorted(root.rglob('oto.ini')):
         folder = oto.parent
         samples = {p.name.casefold(): p for p in folder.iterdir()
-                   if p.suffix.lower() == '.wav' and p.is_file()}
+                   if p.name.lower().endswith('.wav') and p.is_file()}
         known = {}
-        for line in decoded(oto, encoding):
+        for line in decoded(oto, encoding, samples):
             if '=' not in line or line.startswith('#'):
                 continue
             name, fields = line.split('=', 1)
@@ -65,6 +77,23 @@ def classic(root, cfg, encoding):
     return dict(aliases=aliases, maps=maps, invalid=invalid, subbanks=cfg.get('subbanks') or [])
 
 
+def duration_pair(root):
+    # Some distributions rename dsdur. Prefer a complete dedicated pair.
+    for folder in [root / 'dsdur', root, *sorted(root.iterdir())]:
+        try:
+            cfg = read_yaml(folder / 'dsconfig.yaml')
+            if not cfg.get('dur') or not cfg.get('linguistic'):
+                continue
+            encoder, predictor, table = (inside(folder, cfg[k]) for k in ('linguistic', 'dur', 'phonemes'))
+            if encoder == predictor or not encoder.is_file() or not predictor.is_file():
+                continue
+            vocab = {p.strip(): i for i, p in enumerate(table.read_text('utf-8-sig').splitlines()) if p.strip()}
+            return encoder, predictor, vocab, cfg.get('hop_size', 512) / cfg.get('sample_rate', 44100)
+        except (ValueError, KeyError, OSError, yaml.YAMLError, ZeroDivisionError):
+            continue
+    return None
+
+
 def diffusion(root, dependencies):
     cfg = read_yaml(root / 'dsconfig.yaml')
     model = inside(root, cfg['acoustic'])
@@ -80,7 +109,7 @@ def diffusion(root, dependencies):
     for path in (model, vocoder):
         if not path.is_file():
             raise ValueError('Missing model ' + path.name)
-    return dict(model=model, vocab=vocab, vocoder=vocoder, settings=settings, cfg=cfg)
+    return dict(duration=duration_pair(root), model=model, vocab=vocab, vocoder=vocoder, settings=settings, cfg=cfg)
 
 
 def load(root, dependencies):
@@ -105,7 +134,8 @@ def load(root, dependencies):
         summary.update(count=len(data['aliases']), invalid=data['invalid'])
     elif kind == 'diffsinger':
         data = diffusion(root, dependencies)
-        summary.update(count=len(data['vocab']), acoustic=data['model'].name,
+        summary.update(duration=data['duration'][1].name if data['duration'] else None,
+                       count=len(data['vocab']), acoustic=data['model'].name,
                        vocoder=data['vocoder'].name)
     else:
         raise ValueError('Unsupported singer type')

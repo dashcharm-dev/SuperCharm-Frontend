@@ -5,7 +5,7 @@ import type { Locale, MessageKey } from './i18n';
 import './core/plugins';
 import { audioUrl, decodeGlobalAudio, mixGlobalAudio, normalizeAudio, type GlobalLane } from './core/globalAudio';
 import { requestBackendSynthesis, requestHealth, requestMidiSynthesis } from './bridge/api';
-import { parseDscText } from './core/dsc';
+import { editableStages, parseDscText } from './core/dsc';
 import { buildMidiFile } from './core/midiExport';
 import { buildSimplifiedProject } from './core/simpleExport';
 import { buildUfdata } from './core/ufdata';
@@ -47,7 +47,7 @@ import { decodeWavPcm16, encodeWavPcm16 } from './core/wav';
 import { applyAmplitudeEnvelope, applyEcho, softLimitSample } from './core/exportChain';
 import { ProjectHistory } from './core/projectHistory';
 import { readScoreNotesClipboard, writeScoreNotesClipboard } from './core/noteClipboard';
-import type { InstrumentRowPlan } from './core/types';
+import type { PhonemizerData, InstrumentRowPlan } from './core/types';
 
 interface PanelState {
   title: string;
@@ -542,6 +542,33 @@ const annotateResizeCursor = computed(() => {
   if (shift) return 'e-resize';
   return 'url("/_503.cur"), e-resize';
 });
+const DictionEditor = defineAsyncComponent(() => import('./DictionEditor.vue'));
+const diction = ref<{ title: string; stages: Record<string, unknown>[]; index: number } | null>(null);
+function openDiction(note: StaffNote) {
+  const row = activeRow.value;
+  const item = row?.notes.find(n => n.id === note.key);
+  const data = getActiveG2PEngine().getRuntimeData?.<PhonemizerData>();
+  if (!row || !item || !data || panOnly.value || diction.value) return;
+  const raw = rawNoteAt(row, item.index);
+  const syllable = asDict(raw?.音节发音);
+  if (!raw || raw.连音 || raw.休止符 || syllable.休止符) return;
+  const ipa = ['左附属辅音','左核心辅音','核心元音','右核心辅音','右附属辅音'].map(k => syllable[k]).join('');
+  const title = [note.display, syllable.原生表音法的音节, ipa].filter(Boolean).join('  ');
+  diction.value = { title, stages: cloneValue(editableStages(note.display, syllable, data)), index: item.index };
+}
+function closeDiction(stages?: Record<string, unknown>[]) {
+  const row = activeRow.value;
+  const current = diction.value;
+  diction.value = null;
+  if (!stages || !row || !current) return;
+  const raw = rawNoteAt(row, current.index);
+  if (!raw) return;
+  const syllable = asDict(raw.音节发音);
+  raw.音节发音 = syllable;
+  syllable.发音详细参数 = { ...asDict(syllable.发音详细参数), 核心发音小段数组: cloneValue(stages) };
+  commitNoteEdit(row);
+}
+
 const toolPanel = ref<ToolPanelKind | null>(null);
 const dictionaryText = ref('');
 const dictionaryPreview = computed(() =>
@@ -614,6 +641,7 @@ interface LocalSinger {
   count: number;
   encoding: string;
   invalid?: number;
+  duration?: string;
   acoustic?: string;
   vocoder?: string;
 }
@@ -622,7 +650,7 @@ const singerId = ref(-1);
 const selectedSinger = computed(() => localSingers.value.find(s => s.id === singerId.value));
 const singerInfo = computed(() => {
   const s = selectedSinger.value;
-  return s ? [s.folder, s.author, s.encoding, s.acoustic, s.vocoder,
+  return s ? [s.folder, s.author, s.encoding, s.acoustic, s.duration, s.vocoder,
     s.count + (s.kind === 'classic' ? ' oto' : ' phones'), s.invalid && '⚠ ' + s.invalid].filter(Boolean).join(' · ') : 'SuperCharm';
 });
 
@@ -1784,6 +1812,7 @@ function syncStretchToRaw(
   }
 }
 
+let lastNoteTap: { key: string; time: number } | undefined;
 function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' | 'resize') {
   if (event.button !== 0 || !event.isPrimary || cancelNoteDrag || panOnly.value) return;
   finishPendingLyrics();
@@ -1893,7 +1922,17 @@ function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' |
     commitNoteEdit(row);
   };
   const onEnd = (e: PointerEvent) => {
-    if (e.pointerId === pointerId) finish(e.type !== 'pointerup');
+    if (e.pointerId !== pointerId) return;
+    finish(e.type !== 'pointerup');
+    if (mode !== 'move' || e.pointerType !== 'touch' || e.type !== 'pointerup'
+      || Math.hypot(e.clientX - startX, e.clientY - startY) > 6 || note.midi !== initialMidi) {
+      lastNoteTap = undefined;
+      return;
+    }
+    if (lastNoteTap?.key === staffNote.key && e.timeStamp - lastNoteTap.time < 350) {
+      lastNoteTap = undefined;
+      openDiction(staffNote);
+    } else lastNoteTap = { key: staffNote.key, time: e.timeStamp };
   };
   cancelNoteDrag = () => finish(true);
   target.addEventListener('pointermove', onMove);
@@ -5340,6 +5379,7 @@ onMounted(() => {
     if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) return;
     if (event.isComposing || event.keyCode === 229) return;
     if (!welcomeDismissed.value || panel.value || iframePanel.value) return;
+    if (diction.value) return;
     if (toolPanel.value) closeToolPanel();
     else if (markerEditor.value) closeMarkerEditor();
     else if (fileInfoOpen.value) closeFileInfo();
@@ -5614,7 +5654,7 @@ onMounted(() => {
             <option :value="-1">SuperCharm</option>
             <optgroup v-for="kind in ['classic', 'diffsinger']" :key="kind" :label="kind === 'classic' ? 'UTAU' : 'DiffSinger'">
               <option v-for="bank in localSingers.filter(s => s.kind === kind)" :key="bank.id" :value="bank.id">
-                {{ bank.name }}{{ bank.invalid ? ' ⚠' : '' }}
+                {{ bank.name }}
               </option>
             </optgroup>
           </select>
@@ -5927,6 +5967,7 @@ onMounted(() => {
                 :key="'pitch-' + note.key"
                 class="staff-note"
                 style="cursor: ns-resize"
+                @dblclick.stop.prevent="openDiction(note)"
                 @pointerdown="startNoteDrag($event, note, 'move')"
               >
                 <rect class="pitch-hit" :x="note.x - 16" :y="note.y - 18"
@@ -6632,6 +6673,7 @@ onMounted(() => {
     <img v-if="avatar" class="tone-avatar" :src="avatar" alt="" :style="{
       opacity: timbrePanel.opacity, filter: 'brightness(' + (1+timbrePanel.whitening) + ')',
     }" />
+    <DictionEditor v-if="diction" :title="diction.title" :stages="diction.stages" @close="closeDiction" />
     <div v-if="toolPanel" class="tool-editor-overlay" :class="{ 'compose-overlay': toolPanel === 'autocompose', 'compose-sub': composeSubpage }">
       <img class="tool-editor-bg" :src="toolPanelBg" :style="avatar ? { opacity: .75 } : undefined" alt="" />
       <div class="tool-editor-back">

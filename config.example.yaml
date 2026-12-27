@@ -3,3 +3,8 @@ singers:
   - './Singers'
 # Optional directory containing <vocoder name>/vocoder.yaml and its model.
 # vocoder_root: ./Dependencies
+
+onnx:
+  provider: auto  # auto, directml, cuda, cpu
+  device_id: 0
+  use_duration: true

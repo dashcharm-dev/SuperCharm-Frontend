@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 import soundfile as sf
-from render import phones, render, select_sample
+from render import allocate, phones, render, select_sample
 from voicebanks import scan, load
 
 
@@ -39,6 +39,20 @@ class SingerTests(unittest.TestCase):
         self.assertEqual((len(wave), rate), (8000, 16000))
         self.assertGreater(np.std(wave), .01)
         self.assertFalse(wave[7300:].any())
+
+    def test_mixed_encoding(self):
+        (self.bank / 'character.yaml').write_text('text_file_encoding: utf-8')
+        (self.bank / 'oto.ini').write_bytes('的.wav=de,0,12,0,5,1'.encode('gbk'))
+        (self.bank / '的.wav').touch()
+        summary, data = load(self.bank, self.base)
+        self.assertEqual(summary['invalid'], 0)
+        self.assertEqual(data['aliases']['de'][1][1], 12)
+
+    def test_duration_boundaries(self):
+        words = [(['SP'], 8, 60), (['sh', 'ir'], 36, 60), (['g', 'ong'], 36, 60)]
+        frames = allocate(words, None, 512 / 44100)
+        self.assertEqual(sum(frames), 80)
+        self.assertGreater(frames[1], frames[3])
 
     def test_diffusion_metadata(self):
         root = self.bank

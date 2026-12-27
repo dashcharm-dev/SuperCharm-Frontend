@@ -1,0 +1,133 @@
+/* Animate paint and decoration only. The piano roll, drag handles and playhead
+   always use their current coordinates, including during a gesture. */
+@media (prefers-reduced-motion: no-preference) {
+  .legacy-shell {
+    --editor-ease: cubic-bezier(.2, .78, .25, 1);
+    --editor-spring: cubic-bezier(.2, .9, .3, 1.25);
+  }
+
+  .legacy-shell :where(
+    button, input[type="button"], .tool-item, .tool-item img,
+    .convert-button img, .row-action img, .row-params-action img,
+    .tool-editor-back-btn img, .file-info-back img, .icon-btn, .copy-all,
+    .row-speaker, .row-filter-icon, .panel-toolbar img, .technique-drag img,
+    .download-row img, .marker-icon-picker img, .eye-dropdown-arrow
+  ) {
+    transition: scale 150ms var(--editor-spring), filter 140ms ease-out,
+      opacity 150ms ease-out, background-color 140ms ease-out;
+  }
+
+  .legacy-shell :where(
+    .row-lyric, .clickable, .download-row, .eye-dropdown-item,
+    .eye-preset-item, .auto-compose-detail-link, .retro-select
+  ) {
+    transition: background-color 145ms ease-out, color 130ms ease-out,
+      box-shadow 150ms ease-out;
+  }
+
+  .legacy-shell :where(.song-title-input, .lyric-input) {
+    transition: box-shadow 180ms var(--editor-ease), background-color 180ms ease;
+  }
+
+  .legacy-shell :where(.song-title-input, .lyric-input):focus {
+    box-shadow: inset 0 -2px 0 rgb(36 126 109 / 55%);
+    animation: editor-focus 320ms ease-out;
+  }
+
+  .legacy-shell :where(button:enabled, input[type="button"]:enabled,
+    .icon-btn, .row-speaker, .row-filter-icon, .copy-all):active,
+  .legacy-shell :where(.tool-item:not(.download-wrap), .play-button, .download-row,
+    .convert-button, .row-action, .row-params-action, .file-info-back,
+    .tool-editor-back-btn, .technique-drag):active > img {
+    scale: .92;
+    transition-duration: 65ms;
+  }
+
+  .legacy-shell :is(input[type="radio"], input[type="checkbox"]):checked {
+    animation: editor-check 175ms var(--editor-spring);
+  }
+
+  .background-dim { transition: background-color 260ms ease; }
+  .local-background { animation: editor-fade 300ms ease-out; }
+  .welcome-progress-fill { transition: width 85ms linear; }
+  .welcome-card { animation: editor-card 220ms var(--editor-ease); }
+  .legacy-shell :where(.tool-editor-overlay, .file-info-overlay, .message-overlay) {
+    animation: editor-fade 150ms ease-out;
+  }
+
+  .legacy-shell :where(.tool-editor-title, .file-info-title, .lyric-extra,
+    .row-actions, .eye-segment-card, .harmonics, .roll-tools) {
+    animation: editor-rise 175ms var(--editor-ease);
+  }
+
+  .legacy-shell :where(.download-menu, .eye-dropdown-list, .marker-editor) {
+    animation: editor-menu 140ms var(--editor-ease);
+  }
+
+  .legacy-shell :where(.lyrics-block, .score-strip, .row-params,
+    .technique-toolbar, .tool-editor-content, .file-info-content) {
+    animation: editor-fade 160ms ease-out;
+  }
+
+  .row-playing :where(.row-play-arrow, .row-play-underline) {
+    animation: editor-fade 110ms ease-out;
+  }
+
+  /* A keyed label animates when its lyric changes, never on pitch movement. */
+  .staff-note text {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: editor-syllable 180ms var(--editor-spring);
+  }
+  .staff-note rect:not(.pitch-hit) {
+    transition: fill-opacity 110ms ease-out, stroke-width 110ms ease-out;
+    animation: editor-fade 135ms ease-out;
+  }
+  .staff-note:active rect:not(.pitch-hit) {
+    stroke-width: 2;
+    fill-opacity: .72;
+  }
+  .technique-svg :where(circle, rect), .score-svg .staff-marker {
+    animation: editor-fade 125ms ease-out;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .legacy-shell :where(.tool-item:not(.disabled), .row-action, .row-params-action,
+      .convert-button, .download-row, .file-info-back, .tool-editor-back-btn,
+      .technique-drag):hover:not(:active) > img,
+    .legacy-shell :where(.icon-btn, .copy-all, .row-speaker, .row-filter-icon,
+      .play-button > img):hover:not(:active) {
+      scale: 1.07;
+      filter: brightness(1.06) drop-shadow(0 2px 2px rgb(22 53 72 / 18%));
+    }
+    .legacy-shell :where(button:enabled, input[type="button"]:enabled):hover {
+      filter: brightness(1.04);
+    }
+    .row-lyric:not(.row-playing):hover {
+      background-color: rgb(255 255 255 / 32%);
+    }
+  }
+}
+
+@keyframes editor-fade {
+  from { opacity: 0; }
+}
+@keyframes editor-rise {
+  from { opacity: 0; translate: 0 4px; }
+}
+@keyframes editor-card {
+  from { opacity: 0; translate: 0 6px; scale: .985; }
+}
+@keyframes editor-menu {
+  from { opacity: 0; translate: 0 -3px; }
+}
+@keyframes editor-focus {
+  from { background-color: rgb(255 255 255 / 72%); }
+}
+@keyframes editor-check {
+  from { scale: .83; }
+  65% { scale: 1.09; }
+}
+@keyframes editor-syllable {
+  from { opacity: .25; scale: .88; }
+}

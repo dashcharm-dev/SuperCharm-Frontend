@@ -5889,6 +5889,7 @@ onMounted(() => {
                   stroke-width="1"
                 />
                 <text
+                  :key="note.display"
                   :x="note.x"
                   :y="note.y"
                   text-anchor="middle"

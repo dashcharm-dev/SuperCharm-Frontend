@@ -45,6 +45,9 @@ import { displayTextWidth, polylinePath, rgbAlpha, techniqueColor, techniqueDome
 import { buildEyeThumbnail } from './core/eyeThumbnail';
 import type { EyeThumbnail } from './core/eyeThumbnail';
 import { useLocalSingers } from './composables/useLocalSingers';
+import { requestBackendSynthesis } from './bridge/api';
+import { decodeWavPcm16 } from './core/wav';
+import { bankKey, clearTimings, storeTimings, timingPayload, validTiming, type PhoneTiming } from './core/diffTiming';
 import { usePreviewPlayer } from './composables/usePreviewPlayer';
 import { useArrangePanel } from './composables/useArrangePanel';
 import { useBeatPanel } from './composables/useBeatPanel';
@@ -294,15 +297,68 @@ const annotateResizeCursor = computed(() => {
   return 'url("/_503.cur"), e-resize';
 });
 const DictionEditor = defineAsyncComponent(() => import('./DictionEditor.vue'));
+const DiffDictionEditor = defineAsyncComponent(() => import('./DiffDictionEditor.vue'));
+const diffDiction = ref<{ singer: string; lyric: string; timing?: PhoneTiming; save?: (frames: number[]) => void } | null>(null);
+async function openDiffDiction(row: RowView, index: number, lyric: string) {
+  const raw = currentRawRow();
+  const singer = localSingers.value.find(s => s.id === effectiveRowSingerId(raw));
+  if (!raw || !singer) return;
+  if (singer.kind !== 'diffsinger') {
+    openPanel('UTAU', t('diction.sample'));
+    return;
+  }
+  const current = plan.value;
+  const lane = current?.rowLanes.find(l => l.row_index === row.index);
+  const request = asDict(current && lane ? current.requests[lane.request_index] : null);
+  const id = 'n' + index;
+  const notes = request.notes;
+  const note = Array.isArray(notes) && notes.find(n => n.id === id);
+  if (!note) { openPanel('DiffSinger', t('diction.unavailable')); return; }
+  diffDiction.value = { singer: singer.name, lyric };
+  const dialog = diffDiction.value;
+  const valid = () => plan.value === current && raw === currentRawRow() && effectiveRowSingerId(raw) === singer.id;
+  try {
+    const blob = await requestBackendSynthesis('singer-' + singer.id, {
+      ...timingPayload(raw, notes, singer, true), total_seconds: request.total_seconds, diff_settings: diffSettings.value,
+    });
+    const timing = decodeWavPcm16(await blob.arrayBuffer()).timings?.[id];
+    if (dialog !== diffDiction.value) return;
+    if (!valid()) { diffDiction.value = null; return; }
+    if (!validTiming(timing)) throw new Error(t('diction.unavailable'));
+    dialog.timing = timing;
+    const store = (frames: number[]) => storeTimings(raw, [note], singer,
+      { [id]: { ...timing, frames } }, rowSingers.value.has(raw));
+    if (store(timing.frames)) saveTempProject();
+    dialog.save = frames => {
+      if (!valid() || !store(frames)) return;
+      clearExport();
+      pushProjectHistory();
+      saveTempProject();
+    };
+  } catch (error) {
+    if (dialog !== diffDiction.value) return;
+    diffDiction.value = null;
+    openPanel('DiffSinger', error instanceof Error ? error.message : String(error));
+  }
+}
+function closeDiffDiction(frames?: number[]) {
+  if (frames) diffDiction.value?.save?.(frames);
+  diffDiction.value = null;
+}
 const diction = ref<{ title: string; stages: Record<string, unknown>[]; index: number } | null>(null);
 function openDiction(note: StaffNote) {
   const row = activeRow.value;
   const item = row?.notes.find(n => n.id === note.key);
   const data = getActiveG2PEngine().getRuntimeData?.<PhonemizerData>();
-  if (!row || !item || !data || panOnly.value || diction.value) return;
+  if (!row || !item || panOnly.value || diction.value || diffDiction.value) return;
   const raw = rawNoteAt(row, item.index);
   const syllable = asDict(raw?.音节发音);
   if (!raw || raw.连音 || raw.休止符 || syllable.休止符) return;
+  if (rowUsesLocalSinger(currentRawRow())) {
+    void openDiffDiction(row, item.index, note.display);
+    return;
+  }
+  if (!data) return;
   const ipa = ['左附属辅音','左核心辅音','核心元音','右核心辅音','右附属辅音'].map(k => syllable[k]).join('');
   const title = [note.display, syllable.原生表音法的音节, ipa].filter(Boolean).join('  ');
   diction.value = { title, stages: cloneValue(editableStages(note.display, syllable, data)), index: item.index };
@@ -505,8 +561,8 @@ const {
   slotValue,
   activeRowUsesLocalSinger,
   roleSelectValue,
-  selectSuperCharmTimbre,
-  selectLocalSinger,
+  selectSuperCharmTimbre: chooseOriginal,
+  selectLocalSinger: chooseLocal,
   discoverSingers,
   discoverDiffSettings,
   onDiffSettingChange,
@@ -518,6 +574,25 @@ const {
   timbrePanel,
   clearExport,
 });
+
+function clearChangedBanks() {
+  const rawRows = projectDocument.value?.声乐曲;
+  if (!Array.isArray(rawRows)) return;
+  let changed = false;
+  for (const raw of rawRows) {
+    if (!raw || rowSingers.value.has(raw)) continue;
+    if (clearTimings(raw, selectedSinger.value)) changed = true;
+  }
+  if (changed) { pushProjectHistory(); saveTempProject(); }
+}
+function selectLocalSinger(id: number) {
+  chooseLocal(id);
+  clearChangedBanks();
+}
+function selectSuperCharmTimbre(index: number) {
+  chooseOriginal(index);
+  clearChangedBanks();
+}
 
 const activeRowAutoSettings = computed<Record<string, unknown>>(() => {
   void rawDataVersion.value;
@@ -1269,7 +1344,7 @@ const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; pe
 
 function rowWaiting(row: RowView): boolean {
   if (rowConverting.value === row.index) return true;
-  return busy.value || converting.value;
+  return !convertedRows.value[row.index] && (busy.value || converting.value);
 }
 
 const activeRowWaiting = computed(() => !!activeRow.value && rowWaiting(activeRow.value));
@@ -1364,6 +1439,9 @@ function changeRowSetting(field: string, event?: Event) {
       roles[0] = Array.isArray(current[field]) ? current[field][0] : activeRow.value?.role;
       row[field] = roles;
       copyRowSinger(current, row);
+      if (current.本行声库) row.本行声库 = current.本行声库;
+      else delete row.本行声库;
+      clearTimings(row, localSingers.value.find(s => s.id === effectiveRowSingerId(row)));
     } else {
       if (field === '纯音乐' && value && (!Array.isArray(row.乐器) || !row.乐器[0])) {
         row.乐器 = [...instrumentSlots.value];
@@ -1901,7 +1979,14 @@ function onTimbreSlotChange(slot: number, event: Event) {
   const raw = currentRawRow();
   if (!select || !raw) return;
   if (slot === 0 && select.value.startsWith('local:')) {
-    rowSingers.value.set(raw, Number(select.value.slice(6)));
+    const id = Number(select.value.slice(6));
+    const singer = localSingers.value.find(s => s.id === id);
+    if (!singer) return;
+    rowSingers.value.set(raw, id);
+    raw.本行声库 = { kind: singer.kind, folder: singer.folder };
+    clearTimings(raw, singer);
+    pushProjectHistory();
+    saveTempProject();
     rawDataVersion.value += 1;
     clearExport();
     return;
@@ -1912,7 +1997,11 @@ function onTimbreSlotChange(slot: number, event: Event) {
     clearExport();
     return;
   }
-  if (slot === 0) rowSingers.value.set(raw, 'supercharm');
+  if (slot === 0) {
+    rowSingers.value.set(raw, 'supercharm');
+    raw.本行声库 = { kind: 'supercharm' };
+    clearTimings(raw);
+  }
   const rawIndex = activeRow.value?.index ?? 0;
   let roles = Array.isArray(raw['角色']) ? [...(raw['角色'] as unknown[])] : [];
   while (roles.length < 5) roles.push('');
@@ -2111,6 +2200,27 @@ function applyProjectDocument(
   options: { fileName?: string; resetHistory?: boolean } = {},
 ): void {
   projectDocument.value = project;
+  if (Array.isArray(project.声乐曲)) {
+    for (const row of project.声乐曲) {
+      if (!Array.isArray(row?.音符)) continue;
+      const choice = asDict(row.本行声库);
+      if (choice.kind === 'supercharm') {
+        rowSingers.value.set(row, 'supercharm');
+        continue;
+      }
+      const selected = localSingers.value.find(s => s.folder === choice.folder && s.kind === choice.kind);
+      if (selected) {
+        rowSingers.value.set(row, selected.id);
+        continue;
+      }
+      const saved = row.音符.find((note: Record<string, unknown>) => note?.DiffSinger)?.DiffSinger;
+      if (!saved) continue;
+      const match = localSingers.value.find(s => s.kind === 'diffsinger' && bankKey(s) === saved.bank);
+      if (!match) continue;
+      if (saved.override) rowSingers.value.set(row, match.id);
+      else singerId.value = match.id;
+    }
+  }
   rawDataVersion.value++;
   fileAuthor.value = typeof project['作者'] === 'string' ? project['作者'] : '';
   fileOrganization.value = typeof project['组织'] === 'string' ? project['组织'] : '';
@@ -2399,6 +2509,7 @@ function onLocaleChange(event: Event) {
 }
 
 const playback = usePlayback({
+  localSingers, rowSingers, saveTempProject,
   activeRow,
   activeRowIndex,
   activeRowPlaying,
@@ -2495,7 +2606,7 @@ onMounted(() => {
     if (event.key !== 'Escape' || event.repeat || event.defaultPrevented) return;
     if (event.isComposing || event.keyCode === 229) return;
     if (!welcomeDismissed.value || panel.value || iframePanel.value) return;
-    if (diction.value) return;
+    if (diction.value || diffDiction.value) return;
     if (toolPanel.value) closeToolPanel();
     else if (markerEditor.value) closeMarkerEditor();
     else if (fileInfoOpen.value) closeFileInfo();
@@ -3166,6 +3277,8 @@ const markerEditorBindings = computed(() => ({
 
     <img v-if="avatar && toolPanel !== 'timbre'" class="tone-avatar" :src="avatar" alt="" :style="avatarStyle" />
     <DictionEditor v-if="diction" :title="diction.title" :stages="diction.stages" @close="closeDiction" />
+    <DiffDictionEditor v-if="diffDiction" :singer="diffDiction.singer" :lyric="diffDiction.lyric"
+      :timing="diffDiction.timing" @close="closeDiffDiction" />
     <div v-if="toolPanel" class="tool-editor-overlay" :class="{ 'compose-overlay': toolPanel === 'autocompose', 'compose-sub': composeSubpage }">
       <img class="tool-editor-bg" :src="toolPanelBg" alt="" />
       <img v-if="toolPanel === 'timbre' && avatar" class="tone-avatar" :src="avatar" alt="" :style="avatarStyle" />

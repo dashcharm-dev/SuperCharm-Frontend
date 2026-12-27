@@ -92,7 +92,7 @@ def _save(digest, outputs):
         pass
 
 
-def run_cached(session, model_path, output_names, feed, validate=None):
+def run_cached(session, model_path, output_names, feed, validate=None, *, allow_partial=False):
     names = list(output_names) if output_names is not None else [item.name for item in session.get_outputs()]
     digest = _cache_key(model_path, names, feed)
     cached = _load(digest)
@@ -105,6 +105,46 @@ def run_cached(session, model_path, output_names, feed, validate=None):
             pass
     outputs = session.run(names, feed)
     if validate is not None and not validate(outputs):
+        if allow_partial:
+            # The caller validates each channel. Never cache a partial result.
+            return outputs
         raise ValueError('invalid inference output')
     _save(digest, outputs)
     return outputs
+
+
+def phrase_key(bank, config, words, f0, performed, samples, edits=None):
+    """Key unnormalized audio in model frames, independent of timeline placement."""
+    symbols = [phone for seq, _, _ in words for phone in seq]
+    models = [_model_signature(bank['vocoder'])]
+    for role in ('duration', 'pitch', 'variance'):
+        pair = bank.get(role)
+        if pair and config.get('use_' + role, True):
+            enc, pred, vocab, unit = pair
+            models.append((role, _model_signature(enc), _model_signature(pred),
+                           [vocab.get(p) for p in symbols], unit))
+    meta = (edits, models, bank['settings']['sample_rate'], bank['settings']['hop_size'],
+            bank['cfg'].get('max_depth'), samples, words,
+            [bank['vocab'][p] for p in symbols],
+            [bank.get('phone_types', {}).get(p) for p in symbols],
+            {k: config.get(k) for k in ('steps', 'pitch_steps', 'variance_steps', 'depth', 'pitch_strength', 'use_duration',
+                                         'use_pitch', 'use_variance', 'limit_onsets', 'stabilize_vowels')})
+    feed = {'f0': f0}
+    if performed is not None:
+        feed['performed'] = performed
+    return _cache_key(bank['model'], ['phrase-pcm16k-v3', repr(meta)], feed)
+
+
+def load_phrase(key, samples, with_durations=False):
+    cached = _load(key)
+    if cached and len(cached) in (1, 2):
+        clip = cached[0]
+        if clip.shape == (samples,) and clip.dtype == np.float32 and np.isfinite(clip).all():
+            if with_durations:
+                return (clip, cached[1].tolist()) if len(cached) == 2 else None
+            return clip
+    return None
+
+
+def save_phrase(key, clip, durations=None):
+    _save(key, [clip] if durations is None else [clip, np.asarray(durations, np.int64)])

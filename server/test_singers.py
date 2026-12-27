@@ -4,10 +4,13 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import soundfile as sf
-from render import allocate, expression, phones, tune_pitch, render, select_sample
+import tensor_cache
+from render import (allocate, expression, fixed_stride, legacy_stride, limit_onset, phones, render,
+                    select_sample, stabilize_vowels, tune_pitch)
 from voicebanks import scan, load
 
 
@@ -20,6 +23,21 @@ class SingerTests(unittest.TestCase):
         self.config.write_text('singers: [Singers, Singers]\n')
         self.bank = self.base / 'Singers' / 'one'
         self.bank.mkdir(parents=True)
+
+    def test_legacy_diffusion_steps(self):
+        for depth, steps, stride in [(300, 12, 25), (300, 8, 37), (0, 12, 1), (5, 20, 1)]:
+            self.assertEqual(legacy_stride(depth, steps), stride)
+        for steps in range(1, 101):
+            stride = fixed_stride(steps)
+            self.assertEqual(1000 % stride, 0)
+            self.assertLessEqual(1000 // stride, steps)
+
+    def test_auxiliary_step_override(self):
+        f0 = np.full((1, 30), 220, np.float32)
+        with patch('render.predict', side_effect=[(f0 * 0 + 57,), {'energy': f0 * 0 - 20, 'breathiness': f0 * 0 - 35}]) as predict:
+            expression({'pitch': True, 'variance': True}, [(['ai'], 30, 57)],
+                       [30], .01, f0, {'steps': 17, 'pitch_steps': 8, 'variance_steps': 0})
+        self.assertEqual([call.args[-1] for call in predict.call_args_list], [8, 17])
 
     def test_classic(self):
         root = self.bank
@@ -57,16 +75,63 @@ class SingerTests(unittest.TestCase):
         self.assertLess(np.max(np.abs(corrected - score)), 1)
         self.assertGreater(np.std(corrected[0, 4:8]), 0)
         f0 = np.array([[261.] * 8 + [0., 0.]], np.float32)
-        unchanged, energy, breath = expression({'pitch': True, 'variance': True}, words,
+        unchanged, curves = expression({'pitch': True, 'variance': True}, words,
             [3, 5, 2], .01, f0, {'pitch_strength': 0, 'use_variance': False})
         np.testing.assert_array_equal(unchanged, f0)
-        self.assertTrue((energy == -12).all() and (breath == -35).all())
+        self.assertTrue((curves['energy'] == -12).all() and (curves['breathiness'] == -35).all())
+
+    def test_predicted_initial_preserves_syllable(self):
+        types = {'X': 'fricative', '7': 'vowel'}
+        self.assertEqual(limit_onset(['X', '7'], [42, 17], 512 / 44100, types), [14, 45])
+        self.assertEqual(limit_onset(['X', '7'], [5, 15], .01, types), [5, 15])
+        self.assertEqual(limit_onset(['g', 'ong'], [42, 17], .01, types), [42, 17])
+        self.assertEqual(limit_onset(['X', '7'], [42, 17], .01, None), [42, 17])
+
+    def test_weak_final_only(self):
+        words = [(['SP'], 3, 60), (['g', 'ong'], 16, 60), (['ai'], 9, 60)]
+        energy = np.full((1, 28), -65., np.float32)
+        energy[:, 19:] = -18
+        voice = np.ones_like(energy, dtype=bool)
+        voice[:, 12] = False
+        breath = np.full_like(energy, -28)
+        e, b = stabilize_vowels(words, [3, 4, 12, 9], .01, voice, energy, breath, {'ong': 'vowel', 'ai': 'vowel'})
+        unchanged = np.r_[0:7, 12, 19:28]
+        np.testing.assert_array_equal(e[:, unchanged], energy[:, unchanged])
+        np.testing.assert_array_equal(b[:, unchanged], breath[:, unchanged])
+        self.assertEqual((e[0, 13], b[0, 13]), (-24, -48))
+        self.assertTrue(-65 < e[0, 7] < -24)
 
     def test_duration_boundaries(self):
         words = [(['SP'], 8, 60), (['sh', 'ir'], 36, 60), (['g', 'ong'], 36, 60)]
         frames = allocate(words, None, 512 / 44100)
         self.assertEqual(sum(frames), 80)
         self.assertGreater(frames[1], frames[3])
+
+    def test_phrase_cache_skips_model_loading_and_invalidates(self):
+        from render import diffuse
+        model = self.bank / 'model.onnx'
+        model.touch()
+        bank = dict(model=model, vocoder=model, cfg={}, vocab={'SP': 0, 'a': 1},
+                    settings={'sample_rate': 16000, 'hop_size': 160})
+        notes = [(0., .099, 60., 'a')]
+        pitches = [(0., .099, 60.)]
+        words = [(['SP'], 8, 60.), (['a'], 10, 60.), (['SP'], 8, 60.)]
+        f0 = np.zeros((1, 26), np.float32)
+        f0[:, 8:18] = 440 * 2 ** (-9 / 12)
+        clip = np.linspace(-.5, .5, 1584, dtype=np.float32)
+        with patch.object(tensor_cache, 'CACHE_DIR', self.base), patch('render.models') as models:
+            key = tensor_cache.phrase_key(bank, {}, words, f0, None, len(clip))
+            tensor_cache.save_phrase(key, clip)
+            audio = diffuse(bank, notes, pitches, 1584, config={})
+            np.testing.assert_array_equal(audio, clip)
+            models.assert_not_called()
+            for cfg in ({'pitch_steps': 8}, {'steps': 4}, {'limit_onsets': True}):
+                self.assertNotEqual(key, tensor_cache.phrase_key(bank, cfg, words, f0, None, len(clip)))
+            self.assertNotEqual(key, tensor_cache.phrase_key(bank, {}, words, f0, f0 + 1, len(clip)))
+            model.write_bytes(b'changed')
+            self.assertNotEqual(key, tensor_cache.phrase_key(bank, {}, words, f0, None, len(clip)))
+            (self.base / (key + '.npz')).write_bytes(b'invalid')
+            self.assertIsNone(tensor_cache.load_phrase(key, len(clip)))
 
     def test_diffusion_metadata(self):
         root = self.bank

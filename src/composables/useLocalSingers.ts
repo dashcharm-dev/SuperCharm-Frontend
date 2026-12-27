@@ -13,7 +13,10 @@ export interface LocalSinger {
   invalid?: number;
   duration?: string;
   pitch?: string;
-  variance?: string;
+  variance?: string | null;
+  variance_channels?: string[] | null;
+  has_vowels?: boolean;
+  has_onsets?: boolean;
   acoustic?: string;
   vocoder?: string;
   portrait?: string | null;
@@ -30,11 +33,15 @@ export interface DiffSettings {
   device_id?: number;
   threads?: number;
   steps?: number;
+  pitch_steps?: number;
+  variance_steps?: number;
   depth?: number;
   pitch_strength?: number;
   use_duration?: boolean;
   use_pitch?: boolean;
   use_variance?: boolean;
+  stabilize_vowels?: boolean;
+  limit_onsets?: boolean;
   roles?: Record<string, string>;
   group_span_seconds?: number;
   group_gap_seconds?: number;
@@ -46,7 +53,7 @@ export interface DiffSettings {
 // singer with the SuperCharm engine, or absent to follow the global singer.
 export type RowSingerChoice = number | 'supercharm';
 
-const DIFF_DEFAULTS = { steps: 12, depth: 1, pitch_strength: 0.65, use_pitch: true, use_variance: true, threads: 6 };
+const DIFF_DEFAULTS = { steps: 12, depth: 1, pitch_strength: 0.65, use_pitch: true, use_variance: true, stabilize_vowels: false, limit_onsets: false, threads: 6 };
 
 export interface LocalSingerDeps {
   activeRow: ComputedRef<RowView | null>;
@@ -61,6 +68,7 @@ export function useLocalSingers(deps: LocalSingerDeps) {
   const localSingers = ref<LocalSinger[]>([]);
   const singerId = ref(-1);
   const diffSettings = ref<DiffSettings>({ ...DIFF_DEFAULTS });
+  const pendingSettings = new Set<keyof DiffSettings>();
   let diffSaveTimer: number | undefined;
   const lastDevices: Record<string, number> = {};
   const lastDeviceNames: Record<string, string> = {};
@@ -140,19 +148,19 @@ export function useLocalSingers(deps: LocalSingerDeps) {
         }
       }
     }
+    // Sending unchanged hardware keys restarts the engine and unloads every ONNX session.
+    for (const name of Object.keys(next) as (keyof DiffSettings)[]) {
+      if (next[name] !== diffSettings.value[name]) pendingSettings.add(name);
+    }
+    if (!pendingSettings.size) return;
     diffSettings.value = next;
     deps.clearExport();
     if (typeof window === 'undefined') return;
     window.clearTimeout(diffSaveTimer);
     diffSaveTimer = window.setTimeout(() => {
       const payload: Record<string, unknown> = {};
-      for (const name of [
-        'provider', 'device_id', 'threads', 'steps', 'depth', 'pitch_strength',
-        'use_duration', 'use_pitch', 'use_variance',
-      ] as const) {
-        payload[name] = diffSettings.value[name];
-      }
-      if (diffSettings.value.roles) payload.roles = diffSettings.value.roles;
+      for (const name of pendingSettings) payload[name] = diffSettings.value[name];
+      pendingSettings.clear();
       fetch('/api/config/onnx', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

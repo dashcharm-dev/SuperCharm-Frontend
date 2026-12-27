@@ -4,6 +4,7 @@ import json
 import re
 import sys
 import yaml
+from ds_variance import capabilities
 
 
 def read_yaml(file):
@@ -94,6 +95,48 @@ def predictor_pair(root, kind):
     return None
 
 
+ONSET_TYPES = frozenset(('fricative', 'stop', 'affricate', 'consonant'))
+
+
+def phone_dictionary(root, bank):
+    folders = [root] + [bank[k][0].parent for k in ('duration', 'pitch', 'variance') if bank.get(k)]
+    entries, types = {}, {}
+    vocab = bank['vocab']
+
+    def add(key, seq):
+        if isinstance(key, str) and key.strip() and isinstance(seq, list) and seq:
+            if all(isinstance(symbol, str) and symbol in vocab for symbol in seq):
+                entries.setdefault(key.strip(), seq)
+
+    for folder in dict.fromkeys(folders):
+        for name in ('dsdict.yaml', 'dsdict.yml', 'dsdict.txt'):
+            try:
+                file = inside(root, folder / name)
+                if not file.is_file():
+                    continue
+                if file.suffix == '.txt':
+                    for line in file.read_text('utf-8-sig').splitlines():
+                        fields = line.split()
+                        if len(fields) > 1:
+                            add(fields[0], fields[1:])
+                    continue
+                data = read_yaml(file)
+                if not isinstance(data, dict):
+                    continue
+                for item in data.get('entries') or []:
+                    if isinstance(item, dict):
+                        add(item.get('grapheme'), item.get('phonemes'))
+                for item in data.get('symbols') or []:
+                    if (isinstance(item, dict) and isinstance(item.get('symbol'), str)
+                            and isinstance(item.get('type'), str) and item['symbol'] in vocab):
+                        types.setdefault(item['symbol'], item['type'])
+            except (ValueError, TypeError, OSError, yaml.YAMLError):
+                continue
+        if entries and types:
+            break
+    return entries, types
+
+
 def diffusion(root, dependencies):
     cfg = read_yaml(root / 'dsconfig.yaml')
     model = inside(root, cfg['acoustic'])
@@ -149,6 +192,15 @@ def load(root, dependencies):
         summary.update(count=len(data['aliases']), invalid=data['invalid'])
     elif kind == 'diffsinger':
         data = diffusion(root, dependencies)
+        data['dictionary'], data['phone_types'] = phone_dictionary(root, data)
+        types = data['phone_types']
+        summary['has_vowels'] = 'vowel' in types.values()
+        summary['has_onsets'] = summary['has_vowels'] and any(
+            kind in ONSET_TYPES for kind in types.values())
+        channels = capabilities(data['model'], data['variance'])
+        summary['variance_channels'] = channels
+        if channels == []:
+            data['variance'] = None
         summary.update({key: data[key][1].name if data[key] else None
                         for key in ('duration', 'pitch', 'variance')})
         summary.update(count=len(data['vocab']), acoustic=data['model'].name,

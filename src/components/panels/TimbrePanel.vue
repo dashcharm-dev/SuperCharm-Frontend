@@ -1,6 +1,7 @@
 <script setup lang="ts">
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { computed } from 'vue';
+import type { LocalSinger } from '../../composables/useLocalSingers';
 import AvatarControls from '../AvatarControls.vue';
 import TimbreGrab from '../../TimbreGrab.vue';
 import HarmonicEditor from '../../HarmonicEditor.vue';
@@ -61,6 +62,20 @@ const deviceOptions = computed<GpuDeviceOption[]>(() => {
   return Array.isArray(list) ? list : [];
 });
 const maxThreads = computed(() => Math.max(1, Number(props.diffSettings?.cpu_count ?? 8)));
+// Older engines expose model filenames but no channel metadata.
+const singer = computed<LocalSinger | undefined>(() => props.selectedSinger);
+const channels = computed(() => singer.value?.variance_channels);
+const canPredict = computed(() => channels.value == null
+  ? !!singer.value?.variance : channels.value.length > 0);
+const predictEnabled = computed(() => canPredict.value && props.diffSettings.use_variance !== false);
+const pitchEnabled = computed(() => !!singer.value?.pitch && props.diffSettings.use_pitch !== false);
+const canBoost = computed(() => predictEnabled.value && singer.value?.has_vowels !== false
+  && (channels.value == null || channels.value.includes('energy')));
+const canLimit = computed(() => !!singer.value?.duration && props.diffSettings.use_duration !== false
+  && singer.value.has_onsets !== false);
+const channelNames = computed(() => channels.value?.map(key => props.t('tool.channel_' + key)).join(' / '));
+const standardPair = computed(() => !channels.value?.length
+  || (channels.value.length === 2 && channels.value.includes('energy') && channels.value.includes('breathiness')));
 const modelRoles = [
   { key: 'acoustic', label: 'tool.singerAcoustic' },
   { key: 'pitch', label: 'tool.singerPitchModel' },
@@ -146,7 +161,8 @@ function ofKind(list: BankSummary[], kind: string) {
                 <tr v-if="selectedSinger.vocoder"><th>{{ t('tool.singerVocoder') }}</th><td>{{ selectedSinger.vocoder }}</td></tr>
                 <tr v-if="selectedSinger.duration"><th>{{ t('tool.singerDurationModel') }}</th><td>{{ selectedSinger.duration }}</td></tr>
                 <tr v-if="selectedSinger.pitch"><th>{{ t('tool.singerPitchModel') }}</th><td>{{ selectedSinger.pitch }}</td></tr>
-                <tr v-if="selectedSinger.variance"><th>{{ t('tool.singerVarianceModel') }}</th><td>{{ selectedSinger.variance }}</td></tr>
+                <tr v-if="canPredict"><th>{{ t(standardPair ? 'tool.singerVarianceModel' : 'tool.diffPredictionModel') }}</th><td>{{ selectedSinger.variance }}</td></tr>
+                <tr v-if="channelNames"><th>{{ t('tool.diffPredictedParameters') }}</th><td>{{ channelNames }}</td></tr>
               </tbody>
             </table>
             <div v-if="selectedSinger.kind === 'diffsinger'" class="diff-settings">
@@ -173,8 +189,9 @@ function ofKind(list: BankSummary[], kind: string) {
                 <span class="form-label">{{ t('tool.diffRoles') }}</span>
               </div>
               <div v-for="role in modelRoles" :key="role.key" class="form-row">
-                <span class="form-label">{{ t(role.label) }}</span>
-                <select :value="String(diffSettings.roles?.[role.key] ?? 'auto')"
+                <span class="form-label">{{ t(role.key === 'variance' && !standardPair ? 'tool.diffPredictionModel' : role.label) }}</span>
+                <select :disabled="role.key === 'variance' ? !canPredict : !selectedSinger[role.key]"
+                  :value="String(diffSettings.roles?.[role.key] ?? 'auto')"
                   @change="onDiffSettingChange('roles.' + role.key, 'text', $event)">
                   <option value="auto">Auto</option>
                   <option value="gpu">GPU</option>
@@ -201,22 +218,48 @@ function ofKind(list: BankSummary[], kind: string) {
                 <input type="number" min="1" max="100" step="1" :value="Number(diffSettings.steps ?? 12)"
                   @change="onDiffSettingChange('steps', 'number', $event)" />
               </div>
+              <div class="form-row" :title="t('tool.diffAuxStepsHint')">
+                <label class="form-label" for="pitch-steps">{{ t('tool.diffPitchSteps') }}</label>
+                <input id="pitch-steps" type="number" min="0" max="100" step="1"
+                  :disabled="!pitchEnabled" :value="Number(diffSettings.pitch_steps ?? 0)"
+                  @change="onDiffSettingChange('pitch_steps', 'number', $event)" />
+              </div>
+              <div class="form-row" :title="t('tool.diffAuxStepsHint')">
+                <label class="form-label" for="variance-steps">{{ t(standardPair ? 'tool.diffVarianceSteps' : 'tool.diffPredictionSteps') }}</label>
+                <input id="variance-steps" type="number" min="0" max="100" step="1"
+                  :disabled="!predictEnabled" :value="Number(diffSettings.variance_steps ?? 0)"
+                  @change="onDiffSettingChange('variance_steps', 'number', $event)" />
+              </div>
               <div class="form-row">
                 <span class="form-label">{{ t('tool.diffPitchStrength') }}</span>
-                <input type="range" min="0" max="1" step="0.05" data-default="0.65" :value="Number(diffSettings.pitch_strength ?? 0.65)"
+                <input type="range" min="0" max="1" step="0.05" data-default="0.65" :disabled="!pitchEnabled" :value="Number(diffSettings.pitch_strength ?? 0.65)"
                   @change="onDiffSettingChange('pitch_strength', 'number', $event)" />
                 <span class="diff-value">{{ Number(diffSettings.pitch_strength ?? 0.65).toFixed(2) }}</span>
               </div>
               <div class="form-row">
                 <label>
-                  <input type="checkbox" :checked="diffSettings.use_pitch !== false"
+                  <input type="checkbox" :disabled="!selectedSinger.pitch" :checked="pitchEnabled"
                     @change="onDiffSettingChange('use_pitch', 'bool', $event)" />
                   {{ t('tool.diffUsePitch') }}
                 </label>
                 <label>
-                  <input type="checkbox" :checked="diffSettings.use_variance !== false"
+                  <input type="checkbox" :disabled="!canPredict" :checked="predictEnabled"
                     @change="onDiffSettingChange('use_variance', 'bool', $event)" />
-                  {{ t('tool.diffUseVariance') }}
+                  {{ t(standardPair ? 'tool.diffUseVariance' : 'tool.diffPrediction') }}
+                </label>
+              </div>
+              <div class="form-row">
+                <label :title="t('tool.diffStabilizeVowelsHint')">
+                  <input type="checkbox" :checked="canBoost && !!diffSettings.stabilize_vowels"
+                    :disabled="!canBoost"
+                    @change="onDiffSettingChange('stabilize_vowels', 'bool', $event)" />
+                  {{ t('tool.diffStabilizeVowels') }}
+                </label>
+                <label :title="t('tool.diffLimitOnsetsHint')">
+                  <input type="checkbox" :checked="canLimit && !!diffSettings.limit_onsets"
+                    :disabled="!canLimit"
+                    @change="onDiffSettingChange('limit_onsets', 'bool', $event)" />
+                  {{ t('tool.diffLimitOnsets') }}
                 </label>
               </div>
             </div>

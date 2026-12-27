@@ -9,11 +9,15 @@ onnx:
   device_id: 0
   threads: 6  # max render threads (clamped to CPU cores)
   steps: 12
+  pitch_steps: 0  # 0 follows steps
+  variance_steps: 0  # 0 follows steps
   depth: 1.0  # 0..1, DiffSinger render depth
   use_duration: true
   use_pitch: true
   pitch_strength: 0.65  # 0 = score pitch, 1 = full corrected contour
   use_variance: true
+  stabilize_vowels: false  # requires dictionary phone types and variance prediction
+  limit_onsets: false  # requires dictionary phone types and duration prediction
   # Per-model execution override: auto, gpu, cpu, cuda, directml.
   # auto uses the global provider; on DirectML the vocoder and duration models
   # default to CPU (long DirectML vocoder runs can hit the Windows TDR watchdog).

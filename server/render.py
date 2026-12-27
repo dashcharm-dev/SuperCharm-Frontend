@@ -7,13 +7,15 @@ import os
 from pathlib import Path
 import re
 import sys
+import struct
 
 import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 from pypinyin import lazy_pinyin
-from voicebanks import load
-from tensor_cache import run_cached
+from voicebanks import load, ONSET_TYPES
+from ds_variance import DEFAULTS
+from tensor_cache import load_phrase, phrase_key, run_cached, save_phrase
 
 RATE = 16000
 
@@ -25,9 +27,27 @@ def syllable(text):
     return re.sub(r'[1-5]$', '', value)
 
 
-def phones(text, vocab):
+def phones(text, vocab, dictionary=None, language='chinese', reading=''):
+    raw = text.strip()
+    mandarin = language in ('chinese', 'zh', 'zh-CN', 'mandarin')
+    if dictionary:
+        keys = [raw, raw.casefold()]
+        if reading:
+            keys.extend([reading, reading.casefold()])
+            if mandarin:
+                keys.append(re.sub(r'[1-5]$', '', reading.casefold()))
+        if mandarin:
+            keys.append(syllable(raw))
+        for key in keys:
+            if key in dictionary:
+                return dictionary[key]
+        if raw and all(p in vocab for p in raw.split()):
+            return raw.split()
+        raise ValueError(f'No dictionary pronunciation for {raw!r}')
     if text.strip() and all(p in vocab for p in text.split()):
         return text.split()
+    if not mandarin:
+        raise ValueError(f'No dictionary pronunciation for {raw!r}')
     word = syllable(text)
     if word in vocab:
         return [word]
@@ -394,7 +414,17 @@ def auxiliary_models(encoder, predictor, cpu=False, role='pitch'):
     return session(encoder, cpu, role), session(predictor, cpu, role)
 
 
-def allocate(words, pair, frame):
+def limit_onset(seq, lengths, frame, types):
+    # Only adjust a predicted consonant-vowel pair identified by the bank.
+    if (types and len(seq) == 2 and types.get(seq[1]) == 'vowel'
+            and types.get(seq[0]) in ONSET_TYPES):
+        total = sum(lengths)
+        onset = min(lengths[0], max(1, round(.16 / frame)), total // 2)
+        return [onset, total - onset]
+    return lengths
+
+
+def allocate(words, pair, frame, types=None, fallbacks=None):
     global GPU_FAILED
     # word_div groups phonemes by syllable. Keep every word boundary on the score.
     counts = [len(seq) for seq, _, _ in words]
@@ -428,6 +458,8 @@ def allocate(words, pair, frame):
                         print('GPU auxiliary inference failed, retrying on CPU:', exc, file=sys.stderr)
                         GPU_FAILED = True
                         continue
+                if fallbacks is not None:
+                    fallbacks.append('duration')
                 print('Duration fallback:', exc, file=sys.stderr)
                 predicted = None
                 break
@@ -440,7 +472,8 @@ def allocate(words, pair, frame):
         elif predicted is not None:
             weights = np.maximum(predicted[offset:offset + size], .001)
             cuts = np.rint(np.cumsum(weights) / weights.sum() * (n - size)).astype(int)
-            durations.extend((1 + np.diff(np.r_[0, cuts])).tolist())
+            lengths = (1 + np.diff(np.r_[0, cuts])).tolist()
+            durations.extend(limit_onset(seq, lengths, frame, types))
         else:
             # Fricatives and aspirated initials take longer than stops.
             onset = .105 if seq[0] in ('sh','ch','s','x','f','h','q','t','p','k','c') else .065
@@ -480,16 +513,23 @@ def models(acoustic, vocoder, cpu=False):
 
 def diffuse(bank, notes, pitches, length, curve=None, config=None):
     global GPU_FAILED
-    acoustic, vocoder = models(bank['model'], bank['vocoder'], GPU_FAILED)
+    sessions = None
+
+    def get_models():
+        nonlocal sessions
+        if sessions is None:
+            sessions = models(bank['model'], bank['vocoder'], GPU_FAILED)
+        return sessions
+
     try:
-        return synthesize_groups(bank, notes, pitches, length, curve, acoustic, vocoder, config)
+        return synthesize_groups(bank, notes, pitches, length, curve, get_models, config)
     except (ValueError, KeyError):
         raise
     except GpuProviderError:
         raise
     except Exception as exc:
         requested = runtime()[1].get('provider', 'auto').lower()
-        gpu_in_use = any(m.get_providers()[0] != 'CPUExecutionProvider' for m in (acoustic, vocoder))
+        gpu_in_use = sessions and any(m.get_providers()[0] != 'CPUExecutionProvider' for m in sessions)
         if requested in ('cuda', 'directml') and gpu_in_use:
             print('GPU inference failed:', exc, file=sys.stderr, flush=True)
             raise GpuProviderError(f'{requested} inference failed: {exc}') from exc
@@ -497,26 +537,74 @@ def diffuse(bank, notes, pitches, length, curve=None, config=None):
             raise
         print('GPU inference failed, retrying on CPU:', exc, file=sys.stderr)
         GPU_FAILED = True
-        cpu = models(bank['model'], bank['vocoder'], True)
-        return synthesize_groups(bank, notes, pitches, length, curve, cpu[0], cpu[1], config)
+        sessions = None
+        return synthesize_groups(bank, notes, pitches, length, curve, get_models, config)
 
 
-def predict(pair, words, durations, frame, midi, variance=False, role=None):
+def legacy_stride(depth, steps):
+    # Legacy ONNX graphs iterate Range(0, depth, speedup).
+    return max(1, depth // steps)
+
+
+def diffusion_steps(config, role=None):
+    override = config.get(role + '_steps') if role else None
+    return max(1, min(100, int(override or config.get('steps') or 12)))
+
+
+def fixed_stride(steps):
+    # Fixed 1000-step legacy graphs require an exact divisor. Stay within the budget.
+    count = max(n for n in range(1, steps + 1) if 1000 % n == 0)
+    return 1000 // count
+
+
+class UnsupportedPredictor(ValueError):
+    """A graph contract mismatch should not trigger GPU retry or worker shutdown."""
+
+
+def variance_inputs(model, midi, requested):
+    outputs = {item.name for item in model.get_outputs()}
+    available = [k for k in DEFAULTS if k + '_pred' in outputs]
+    channels = [k for k in available if k in requested]
+    if not channels:
+        return {}, []
+    specs = {item.name: item for item in model.get_inputs()}
+    inputs = {k: np.full_like(midi, v) for k, v in DEFAULTS.items() if k in specs}
+    if 'retake' in specs:
+        shape = specs['retake'].shape
+        # The mask covers the full predictor even when the acoustic graph uses a subset.
+        count = len(available)
+        if shape and len(shape) == 3 and isinstance(shape[-1], int):
+            count = shape[-1]
+            if not 1 <= count <= 64:
+                raise UnsupportedPredictor('invalid variance mask width')
+        inputs['retake'] = np.ones(midi.shape if shape and len(shape) == 2 else (*midi.shape, count), bool)
+    return inputs, channels
+
+
+def predict(pair, words, durations, frame, midi, variance=None, role=None, steps=12):
     encoder, predictor, vocab, unit = pair
     role = role or ('variance' if variance else 'pitch')
     if not math.isclose(frame, unit):
-        raise ValueError('auxiliary model frame rate differs from acoustic model')
+        raise UnsupportedPredictor('auxiliary model frame rate differs from acoustic model')
     enc, model = auxiliary_models(encoder, predictor, GPU_FAILED, role)
+    if variance:
+        conditioning, channels = variance_inputs(model, midi, variance)
+        if not channels:
+            return {}
+        unsupported = {item.name for item in model.get_inputs()} - conditioning.keys() - {
+            'encoder_out', 'ph_dur', 'pitch', 'steps', 'speedup'}
+        if unsupported:
+            raise UnsupportedPredictor(f'unsupported variance inputs: {sorted(unsupported)}')
     tokens = [vocab[p] for seq, _, _ in words for p in seq]
     counts = [len(seq) for seq, _, _ in words]
     lengths = [n for _, n, _ in words]
     features = run_cached(enc, encoder, ['encoder_out'], dict(tokens=np.array([tokens], np.int64),
         word_div=np.array([counts], np.int64), word_dur=np.array([lengths], np.int64)), validate=finite_tensor)
     inputs = dict(encoder_out=features[0], ph_dur=np.array([durations], np.int64),
-                  pitch=midi, steps=np.array(12, np.int64), speedup=np.array(10, np.int64))
+                  pitch=midi, steps=np.array(steps, np.int64),
+                  speedup=np.array(fixed_stride(steps), np.int64))
     if variance:
-        inputs.update(energy=np.full_like(midi, -12), breathiness=np.full_like(midi, -35),
-                      retake=np.ones((*midi.shape, 2), bool))
+        inputs.update(conditioning)
     else:
         # A tied syllable can contain several different written pitches.
         cuts = np.flatnonzero(np.diff(midi[0])) + 1
@@ -527,19 +615,24 @@ def predict(pair, words, durations, frame, midi, variance=False, role=None):
     for item in model.get_inputs():
         value = inputs[item.name]
         feed[item.name] = value.reshape(1) if not value.ndim and item.shape == [1] else value
-    names = ['energy_pred', 'breathiness_pred'] if variance else ['pitch_pred']
+    names = [k + '_pred' for k in channels] if variance else ['pitch_pred']
+    if variance:
+        out = run_cached(model, predictor, names, feed,
+                         validate=lambda vs: finite_tensor(vs) and all(v.shape == midi.shape for v in vs),
+                         allow_partial=True)
+        return dict(zip(channels, out))
     out = run_cached(model, predictor, names, feed, validate=finite_tensor)
     if any(v.shape != midi.shape or not np.isfinite(v).all() for v in out):
         raise ValueError('invalid predictor output')
     return out
 
 
-def predict_retry(pair, words, durations, frame, midi, variance=False, label='auxiliary'):
+def predict_retry(pair, words, durations, frame, midi, variance=None, label='auxiliary', steps=12):
     global GPU_FAILED
     role = label if label in ('pitch', 'variance') else ('variance' if variance else 'pitch')
     try:
-        return predict(pair, words, durations, frame, midi, variance, role)
-    except GpuProviderError:
+        return predict(pair, words, durations, frame, midi, variance, role, steps)
+    except (GpuProviderError, UnsupportedPredictor, KeyError):
         raise
     except Exception as exc:
         target, _, strict = role_target(role)
@@ -553,7 +646,7 @@ def predict_retry(pair, words, durations, frame, midi, variance=False, label='au
             raise
         print('GPU auxiliary inference failed, retrying on CPU:', exc, file=sys.stderr)
         GPU_FAILED = True
-        return predict(pair, words, durations, frame, midi, variance, role)
+        return predict(pair, words, durations, frame, midi, variance, role, steps)
 
 
 def tune_pitch(score, curve, words, strength):
@@ -569,8 +662,35 @@ def tune_pitch(score, curve, words, strength):
     return score + np.float32(strength) * smoothed.astype(np.float32)[None]
 
 
-def expression(bank, words, durations, frame, f0, config, performed=None):
-    energy, breath = np.full_like(f0, -12), np.full_like(f0, -35)
+def stabilize_vowels(words, durations, frame, voiced, energy, breath, types):
+    """Keep weak voiced regions audible only on dictionary-declared vowels."""
+    if not types:
+        return energy, breath
+    energy = energy.copy()
+    if breath is not None:
+        breath = breath.copy()
+    end = 0
+    phones = (phone for seq, _, _ in words for phone in seq)
+    for phone, length in zip(phones, durations):
+        end += length
+        if types.get(phone) != 'vowel':
+            continue
+        region = slice(end - length, end)
+        # Fade the correction over 35 ms at both phoneme boundaries.
+        t = np.arange(length) + .5
+        weight = np.minimum(1, np.minimum(t, length - t) * frame / .035)
+        e = energy[:, region]
+        mix = weight * voiced[:, region] * np.clip((-22 - e) / 10, 0, 1)
+        e += mix * np.maximum(-24 - e, 0)
+        if breath is not None:
+            b = breath[:, region]
+            b -= mix * np.maximum(b + 48, 0)
+    return energy, breath
+
+
+def expression(bank, words, durations, frame, f0, config, performed=None, fallbacks=None,
+               required=('energy', 'breathiness')):
+    curves = {k: np.full_like(f0, DEFAULTS[k]) for k in required}
     voiced = f0 > 0
     # Supply adjacent note values for silence tokens, then restore the rest mask.
     score = np.repeat([m for _, _, m in words], [n for _, n, _ in words]).astype(np.float32)[None]
@@ -578,7 +698,8 @@ def expression(bank, words, durations, frame, f0, config, performed=None):
     midi = score
     if bank['pitch'] and config.get('use_pitch', True) and config.get('pitch_strength', .65) != 0:
         try:
-            curve, = predict_retry(bank['pitch'], words, durations, frame, score, label='pitch')
+            curve, = predict_retry(bank['pitch'], words, durations, frame, score, label='pitch',
+                                   steps=diffusion_steps(config, 'pitch'))
             strength = float(np.clip(config.get('pitch_strength', .65), 0, 1))
             if not np.isfinite(strength):
                 raise ValueError('invalid pitch strength')
@@ -587,6 +708,8 @@ def expression(bank, words, durations, frame, f0, config, performed=None):
         except GpuProviderError:
             raise
         except Exception as exc:
+            if fallbacks is not None:
+                fallbacks.append('pitch')
             print('Pitch fallback:', exc, file=sys.stderr)
     if performed is not None:
         # Preserve explicit bends and vibrato even with pitch prediction disabled.
@@ -594,17 +717,57 @@ def expression(bank, words, durations, frame, f0, config, performed=None):
         f0 = (performed * np.exp2(delta / 12)).astype(np.float32)
         midi = midi.copy()
         midi[voiced] = 69 + 12 * np.log2(f0[voiced] / 440)
-    if bank['variance'] and config.get('use_variance', True):
+    if required and bank['variance'] and config.get('use_variance', True):
         try:
-            energy, breath = predict_retry(bank['variance'], words, durations, frame, midi, True, label='variance')
+            predicted = predict_retry(bank['variance'], words, durations, frame, midi, required,
+                                      label='variance', steps=diffusion_steps(config, 'variance'))
+            for name, values in list(predicted.items()):
+                if values.shape != f0.shape or not finite_tensor([values]):
+                    if fallbacks is not None:
+                        fallbacks.append(name)
+                    del predicted[name]
+            if 'energy' in predicted and config.get('stabilize_vowels'):
+                energy, breath = stabilize_vowels(
+                    words, durations, frame, voiced, predicted['energy'],
+                    predicted.get('breathiness'), bank.get('phone_types'))
+                predicted['energy'] = energy
+                if breath is not None:
+                    predicted['breathiness'] = breath
+            curves.update(predicted)
         except GpuProviderError:
             raise
         except Exception as exc:
+            if fallbacks is not None:
+                fallbacks.append('variance')
             print('Variance fallback:', exc, file=sys.stderr)
-    return f0, energy, breath
+    return f0, curves
 
 
-def synthesize_groups(bank, notes, pitches, length, curve, acoustic, vocoder, config=None):
+def apply_phone_edits(words, durations, note_words, config, frame, source):
+    """Map model frames back to score note IDs. Padding and internal SP have no ID."""
+    records = config.get('_phone_results')
+    edits = config.get('_phone_edits', {})
+    result = list(durations)
+    offset = 0
+    for index, (seq, size, _) in enumerate(words):
+        end = offset + len(seq)
+        if index in note_words:
+            key = note_words[index]
+            default = durations[offset:end]
+            edit = edits.get(key)
+            if edit and edit.get('phones') == seq:
+                frames = edit.get('frames')
+                if (isinstance(frames, list) and len(frames) == len(seq)
+                        and all(type(n) is int and n > 0 for n in frames) and sum(frames) == size):
+                    result[offset:end] = frames
+            if records is not None:
+                records[key] = dict(phones=seq, frames=result[offset:end], predicted=default,
+                                    frame_ms=frame * 1000, source=source)
+        offset = end
+    return result
+
+
+def synthesize_groups(bank, notes, pitches, length, curve, get_models, config=None):
     config = config if config is not None else runtime()[1]
     settings, vocab = bank['settings'], bank['vocab']
     rate = int(settings['sample_rate'])
@@ -630,27 +793,61 @@ def synthesize_groups(bank, notes, pitches, length, curve, acoustic, vocoder, co
         if not groups or note[0] - groups[-1][-1][1] > max_gap or note[1] - groups[-1][0][0] > max_span:
             groups.append([])
         groups[-1].append(note)
+    note_ids = config.get('_note_ids', [])
+    position = 0
     for group in groups:
+        note_words = {}
         origin = group[0][0] - 8 * frame
         words = []
 
         cursor = 0
         for start, end, midi, text in group:
-            seq = phones(text, vocab)
+            reading = config['_readings'][position] if '_readings' in config else ''
+            seq = phones(text, vocab, bank.get('dictionary'), config.get('_language', 'chinese'), reading)
             a = max(cursor, round((start - origin) / frame))
             b = max(a + len(seq), round((end - origin) / frame))
             if a > cursor:
                 words.append((['SP'], a - cursor, midi))
+            if note_ids:
+                note_words[len(words)] = note_ids[position]
+            position += 1
             words.append((seq, b - a, midi))
             cursor = b
         words.append((['SP'], 8, group[-1][2]))
-        tokens = [vocab[p] for seq, _, _ in words for p in seq]
-        durations = allocate(words, bank['duration'] if config.get('use_duration', True) else None, frame)
         times = origin + np.arange(cursor + 8) * frame
         f0 = pitch_curve(pitches, times).astype(np.float32)[None, :]
         performed = apply_curve(f0, times, curve) if curve is not None else None
-        f0, energy, breath = expression(bank, words, durations, frame, f0, config, performed)
-        steps = max(1, min(100, int(config.get('steps') or 12)))
+        a = round(group[0][0] * RATE)
+        b = round(group[-1][1] * RATE)
+        edits = config.get('_phone_edits', {})
+        signature = [(idx, edits[key]) for idx, key in note_words.items() if key in edits]
+        key = phrase_key(bank, config, words, f0, performed, b - a, signature or None)
+        inspect = config.get('_inspect', False)
+        report = '_phone_results' in config
+        cached = None if inspect else load_phrase(key, b - a, with_durations=report)
+        pair = bank.get('duration') if config.get('use_duration', True) else None
+        source = 'model' if pair else 'rule'
+        if cached is not None:
+            if report:
+                clip, original = cached
+                apply_phone_edits(words, original, note_words, config, frame, source)
+            else:
+                clip = cached
+            output[a:b] += clip
+            continue
+        fallbacks = []
+        tokens = [vocab[p] for seq, _, _ in words for p in seq]
+        original = allocate(words, pair, frame,
+                            bank.get('phone_types') if config.get('limit_onsets') else None, fallbacks)
+        durations = apply_phone_edits(words, original, note_words, config, frame,
+                                      'rule' if fallbacks else source)
+        if inspect:
+            continue
+        acoustic, vocoder = get_models()
+        specs = acoustic.get_inputs()
+        required = tuple(item.name for item in specs if item.name in DEFAULTS)
+        f0, curves = expression(bank, words, durations, frame, f0, config, performed, fallbacks, required)
+        steps = diffusion_steps(config)
         depth_ratio = config.get('depth', 1.0)
         try:
             depth_ratio = float(depth_ratio)
@@ -659,28 +856,33 @@ def synthesize_groups(bank, notes, pitches, length, curve, acoustic, vocoder, co
         depth_ratio = min(1.0, max(0.0, depth_ratio)) if math.isfinite(depth_ratio) else 1.0
         depth = (bank['cfg'].get('max_depth') or 1000) * depth_ratio
         inputs = dict(tokens=np.array([tokens], np.int64), durations=np.array([durations], np.int64),
-                      f0=f0, gender=f0 * 0, velocity=np.ones_like(f0), energy=energy,
-                      breathiness=breath, steps=np.array(steps, np.int64),
-                      speedup=np.array(10, np.int64))
-        for item in acoustic.get_inputs():
+                      f0=f0, gender=f0 * 0, velocity=np.ones_like(f0), **curves,
+                      steps=np.array(steps, np.int64),
+                      speedup=np.array(legacy_stride(round(depth), steps), np.int64))
+        if not any(item.name == 'depth' for item in specs):
+            inputs['speedup'] = np.array(fixed_stride(steps), np.int64)
+        for item in specs:
             if item.name == 'depth':
                 if item.type == 'tensor(float)':
                     inputs['depth'] = np.array(depth, np.float32)
                 else:
-                    inputs['depth'] = np.array(max(0, int(round(depth))), np.int64)
+                    stride = inputs['speedup'].item()
+                    inputs['depth'] = np.array(min(steps, round(depth) // stride) * stride, np.int64)
+            if item.shape == [1] and inputs[item.name].ndim == 0:
+                inputs[item.name] = inputs[item.name].reshape(1)
         mel = run_cached(acoustic, bank['model'], None,
-            {i.name: inputs[i.name] for i in acoustic.get_inputs()}, validate=finite_tensor)[0]
+            {i.name: inputs[i.name] for i in specs}, validate=finite_tensor)[0]
         wave = run_cached(vocoder, bank['vocoder'], None, {'mel': mel, 'f0': f0},
             validate=lambda outputs: valid_waveform(outputs, rate))[0].reshape(-1)
         audio = resample_poly(wave, RATE, rate)
-        a = round(group[0][0] * RATE)
-        b = round(group[-1][1] * RATE)
         trim = round(8 * frame * RATE)
         clip = audio[trim:trim + b - a]
         fade = min(80, len(clip) // 2)
         if fade:
             clip[:fade] *= np.linspace(0, 1, fade)
             clip[-fade:] *= np.linspace(1, 0, fade)
+        if not fallbacks and len(clip) == b - a and clip.size:
+            save_phrase(key, clip, original)
         output[a:a + len(clip)] += clip
     return output
 
@@ -701,7 +903,8 @@ def render(root, deps, request):
             raise ValueError('Invalid note timing or pitch')
         return a, min(b, duration), midi
 
-    notes = sorted((*timing(n), n['lyric'].strip()) for n in request['notes'])
+    ordered = sorted(request['notes'], key=lambda n: (*timing(n), n['lyric'].strip()))
+    notes = [(*timing(n), n['lyric'].strip()) for n in ordered]
     if any(a >= b or not text or b - a > 60 for a, b, _, text in notes):
         raise ValueError('Invalid or excessively long syllable')
     pitches = [timing(n) for n in request.get('pitch_notes') or request['notes']]
@@ -712,22 +915,42 @@ def render(root, deps, request):
         if (curve.shape != (math.ceil(duration * 200) + 1,) or not np.isfinite(curve).all()):
             raise ValueError('Invalid pitch curve')
         curve = np.clip(curve, 0, 127)
+    report = request.get('phoneme_mode') in ('inspect', 'include')
+    inspect = request.get('phoneme_mode') == 'inspect'
+    if report and summary['kind'] != 'diffsinger':
+        raise ValueError('Expected a DiffSinger voicebank')
     if summary['kind'] == 'classic':
         wave = classic(bank, notes, pitches, math.ceil(duration * RATE), curve)
     else:
         config = dict(options())
+        config['_language'] = request.get('language') or 'chinese'
+        config['_readings'] = [str(n.get('dictionary_reading') or '').strip() for n in ordered]
         overrides = request.get('diff_settings')
         if isinstance(overrides, dict):
-            for key in ('steps', 'depth', 'pitch_strength', 'use_pitch', 'use_variance', 'use_duration'):
+            for key in ('steps', 'pitch_steps', 'variance_steps', 'depth', 'pitch_strength', 'use_pitch', 'use_variance', 'use_duration',
+                        'stabilize_vowels', 'limit_onsets'):
                 if key in overrides:
                     config[key] = overrides[key]
+        if report:
+            ids = [str(n.get('id', i)) for i, n in enumerate(ordered)]
+            if len(set(ids)) != len(ids):
+                raise ValueError('Duplicate note IDs')
+            config.update(_inspect=inspect, _phone_results={}, _note_ids=ids,
+                          _phone_edits={key: n['phone_edit'] for key, n in zip(ids, ordered)
+                                        if isinstance(n.get('phone_edit'), dict)})
         wave = diffuse(bank, notes, pitches, math.ceil(duration * RATE), curve, config)
     peak = np.max(np.abs(wave))
-    if not np.isfinite(peak) or peak < 1e-7:
+    if not inspect and (not np.isfinite(peak) or peak < 1e-7):
         raise ValueError('Empty or invalid audio')
     buf = io.BytesIO()
-    sf.write(buf, wave * (.82 / peak), RATE, subtype='PCM_16', format='WAV')
-    return buf.getvalue()
+    sf.write(buf, wave[:0] if inspect else wave * (.82 / peak), RATE, subtype='PCM_16', format='WAV')
+    wav = buf.getvalue()
+    if report:
+        # A private RIFF chunk keeps alignment and PCM together through both caches.
+        payload = json.dumps(config['_phone_results'], ensure_ascii=False).encode('utf8')
+        chunk = b'dsph' + struct.pack('<I', len(payload)) + payload + bytes(len(payload) % 2)
+        wav = wav[:4] + struct.pack('<I', len(wav) - 8 + len(chunk)) + wav[8:36] + chunk + wav[36:]
+    return wav
 
 
 def worker(root, deps):

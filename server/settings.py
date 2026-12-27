@@ -13,8 +13,12 @@ TYPES = {
     'use_duration': bool,
     'use_pitch': bool,
     'use_variance': bool,
+    'stabilize_vowels': bool,
+    'limit_onsets': bool,
     'pitch_strength': float,
     'steps': int,
+    'pitch_steps': int,
+    'variance_steps': int,
     'depth': float,
     'group_span_seconds': float,
     'group_gap_seconds': float,
@@ -37,6 +41,9 @@ def coerce(key, value):
 def clamp(onnx):
     if 'steps' in onnx:
         onnx['steps'] = max(1, min(100, int(onnx['steps'])))
+    for key in ('pitch_steps', 'variance_steps'):
+        if key in onnx:
+            onnx[key] = max(0, min(100, int(onnx[key])))
     for key in ('depth', 'pitch_strength'):
         if key in onnx:
             onnx[key] = max(0.0, min(1.0, float(onnx[key])))

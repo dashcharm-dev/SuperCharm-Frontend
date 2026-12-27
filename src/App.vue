@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue';
 import { locale, localeOptions, setLocale, t } from './i18n';
 import type { Locale, MessageKey } from './i18n';
 import './core/plugins';
@@ -469,6 +469,55 @@ const welcomeError = ref(false);
 const welcomeProgress = ref(0);
 const welcomeErrorMessage = ref('');
 const background = ref<string>(BACKGROUND_OPTIONS[0].value);
+const backgroundInput = ref<HTMLInputElement | null>(null);
+const localBackground = ref('');
+let backgroundRevision = 0;
+
+function selectBackground(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  if (select.value === 'choose') {
+    // Cancelling the system picker must leave the current image selected.
+    select.value = background.value;
+    backgroundInput.value?.click();
+    return;
+  }
+  if (select.value === 'local') return;
+  backgroundRevision++;
+  background.value = select.value;
+  clearLocalBackground();
+}
+
+function clearLocalBackground() {
+  if (localBackground.value) URL.revokeObjectURL(localBackground.value);
+  localBackground.value = '';
+}
+
+async function loadLocalBackground(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const revision = ++backgroundRevision;
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    if (revision !== backgroundRevision) return;
+    clearLocalBackground();
+    localBackground.value = url;
+    background.value = 'local';
+  } catch {
+    if (revision === backgroundRevision) openPanel(t('toolbar.background'), t('background.invalid'));
+  } finally {
+    if (localBackground.value !== url) URL.revokeObjectURL(url);
+  }
+}
+
+onBeforeUnmount(() => {
+  backgroundRevision++;
+  clearLocalBackground();
+});
 const songTitle = ref('');
 const fileInfoOpen = ref(false);
 const fileAuthor = ref('');
@@ -625,7 +674,7 @@ let sourceNode: AudioBufferSourceNode | null = null;
 let playbackContextStart = 0;
 
 const overlayColor = computed(() =>
-  background.value.startsWith('stretch@') ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.8)',
+  background.value === 'local' || background.value.startsWith('stretch@') ? 'rgba(255,255,255,0.65)' : 'rgba(255,255,255,0.8)',
 );
 
 const activeRow = computed<RowView | null>(() => {
@@ -2940,6 +2989,10 @@ function editRowComment(event: MouseEvent): void {
 
 function applyBodyBackground() {
   if (typeof document === 'undefined') return;
+  if (background.value === 'local') {
+    document.body.style.backgroundImage = 'none';
+    return;
+  }
   const [modeName, file] = background.value.split('@');
   document.body.style.backgroundImage = `url(/_12/${file})`;
   document.body.style.backgroundSize = modeName === 'stretch' ? '100% 100%' : 'contain';
@@ -5297,6 +5350,8 @@ onMounted(() => {
 
 <template>
   <div class="legacy-shell" :class="`locale-${locale}`">
+    <img v-if="localBackground" :key="localBackground" :src="localBackground"
+      class="local-background" alt="" draggable="false" />
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
     <div class="toolbar-wrap">
@@ -5515,7 +5570,12 @@ onMounted(() => {
 
         <span class="tool-item background-select">
           <span>{{ t('toolbar.background') }}</span><br />
-          <select v-model="background" class="retro-select bg-select">
+          <input ref="backgroundInput" class="hidden-file" type="file" accept="image/*"
+            tabindex="-1" :aria-label="t('background.choose')" @change="loadLocalBackground" />
+          <select :value="background" class="retro-select bg-select"
+            :aria-label="t('toolbar.background')" @change="selectBackground">
+            <option v-if="localBackground" value="local">{{ t('background.local') }}</option>
+            <option value="choose">{{ t('background.choose') }}</option>
             <option v-for="opt in BACKGROUND_OPTIONS" :key="opt.value" :value="opt.value">
               {{ t(opt.labelKey) }}
             </option>
@@ -5829,6 +5889,7 @@ onMounted(() => {
                   stroke-width="1"
                 />
                 <text
+                  :key="note.display"
                   :x="note.x"
                   :y="note.y"
                   text-anchor="middle"
@@ -7946,6 +8007,16 @@ onMounted(() => {
 
 .tool-item.disabled {
   opacity: 0.3;
+  pointer-events: none;
+}
+
+.local-background {
+  position: fixed;
+  inset: 0;
+  z-index: -3;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
   pointer-events: none;
 }
 

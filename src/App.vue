@@ -309,8 +309,51 @@ const TECHNIQUE_ITEMS: { key: string; icon: string; labelKey: MessageKey }[] = [
   { key: 'overdrive', icon: '/_734.png', labelKey: 'technique.overdrive' },
 ];
 
-const PX_PER_BEAT = 184;
-const SUB_TICK = 23;
+const baseBeatWidth = 184;
+const scoreStrip = ref<HTMLElement | null>(null);
+const rollZoom = ref(100);
+const beatWidth = computed(() => baseBeatWidth * rollZoom.value / 100);
+const fineBeat = ref(false);
+const lockEffects = ref(false);
+const panOnly = ref(false);
+let cancelNoteDrag: (() => void) | undefined;
+let pinch: { distance: number; zoom: number; beat: number } | undefined;
+
+function zoomTimeline(percent: number, anchor?: number, beat?: number) {
+  const strip = scoreStrip.value;
+  if (!strip) return;
+  const x = anchor ?? (strip.scrollLeft === 0 ? 0 : strip.clientWidth / 2);
+  const center = beat ?? (strip.scrollLeft + x) / beatWidth.value;
+  rollZoom.value = Math.max(25, Math.min(300, Math.round(percent)));
+  void nextTick(() => { strip.scrollLeft = center * beatWidth.value - x; });
+}
+
+function onRollTouch(event: TouchEvent) {
+  const strip = scoreStrip.value;
+  // Some mobile browsers ignore touch-action on individual SVG shapes.
+  if (event.cancelable && !panOnly.value && event.target instanceof Element &&
+      event.target.closest('.staff-note, .duration-hit, .score-svg circle, .staff-marker')) {
+    event.preventDefault();
+  }
+  if (!strip || event.touches.length !== 2) {
+    pinch = undefined;
+    return;
+  }
+  if (event.cancelable) event.preventDefault();
+  cancelNoteDrag?.();
+  const [a, b] = Array.from(event.touches);
+  const distance = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+  const x = (a.clientX + b.clientX) / 2 - strip.getBoundingClientRect().left;
+  if (!pinch) {
+    pinch = {
+      distance: Math.max(1, distance),
+      zoom: rollZoom.value,
+      beat: (strip.scrollLeft + x) / beatWidth.value,
+    };
+    return;
+  }
+  zoomTimeline(pinch.zoom * distance / pinch.distance, x, pinch.beat);
+}
 const WHITE_SEMITONES = new Set([0, 2, 4, 5, 7, 9, 11]);
 const SOLFEGE: Record<number, number> = { 0: 1, 2: 2, 4: 3, 5: 4, 7: 5, 9: 6, 11: 7 };
 const KEY_LETTER: Record<number, string> = { 0: 'C', 2: 'D', 4: 'E', 5: 'F', 7: 'G', 9: 'A', 11: 'B' };
@@ -785,18 +828,18 @@ watch([editingLyric, activeRowLyric, language, activeRowIndex], ([editing, text,
 const staffWidth = computed(() => {
   const row = lyricPreview.value ?? activeRow.value;
   if (!row) return 1000;
-  return Math.max(400, Math.round((row.totalBeats + 2) * PX_PER_BEAT));
+  return Math.max(400, Math.round((row.totalBeats + 2) * beatWidth.value));
 });
 
 const rulerTicks = computed<RulerTick[]>(() => {
   const width = staffWidth.value;
   const ticks: RulerTick[] = [];
-  const beats = Math.floor(width / PX_PER_BEAT);
+  const beats = Math.floor(width / beatWidth.value);
   for (let beat = 0; beat <= beats; beat += 1) {
-    const x = beat * PX_PER_BEAT;
+    const x = beat * beatWidth.value;
     if (x <= width) ticks.push({ key: `b${beat}`, x, y1: 0, y2: 40, major: true, label: beat + 1 });
     for (let sub = 1; sub < 8; sub += 1) {
-      const sx = x + sub * SUB_TICK;
+      const sx = x + sub * beatWidth.value / 8;
       if (sx > width) break;
       const y1 = sub === 4 ? 10 : sub === 2 || sub === 6 ? 20 : 30;
       ticks.push({ key: `b${beat}s${sub}`, x: sx, y1, y2: 40, major: false });
@@ -834,7 +877,7 @@ const staffNotes = computed<StaffNote[]>(() => {
   if (!row) return [];
   const scrollRow = pitchScrollRow.value;
   return row.notes.map((note, i) => {
-    const x = (note.startBeats + note.durationBeats / 2) * PX_PER_BEAT;
+    const x = (note.startBeats + note.durationBeats / 2) * beatWidth.value;
     const y = pitchToViewY(note.midi, scrollRow) + 2;
     const boxW = displayTextWidth(note.display) + 2;
     const boxH = 24;
@@ -846,7 +889,7 @@ const staffNotes = computed<StaffNote[]>(() => {
       boxY: y - 14.66,
       boxW,
       boxH,
-      endX: note.endBeats * PX_PER_BEAT,
+      endX: note.endBeats * beatWidth.value,
       restAfter: row.notes[i + 1]?.rest ?? false,
       display: note.display,
     };
@@ -870,14 +913,14 @@ const transitionHandles = computed<TransitionHandleView[]>(() => {
       key: `tr-${index}`,
       noteIndex: index,
       side: 'right',
-      x: noteA.endBeats * PX_PER_BEAT - rightBeats * PX_PER_BEAT,
+      x: noteA.endBeats * beatWidth.value - rightBeats * beatWidth.value,
       y: pitchToViewY(pitchA, scrollRow),
     });
     out.push({
       key: `tl-${index + 1}`,
       noteIndex: index + 1,
       side: 'left',
-      x: noteB.startBeats * PX_PER_BEAT + leftBeats * PX_PER_BEAT,
+      x: noteB.startBeats * beatWidth.value + leftBeats * beatWidth.value,
       y: pitchToViewY(pitchB, scrollRow),
     });
   }
@@ -901,7 +944,7 @@ const staffMarkers = computed<StaffMarker[]>(() => {
       continue;
     }
     const key = `m${markerIndex}`;
-    const x = marker.time * PX_PER_BEAT;
+    const x = marker.time * beatWidth.value;
     const y = pitchToViewY(marker.pitch, scrollRow);
     const offscreen = y < 8 || y > STAFF_HEIGHT - 8;
     const hovered = markerHoverKey.value === key;
@@ -962,7 +1005,7 @@ const pitchPath = computed(() => {
     for (let i = 0; i < notes.length; i += 1) {
       if (beat >= notes[i].startBeats) idx = i;
     }
-    const x = beat * PX_PER_BEAT;
+    const x = beat * beatWidth.value;
     let transitionMidi: number | null = null;
     for (let i = 0; i < notes.length - 1; i += 1) {
       const noteA = notes[i];
@@ -970,10 +1013,10 @@ const pitchPath = computed(() => {
       const rightBeats = Math.max(0, noteA.transitionRightSeconds);
       const leftBeats = Math.max(0, noteB.transitionLeftSeconds);
       const transitionStartPx = Math.round(
-        noteA.endBeats * PX_PER_BEAT - rightBeats * PX_PER_BEAT,
+        noteA.endBeats * beatWidth.value - rightBeats * beatWidth.value,
       );
       const transitionEndPx = Math.round(
-        noteB.startBeats * PX_PER_BEAT + leftBeats * PX_PER_BEAT,
+        noteB.startBeats * beatWidth.value + leftBeats * beatWidth.value,
       );
       if (x < transitionStartPx || x > transitionEndPx) continue;
       const angle =
@@ -1043,7 +1086,7 @@ const pitchPath = computed(() => {
   const width = staffWidth.value;
   const scrollRow = pitchScrollRow.value;
   for (let x = 0; x <= width; x += 1) {
-    const y = pitchToViewY(midiAt(x / PX_PER_BEAT), scrollRow);
+    const y = pitchToViewY(midiAt(x / beatWidth.value), scrollRow);
     parts.push(`${x === 0 ? 'M' : 'L'}${x},${y.toFixed(2)}`);
   }
   return parts.join(' ');
@@ -1064,8 +1107,8 @@ const techniqueGuidePaths = computed<string[]>(() => {
   const bottom = Math.max(top + 1, height - 5);
   const amp = bottom - top;
   for (const note of row.notes) {
-    const sx = note.startBeats * PX_PER_BEAT;
-    const ex = note.endBeats * PX_PER_BEAT;
+    const sx = note.startBeats * beatWidth.value;
+    const ex = note.endBeats * beatWidth.value;
     const span = ex - sx;
     if (span <= 2) continue;
     const q = Math.min(span * 0.25, 22);
@@ -1131,12 +1174,12 @@ const techniqueEventPaths = computed<TechniqueCurve[]>(() => {
     if (!(event.end > event.start)) continue;
     const focused = focusedAll || techniqueView.value === event.type;
     const rgb = techniqueColor(event);
-    const xStart = Math.floor(event.start * PX_PER_BEAT);
-    const xEnd = Math.ceil(event.end * PX_PER_BEAT) + 1;
+    const xStart = Math.floor(event.start * beatWidth.value);
+    const xEnd = Math.ceil(event.end * beatWidth.value) + 1;
     const samplePath = (valueAt: (beat: number) => number): string => {
       const points: string[] = [];
       for (let x = xStart; x <= xEnd; x += 1) {
-        const beat = x / PX_PER_BEAT;
+        const beat = x / beatWidth.value;
         points.push(`${x},${techniqueY(valueAt(beat), height).toFixed(2)}`);
       }
       return points.length > 0 ? `M${points.join('L')}` : '';
@@ -1239,9 +1282,9 @@ const techniqueHandles = computed<TechniqueHandle[]>(() => {
     if (!(event.end > event.start)) continue;
     const focused = focusedAll || techniqueView.value === event.type;
     if (!focused) continue;
-    const x0 = event.start * PX_PER_BEAT;
-    const x1 = event.end * PX_PER_BEAT;
-    const xp = event.peakAt * PX_PER_BEAT;
+    const x0 = event.start * beatWidth.value;
+    const x1 = event.end * beatWidth.value;
+    const xp = event.peakAt * beatWidth.value;
     const y0 = techniqueY(0, height);
     out.push(
       { key: `h-${index}-start`, cx: x0, cy: y0, eventIndex: index, kind: 'start' },
@@ -1315,7 +1358,7 @@ const techniqueControls = computed<TechniqueControl[]>(() => {
     if (!(event.end > event.start)) continue;
     const focused = focusedAll || techniqueView.value === event.type;
     if (!focused) continue;
-    const centerX = ((event.start + event.end) / 2) * PX_PER_BEAT;
+    const centerX = ((event.start + event.end) / 2) * beatWidth.value;
     const baseY = techniqueY(0, height);
     let count = 2;
     if (event.type === 'trill') count = 6;
@@ -1385,7 +1428,7 @@ const techniqueWaveformPath = computed(() => {
   if (!wave) return '';
   const height = techniqueHeight.value;
   const total = wave.samples.length;
-  const width = Math.max(1, Math.round((total / 16000 / row.beatSeconds) * PX_PER_BEAT));
+  const width = Math.max(1, Math.round((total / 16000 / row.beatSeconds) * beatWidth.value));
   const center = height / 2;
   const half = (height - 2) / 2;
   const yAt = (value: number): string =>
@@ -1532,7 +1575,7 @@ function startTransitionDrag(event: PointerEvent, handle: TransitionHandleView) 
     handle.side === 'right' ? note.transitionRightSeconds : note.transitionLeftSeconds;
   const maxTotal = Math.max(0, note.durationBeats);
   const onMove = (moveEvent: PointerEvent) => {
-    const deltaBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+    const deltaBeats = ((moveEvent.clientX - startClientX) * scaleX) / beatWidth.value;
     if (deltaBeats === 0) return;
     if (handle.side === 'right') {
       let value = startValue - deltaBeats;
@@ -1592,6 +1635,7 @@ function commitNoteEdit(row: RowView) {
   }
   clearExport();
   pushProjectHistory();
+  saveTempProject();
 }
 
 function rawNoteAt(row: RowView, noteIndex: number): Record<string, unknown> | null {
@@ -1656,7 +1700,7 @@ function syncStretchToRaw(
 }
 
 function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' | 'resize') {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || !event.isPrimary || cancelNoteDrag || panOnly.value) return;
   finishPendingLyrics();
   const row = activeRow.value;
   if (!row) return;
@@ -1673,8 +1717,8 @@ function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' |
   const scaleY = STAFF_HEIGHT / svgRect.height;
   const scrollRow = pitchScrollRow.value;
   const initialY = pitchToViewY(initialMidi, scrollRow);
-  const fineGrain = event.ctrlKey || event.altKey;
-  const stretchMode = !event.shiftKey;
+  const fineGrain = event.ctrlKey || event.altKey || fineBeat.value;
+  const stretchMode = !event.shiftKey && !lockEffects.value;
   const grid = fineGrain ? 1 / 8 : 1 / 4;
   const rawNote = rawNoteAt(row, note.index);
   const articulationSnapshot = {
@@ -1685,7 +1729,7 @@ function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' |
     rightFade: toNumber(rawNote?.['右侧吐字消失耗时'], 0.09375),
     rightEarly: toNumber(rawNote?.['右侧吐字提前结束'], 0),
   };
-  const screenPxPerBeat = PX_PER_BEAT / scaleX;
+  const screenPxPerBeat = beatWidth.value / scaleX;
   const minClientX = startX - initialDuration * screenPxPerBeat + (1 / 8) * screenPxPerBeat;
   const maxClientX = startX + 2 * screenPxPerBeat;
   const cumStart = note.startBeats;
@@ -1697,16 +1741,20 @@ function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' |
   }));
   const markerSnapshot = row.markers.map((marker) => marker.time);
   let lastDuration = initialDuration;
+  const pointerId = event.pointerId;
+  const target = event.currentTarget as SVGElement;
+  target.setPointerCapture(pointerId);
   const onMove = (moveEvent: PointerEvent) => {
+    if (moveEvent.pointerId !== pointerId) return;
     if (mode === 'move') {
       const deltaY = (moveEvent.clientY - startY) * scaleY;
       note.midi = viewYToPitch(initialY + deltaY, scrollRow);
       return;
     }
     const clampedX = Math.max(minClientX, Math.min(maxClientX, moveEvent.clientX));
-    const rawDelta = ((clampedX - startX) * scaleX) / PX_PER_BEAT;
-    const deltaBeats = Math.round(rawDelta / grid) * grid;
-    const nextDuration = Math.max(1 / 8, initialDuration + deltaBeats);
+    const rawDelta = ((clampedX - startX) * scaleX) / beatWidth.value;
+    const nextDuration = Math.max(1 / 8, initialDuration + Math.round(rawDelta / grid) * grid);
+    const deltaBeats = nextDuration - initialDuration;
     if (nextDuration === lastDuration) return;
     lastDuration = nextDuration;
     note.durationBeats = nextDuration;
@@ -1735,19 +1783,38 @@ function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' |
       marker.time = remapBeat(snapshot);
     });
   };
-  const onUp = () => {
-    window.removeEventListener('pointermove', onMove);
-    window.removeEventListener('pointerup', onUp);
-    window.removeEventListener('pointercancel', onUp);
-    if (mode === 'resize' && stretchMode && lastDuration !== initialDuration) {
+  const finish = (cancel: boolean) => {
+    cancelNoteDrag = undefined;
+    target.removeEventListener('pointermove', onMove);
+    target.removeEventListener('pointerup', onEnd);
+    target.removeEventListener('pointercancel', onEnd);
+    target.removeEventListener('lostpointercapture', onEnd);
+    if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId);
+    if (cancel) {
+      note.midi = initialMidi;
+      note.durationBeats = initialDuration;
+      note.transitionLeftSeconds = articulationSnapshot.leftTransition;
+      note.transitionRightSeconds = articulationSnapshot.rightTransition;
+      relayoutRowNoteTimes(row);
+      row.techniques.forEach((tech, i) => Object.assign(tech, techSnapshot[i]));
+      row.markers.forEach((marker, i) => { marker.time = markerSnapshot[i]; });
+      return;
+    }
+    if (initialMidi === note.midi && lastDuration === initialDuration) return;
+    if (mode === 'resize' && stretchMode) {
       const ratio = initialDuration > 0 ? lastDuration / initialDuration : 1;
       syncStretchToRaw(row, note, ratio, articulationSnapshot);
     }
     commitNoteEdit(row);
   };
-  window.addEventListener('pointermove', onMove);
-  window.addEventListener('pointerup', onUp);
-  window.addEventListener('pointercancel', onUp);
+  const onEnd = (e: PointerEvent) => {
+    if (e.pointerId === pointerId) finish(e.type !== 'pointerup');
+  };
+  cancelNoteDrag = () => finish(true);
+  target.addEventListener('pointermove', onMove);
+  target.addEventListener('pointerup', onEnd);
+  target.addEventListener('pointercancel', onEnd);
+  target.addEventListener('lostpointercapture', onEnd);
 }
 
 function startTechResize(event: PointerEvent) {
@@ -1919,7 +1986,7 @@ function startMarkerCreateDrag(event: PointerEvent) {
     const maxBeats = Math.max(0.125, row.totalBeats);
     const localX = (upEvent.clientX - rect.left) * scaleX;
     const localY = (upEvent.clientY - rect.top) * scaleY;
-    const time = clampNumber(localX / PX_PER_BEAT, 0.125, maxBeats - 0.125);
+    const time = clampNumber(localX / beatWidth.value, 0.125, maxBeats - 0.125);
     const pitch = viewYToPitchExact(localY, pitchScrollRow.value);
     row.markers.push({
       rawIndex: -1,
@@ -1975,7 +2042,7 @@ function startMarkerDrag(event: PointerEvent, staffMarker: StaffMarker) {
     }
     markerDeleteHover.value = false;
     const time = clampNumber(
-      startTime + ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT,
+      startTime + ((moveEvent.clientX - startClientX) * scaleX) / beatWidth.value,
       0.125,
       maxBeats - 0.125,
     );
@@ -2161,7 +2228,7 @@ function startTechniqueHandleDrag(event: PointerEvent, handle: TechniqueHandle) 
   const scaleX = staffWidth.value / rect.width;
   const height = techniqueHeight.value;
   const scaleY = height / rect.height;
-  const maxBeat = staffWidth.value / PX_PER_BEAT;
+  const maxBeat = staffWidth.value / beatWidth.value;
   const startClientX = event.clientX;
   const startClientY = event.clientY;
   const initial = {
@@ -2179,17 +2246,17 @@ function startTechniqueHandleDrag(event: PointerEvent, handle: TechniqueHandle) 
   let lastY = startClientY;
   const onMove = (moveEvent: PointerEvent) => {
     if (handle.kind === 'start') {
-      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / beatWidth.value;
       tech.start = clampNumber(initial.start + dxBeats, 0, initial.peakAt);
       return;
     }
     if (handle.kind === 'end') {
-      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / beatWidth.value;
       tech.end = clampNumber(initial.end + dxBeats, initial.peakAt, maxBeat);
       return;
     }
     if (!moveEvent.shiftKey) {
-      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / PX_PER_BEAT;
+      const dxBeats = ((moveEvent.clientX - startClientX) * scaleX) / beatWidth.value;
       tech.peakAt = clampNumber(initial.peakAt + dxBeats, tech.start, tech.end);
     }
     if (moveEvent.altKey) return;
@@ -2240,7 +2307,7 @@ function startTechniqueControlDrag(event: PointerEvent, control: TechniqueContro
   const scaleX = staffWidth.value / rect.width;
   const height = techniqueHeight.value;
   const scaleY = height / rect.height;
-  const maxBeat = staffWidth.value / PX_PER_BEAT;
+  const maxBeat = staffWidth.value / beatWidth.value;
   const startX = event.clientX;
   const startY = event.clientY;
   const initial = {
@@ -2263,7 +2330,7 @@ function startTechniqueControlDrag(event: PointerEvent, control: TechniqueContro
     const dy = (moveEvent.clientY - startY) * scaleY;
     const index = control.controlIndex;
     if (index === 0) {
-      let delta = dx / PX_PER_BEAT;
+      let delta = dx / beatWidth.value;
       delta = clampNumber(delta, -initial.start, maxBeat - initial.end);
       tech.start = initial.start + delta;
       tech.peakAt = initial.peakAt + delta;
@@ -2286,7 +2353,7 @@ function startTechniqueControlDrag(event: PointerEvent, control: TechniqueContro
       } else if (index === 3) {
         tech.sineRatio = clampNumber(initial.sineRatio + (dx + dy) / height, 0, 1);
       } else if (index === 4) {
-        tech.phase = initial.phase - dx / PX_PER_BEAT;
+        tech.phase = initial.phase - dx / beatWidth.value;
       } else if (index === 5) {
         tech.rateGradient = clampNumber(initial.rateGradient + dx / height, -1, 1);
       }
@@ -2349,7 +2416,7 @@ function startTechniqueCreateDrag(event: PointerEvent, type: string) {
     ) {
       return;
     }
-    const maxBeat = staffWidth.value / PX_PER_BEAT;
+    const maxBeat = staffWidth.value / beatWidth.value;
     const beat = clampNumber(
       ((upEvent.clientX - rect.left) / rect.width) * maxBeat,
       0.125,
@@ -2387,7 +2454,7 @@ const playheadX = computed<number | null>(() => {
   if (!row || !isPlaying.value) return null;
   const time = currentTime.value;
   if (time < row.startSeconds || time > row.endSeconds) return null;
-  return ((time - row.startSeconds) / row.beatSeconds) * PX_PER_BEAT;
+  return ((time - row.startSeconds) / row.beatSeconds) * beatWidth.value;
 });
 
 const playingRowIndices = computed<Set<number>>(() => {
@@ -5557,7 +5624,32 @@ onMounted(() => {
           />&nbsp;
         </div>
 
-        <div class="score-strip">
+        <div class="roll-tools">
+          <button type="button" :aria-label="t('tool.zoomOut')" :disabled="rollZoom <= 25"
+            @click="zoomTimeline(rollZoom - 25)">
+−
+</button>
+          <button type="button" :aria-label="t('tool.zoomReset')" @click="zoomTimeline(100)">
+            {{ rollZoom }}%
+          </button>
+          <button type="button" :aria-label="t('tool.zoomIn')" :disabled="rollZoom >= 300"
+            @click="zoomTimeline(rollZoom + 25)">
+＋
+</button>
+          <button type="button" :aria-pressed="panOnly" @click="panOnly = !panOnly">
+            {{ t('tool.rollPan') }}
+          </button>
+          <button type="button" :aria-pressed="fineBeat" :disabled="panOnly" @click="fineBeat = !fineBeat">
+            {{ t('tool.fineBeat') }}
+          </button>
+          <button type="button" :aria-pressed="lockEffects" :disabled="panOnly" @click="lockEffects = !lockEffects">
+            {{ t('tool.lockEffects') }}
+          </button>
+          <small>{{ t('tool.rollHelp') }}</small>
+        </div>
+        <div ref="scoreStrip" class="score-strip" :class="{ 'pan-only': panOnly }"
+          @touchstart="onRollTouch" @touchmove="onRollTouch"
+          @touchend="pinch = undefined" @touchcancel="pinch = undefined">
           <div class="ruler-line">
             <svg
               class="ruler-svg"
@@ -5638,29 +5730,6 @@ onMounted(() => {
                 stroke-width="1"
               />
               <template v-for="note in staffNotes" :key="note.key">
-                <g
-                  class="staff-note"
-                  style="cursor: ns-resize"
-                  @pointerdown="startNoteDrag($event, note, 'move')"
-                >
-                  <rect
-                    :x="note.boxX"
-                    :y="note.boxY"
-                    :width="note.boxW"
-                    :height="note.boxH"
-                    fill="rgba(255, 180, 0, 0.6)"
-                    stroke="rgba(255, 180, 0, 1)"
-                    stroke-width="1"
-                  />
-                  <text
-                    :x="note.x"
-                    :y="note.y"
-                    text-anchor="middle"
-                    dominant-baseline="middle"
-                    font-size="16"
-                    fill="#000000"
-                  >{{ note.display }}</text>
-                </g>
                 <line
                   :x1="note.endX"
                   y1="0"
@@ -5670,6 +5739,7 @@ onMounted(() => {
                   stroke-width="1"
                 />
                 <rect
+                  class="duration-hit"
                   :x="note.endX"
                   y="0"
                   width="1"
@@ -5680,6 +5750,33 @@ onMounted(() => {
                   @pointerdown="startNoteDrag($event, note, 'resize')"
                 />
               </template>
+              <g
+                v-for="note in staffNotes"
+                :key="'pitch-' + note.key"
+                class="staff-note"
+                style="cursor: ns-resize"
+                @pointerdown="startNoteDrag($event, note, 'move')"
+              >
+                <rect class="pitch-hit" :x="note.x - 16" :y="note.y - 18"
+                  width="32" height="36" fill="transparent" />
+                <rect
+                  :x="note.boxX"
+                  :y="note.boxY"
+                  :width="note.boxW"
+                  :height="note.boxH"
+                  fill="rgba(255, 180, 0, 0.6)"
+                  stroke="rgba(255, 180, 0, 1)"
+                  stroke-width="1"
+                />
+                <text
+                  :x="note.x"
+                  :y="note.y"
+                  text-anchor="middle"
+                  dominant-baseline="middle"
+                  font-size="16"
+                  fill="#000000"
+                >{{ note.display }}</text>
+              </g>
               <circle
                 v-for="handle in transitionHandles"
                 :key="handle.key"
@@ -5723,6 +5820,7 @@ onMounted(() => {
                 y1="0"
                 :x2="playheadX"
                 :y2="STAFF_HEIGHT"
+                pointer-events="none"
                 stroke="rgb(255 106 161)"
                 stroke-width="3"
               />
@@ -8139,12 +8237,49 @@ onMounted(() => {
   transform: rotate(180deg);
 }
 
+.roll-tools, .pitch-hit { display: none; }
 .score-strip {
+  touch-action: pan-x pan-y;
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
 }
 
+.staff-note, .staff-note *, .duration-hit, .score-svg circle, .staff-marker,
+.technique-svg circle, .technique-svg rect[style] {
+  touch-action: none;
+  user-select: none;
+}
+.duration-hit { stroke: transparent; stroke-width: 6px; }
+.score-strip.pan-only svg { pointer-events: none; }
+@media (max-width: 760px), (any-pointer: coarse) {
+  .pitch-hit { display: block; }
+  .duration-hit { stroke-width: 26px; }
+  .roll-tools {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 6px 0;
+    font-size: 14px;
+  }
+  .roll-tools button {
+    font: inherit;
+    min-width: 36px;
+    min-height: 40px;
+    padding: 0 7px;
+    background: rgb(255 255 255 / 58%);
+    border: 1px solid #80858b;
+    border-radius: 5px;
+    touch-action: manipulation;
+  }
+  .roll-tools button[aria-pressed="true"] {
+    background: #22674c;
+    border-color: #164f38;
+    color: white;
+  }
+  .roll-tools small { flex-basis: 100%; font-size: 13px; }
+}
 .ruler-line,
 .staff-line,
 .technique-line {

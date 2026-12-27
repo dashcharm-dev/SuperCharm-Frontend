@@ -1,3 +1,4 @@
+import { makeBand } from '../src/core/timbreGrab';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -71,6 +72,70 @@ describe('dsc standard-request conversion', () => {
     const parsed = parseDscText('\uFEFF{"歌曲名称":"x"}');
     expect(parsed['歌曲名称']).toBe('x');
   });
+});
+
+it('keeps captured recordings separate from synthesized curves', () => {
+  const project = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/fixtures/sample-project.json'), 'utf8'));
+  const tone = project.音色[0];
+  tone.类型 = '攫取';
+  tone.音色 = { 采样频率: 16000, 原始数据: 'AA==', N倍频数组: [makeBand(4, 2003, 220)] };
+  const before = JSON.stringify(project);
+  const request = interpretProject(project, loadData()).requests[0];
+  expect(request.timbre).toBeUndefined();
+  expect(request.recording?.regions[0]).toMatchObject({
+    start: 4, end: 2003, start_hz: 220, end_hz: 220, multiplier: 1,
+  });
+  expect(request.recording?.regions[0].enabled).toEqual(Array(50).fill(true));
+  expect(JSON.stringify(project)).toBe(before);
+});
+
+it('does not silently substitute a computed voice for invalid thickness data', () => {
+  const project = JSON.parse(fs.readFileSync(path.join(ROOT, 'tests/fixtures/sample-project.json'), 'utf8'));
+  const tone = project.音色[0];
+  tone.类型 = '厚度';
+  tone.音色 = { 数据: 'AA==' };
+  const request = interpretProject(project, loadData()).requests[0];
+  expect(request.unsupportedThickness).toBe(tone.名称);
+  expect(request.timbre).toBeUndefined();
+});
+
+it('defaults missing transition durations to 0.09375 beats in the request', () => {
+  const project = {
+    声乐曲: [
+      {
+        每分钟拍数: 120,
+        音符: [
+          {
+            音高: 60,
+            时长: 1,
+            连音: false,
+            歌词: '就',
+            音节发音: {
+              休止符: false,
+              音符显示: '就',
+              核心元音: 'o',
+              发音详细参数: {
+                核心发音小段数组: [
+                  {
+                    类型: '普通声带音',
+                    开始音标: 'o',
+                    结束音标: 'o',
+                    持续时间: 1000,
+                    继续: true,
+                    待续: false,
+                  },
+                ],
+                后面的音节过度发音小段: null,
+              },
+            },
+          },
+        ],
+      },
+    ],
+  };
+  const request = interpretProject(project, loadData()).requests[0];
+  expect(request.notes[0].transition_left_seconds).toBeCloseTo(0.046875, 12);
+  expect(request.notes[0].transition_right_seconds).toBeCloseTo(0.046875, 12);
 });
 
 it('extends a tied syllable across following tie notes and keeps their pitch track', () => {
@@ -155,43 +220,3 @@ it('extends a tied syllable across following tie notes and keeps their pitch tra
     },
   ]);
 });
-
-it('defaults missing transition durations to 0.09375 beats in the request', () => {
-  const project = {
-    声乐曲: [
-      {
-        每分钟拍数: 120,
-        音符: [
-          {
-            音高: 60,
-            时长: 1,
-            连音: false,
-            歌词: '就',
-            音节发音: {
-              休止符: false,
-              音符显示: '就',
-              核心元音: 'o',
-              发音详细参数: {
-                核心发音小段数组: [
-                  {
-                    类型: '普通声带音',
-                    开始音标: 'o',
-                    结束音标: 'o',
-                    持续时间: 1000,
-                    继续: true,
-                    待续: false,
-                  },
-                ],
-                后面的音节过度发音小段: null,
-              },
-            },
-          },
-        ],
-      },
-    ],
-  };
-  const request = interpretProject(project, loadData()).requests[0];
-  expect(request.notes[0].transition_left_seconds).toBeCloseTo(0.046875, 12);
-  expect(request.notes[0].transition_right_seconds).toBeCloseTo(0.046875, 12);
-});
-

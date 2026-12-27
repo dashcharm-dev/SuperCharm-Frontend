@@ -387,7 +387,7 @@ function segmentValue(segment: EyeSegmentConfig | PotentialCurveConfig, x: numbe
   return result;
 }
 
-function valueEye(eye: EyeConfig, x: number): number {
+export function valueEye(eye: EyeConfig, x: number): number {
   let value = 0;
   for (const segment of eye.segments) {
     if (x >= segment.start && x <= segment.end) {
@@ -639,6 +639,43 @@ function beatGroups(notes: InternalNote[]): Array<[number, number]> {
   }
   return groups;
 }
+
+export const beatModes = [
+  '前面的音节音高中间台阶上升到后面音节，后面的音节音量下降',
+  '前面的音节音高略微上升，后面的音节音高下降、带颤音',
+  '前面的音节音量大，后面的音节音量小',
+  '前面的音节音量大，后面的音节音量小，静音结束',
+  '后面的音节时间变长，音量逐渐变小结束',
+  '后面的音节时间变长，音量突然消失结束',
+  '前面的音节台阶升高，后面的音音量小，静音结束，整体颤音',
+];
+
+export const middleModes = [
+  '当前音符时值1拍，颤音',
+  '当前音符时值1拍，台阶升高',
+  '当前音符时值1拍，结尾升高',
+  '当前音符时值1拍，台阶升高，颤音',
+  '当前音符时值1拍，高出1个全音',
+  '当前音符时值2拍，高出2个全音、颤音',
+  '前面时长音符1拍蓄力，当前音符高出2个全音',
+  '前面时长音符1拍蓄力，当前音符时值1拍，高出2个全音、带颤音',
+  '当前音符和下面一个音符都高出5个半音',
+  '前面一个音符高出7个半音，当前音符高出5个半音',
+];
+
+export const endingModes = [
+  '时长变长，斜坡向上（最后一个节拍的第一个音节、带颤音）',
+  '时长变长，突然向上平行持续后突然下降（最后一个节拍的第一个音节、带颤音）',
+  '时长变长，突然向上慢慢下降（最后一个节拍的第一个音节、带颤音）',
+  '倒数第二个音节变高，最后一个带颤音',
+  '最后一个音节后半部略微升高带颤音',
+  '最后一个音节前半部略微升高带颤音',
+  '最后一个音节后半部升高带颤音',
+  '最后一个音节前半部升高带颤音',
+  '最后一个音节两次台阶式升高，后半部分带颤音',
+  '最后一个音节升高、带颤音',
+  '最后一个音节靠前的位置突然突出（前面的音节蓄力）',
+];
 
 function applyBeatRule(notes: InternalNote[]) {
   for (const [startIndex, endIndex] of beatGroups(notes)) {
@@ -2188,4 +2225,47 @@ export function autoComposeProject(project: Raw, now = Date.now()): AutoComposeR
     }
   }
   return { success: warnings.length === 0, warnings };
+}
+
+
+// Keep the editor's eligible syllables in sync with the composition rules.
+export function composeTargets(eye: EyeConfig, notes: Raw[]) {
+  const times = notes.map(note => num(note['音节在眼睛曲线的的时间点'], 0));
+  normalizeSpacing(times);
+  return {
+    pauses: eyePauseLastIndices(eye, times),
+    peaks: eyeMaxIndices(eye, times),
+  };
+}
+
+export function composePotential(curves: PotentialCurveConfig[], time: number) {
+  return potentialValue(curves, time);
+}
+
+export function composeDraft(project: Raw) {
+  const rows: Raw[] = Array.isArray(project.声乐曲) ? project.声乐曲 : [];
+  const lines = rows.flatMap((row, index) => {
+    if (!isRecord(row) || row.纯音乐 || row.说唱 || row.纯朗读 || !Array.isArray(row.音符)) return [];
+    const notes = (row.音符 as Raw[]).flatMap((note, position) => {
+      if (!isRecord(note) || note.连音 || note.音节发音?.休止符) return [];
+      return [{
+        position, text: String(note.音节发音?.音符显示 || note.歌词 || '·'),
+        auto: { ...NOTE_AUTO_DEFAULTS, ...parseMaybeJson(note.自动谱曲) },
+      }];
+    });
+    if (!notes.length) return [];
+    const auto = { ...ROW_AUTO_DEFAULTS, ...parseMaybeJson(row.自动谱曲) };
+    return [{ index, auto, notes, text: notes.map(note => note.text).join('') }];
+  });
+  return lines;
+}
+
+export type ComposeLine = ReturnType<typeof composeDraft>[number];
+
+export function saveComposeDraft(project: Raw, lines: ComposeLine[]) {
+  for (const line of lines) {
+    const row = project.声乐曲[line.index];
+    row.自动谱曲 = { ...line.auto };
+    for (const note of line.notes) row.音符[note.position].自动谱曲 = { ...note.auto };
+  }
 }

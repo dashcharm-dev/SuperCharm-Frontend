@@ -233,7 +233,10 @@ export interface SynthesisRequest {
   notes: SynthesisNote[];
   pitch_notes?: SynthesisPitchNote[];
   voice: VoiceParams;
-  timbre: TimbreCurves;
+  timbre?: TimbreCurves;
+  unsupportedThickness?: string;
+  recording?: import('./timbreGrab').CaptureInput;
+  recorded_timbre?: ReturnType<typeof import('./thickness').readThickness> | Awaited<ReturnType<typeof import('./timbreGrab').decodeCapture>>;
   timbre_filter: TimbreFilterValue;
   techniques: TechniqueEvent[];
   clear_consonant_gain: number;

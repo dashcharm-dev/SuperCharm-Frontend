@@ -1,3 +1,6 @@
+import { evalFilter } from './harmonicControls';
+import { readThickness } from './thickness';
+import { captureInput } from './timbreGrab';
 import { phonemeSpecsForNote } from './phonemizer';
 import { instrumentRowFromRaw } from './midi';
 import type {
@@ -169,42 +172,6 @@ function voiceParams(tone: Dict): VoiceParams {
     second_harmonic_gain: num(tone['第二倍频振幅'], 1.0),
     filter_follows_frequency: truthy(tone['滤波跟随频率']),
   };
-}
-
-function evalFilterPoint(point: Dict, x: number): number {
-  const start = num(point['m开始x']);
-  const peak = num(point['m峰的x']);
-  const end = num(point['m结束x']);
-  if (x <= start || x >= end) return 0;
-  let t: number;
-  let sharp: number;
-  if (x <= peak) {
-    const span = peak - start;
-    t = Math.abs(span) < 1e-12 ? 0 : (-Math.PI * (peak - x)) / span;
-    sharp = num(point['m左尖锐'], 1.0);
-  } else {
-    const span = end - peak;
-    t = Math.abs(span) < 1e-12 ? 0 : (Math.PI * (x - peak)) / span;
-    sharp = num(point['m右尖锐'], 1.0);
-  }
-  let value = ((1 + Math.cos(t)) * 0.5);
-  value = Math.pow(Math.max(0, value), sharp);
-  value *= num(point['m峰值']);
-  if (!truthy(point['m增加'])) value = -value;
-  return value;
-}
-
-function evalFilter(filterJson: Dict, x: number): number {
-  let total = 0;
-  const points = filterJson['控制点数组'];
-  if (!Array.isArray(points)) return total;
-  for (const point of points) {
-    if (!isDict(point)) continue;
-    if (num(point['m开始x']) <= x && x <= num(point['m结束x'])) {
-      total += evalFilterPoint(point, x);
-    }
-  }
-  return total;
 }
 
 function timbreFilter(tone: Dict): TimbreFilterValue {
@@ -548,7 +515,7 @@ function rowNotes(
   return { notes: notesOut, pitchNotes, hasTies, following, coreContinuations, bakedStages, phonemeSpecs };
 }
 
-function rowTechniques(
+export function rowTechniques(
   rowStartSeconds: number,
   row: Dict,
   beatSeconds: number,
@@ -712,18 +679,30 @@ export function interpretProject(
   const totalSeconds = totalSamples / SAMPLE_RATE;
   const requests: SynthesisRequest[] = [];
   const rowLanes: RowLanePlan[] = [];
+  const spectra = new Map<Dict, ReturnType<typeof readThickness>>();
   for (const info of rowInfos) {
     const { row } = info;
     if (truthy(row['纯音乐'])) continue;
     const tone = resolveTone(project, row);
-    let timbre: TimbreCurves;
+    let timbre: TimbreCurves | undefined;
+    let spectrum: ReturnType<typeof readThickness>;
+    let recording: SynthesisRequest['recording'];
     let voice: VoiceParams;
     if (tone === null) {
       warnings.push(`row ${info.index}: no tone, using fallback timbre`);
       ({ timbre, voice } = fallbackTimbre());
     } else {
       const rawTimbre = tone['音色'];
-      if (!isDict(rawTimbre)) {
+      if (tone['类型'] === '厚度') {
+        if (!spectra.has(tone)) {
+          spectra.set(tone, readThickness(isDict(rawTimbre) ? rawTimbre.数据 : undefined));
+        }
+        spectrum = spectra.get(tone);
+        voice = voiceParams(tone);
+      } else if (tone['类型'] === '攫取') {
+        recording = captureInput(isDict(rawTimbre) ? rawTimbre : {});
+        voice = voiceParams(tone);
+      } else if (!isDict(rawTimbre)) {
         warnings.push(
           `row ${info.index}: tone ${JSON.stringify(textOrEmpty(tone['名称']))} has no 音色 curves, using fallback`,
         );
@@ -745,7 +724,11 @@ export function interpretProject(
       notes: notesSorted,
       ...(rowResult.hasTies ? { pitch_notes: rowResult.pitchNotes } : {}),
       voice,
-      timbre,
+      ...(spectrum
+        ? { recorded_timbre: spectrum }
+        : tone?.['类型'] === '厚度'
+          ? { unsupportedThickness: textOrEmpty(tone['名称']) }
+          : recording ? { recording } : { timbre }),
       timbre_filter: tone !== null ? timbreFilter(tone) : null,
       techniques,
       clear_consonant_gain: Math.max(0, num(row['声乐曲清擦相对音量'], 1.0)),

@@ -1,3 +1,5 @@
+import { t } from '../../i18n';
+import { decodeCapture } from '../timbreGrab';
 import { requestBackendSynthesis, requestHealth } from '../../bridge/api';
 import { interpretProject } from '../dsc';
 import type { PhonemizerData, SynthesisRequest } from '../types';
@@ -55,7 +57,12 @@ export const superCharmBackend: SynthesisBackend = {
     };
   },
   async synthesizeRequest(request, options) {
-    return requestBackendSynthesis('supercharm', request as SynthesisRequest, options);
+    const { recording, unsupportedThickness, ...payload } = request as SynthesisRequest;
+    if (unsupportedThickness !== undefined) {
+      throw new Error(t('tool.unsupportedThickness') + ' · ' + unsupportedThickness);
+    }
+    if (recording) payload.recorded_timbre = await decodeCapture(recording);
+    return requestBackendSynthesis('supercharm', payload, options);
   },
   async health() {
     return requestHealth();

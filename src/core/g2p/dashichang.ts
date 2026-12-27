@@ -34,6 +34,8 @@ export class DashichangG2PEngine implements G2PEngine {
   init(): Promise<void> {
     if (this.data) return Promise.resolve();
     if (!this.pending) {
+      // Keep the optional Japanese dictionary off the startup path.
+      void initJapaneseTokenizer().catch(() => undefined);
       this.pending = loadPhonemizerData()
         .then((data) => {
           this.data = data;
@@ -42,8 +44,6 @@ export class DashichangG2PEngine implements G2PEngine {
           this.pending = null;
           throw error;
         });
-      // Japanese tokenizer loading is optional and must not block startup.
-      void initJapaneseTokenizer().catch(() => undefined);
     }
     return this.pending;
   }

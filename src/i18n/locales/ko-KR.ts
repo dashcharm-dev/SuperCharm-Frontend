@@ -275,6 +275,7 @@ export default {
   'toolbar.dictionary': '사용자 사전',
   'toolbar.fileInfoTitle': '파일 정보',
   'toolbar.fileInfo': '파일 정보',
+  'toolbar.singer': '엔진 / 음원',
   'toolbar.background': '배경 이미지',
   'background.local': '내 이미지',
   'background.choose': '이미지 선택 (이번에만)…',

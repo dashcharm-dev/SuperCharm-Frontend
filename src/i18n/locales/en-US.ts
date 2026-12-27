@@ -276,6 +276,7 @@ export default {
   'toolbar.dictionary': 'Dictionary',
   'toolbar.fileInfoTitle': 'File info',
   'toolbar.fileInfo': 'File info',
+  'toolbar.singer': 'Engine / Singer',
   'toolbar.background': 'Background',
   'background.local': 'Local',
   'background.choose': 'Choose a picture for this session…',

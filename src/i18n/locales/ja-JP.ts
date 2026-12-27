@@ -275,6 +275,7 @@ export default {
   'toolbar.dictionary': '辞書',
   'toolbar.fileInfoTitle': 'ファイル情報',
   'toolbar.fileInfo': 'ファイル情報',
+  'toolbar.singer': 'エンジン / 音源',
   'toolbar.background': '背景画像',
   'background.local': 'ローカル',
   'background.choose': '画像を選択（今回のみ）…',

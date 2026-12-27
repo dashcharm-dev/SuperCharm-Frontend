@@ -4,7 +4,7 @@ import { locale, localeOptions, setLocale, t } from './i18n';
 import type { Locale, MessageKey } from './i18n';
 import './core/plugins';
 import { audioUrl, decodeGlobalAudio, mixGlobalAudio, normalizeAudio, type GlobalLane } from './core/globalAudio';
-import { requestHealth, requestMidiSynthesis } from './bridge/api';
+import { requestBackendSynthesis, requestHealth, requestMidiSynthesis } from './bridge/api';
 import { parseDscText } from './core/dsc';
 import { buildMidiFile } from './core/midiExport';
 import { buildSimplifiedProject } from './core/simpleExport';
@@ -605,6 +605,38 @@ const showDownloadMenu = ref(false);
 const mode = ref('vocal');
 const beatMode = computed(() => mode.value.includes('beat') || mode.value.includes('instrument'));
 const originalBeatNames = new WeakMap<BeatPatternModel, string>();
+interface LocalSinger {
+  id: number;
+  kind: 'classic' | 'diffsinger';
+  name: string;
+  folder: string;
+  author: string;
+  count: number;
+  encoding: string;
+  invalid?: number;
+  acoustic?: string;
+  vocoder?: string;
+}
+const localSingers = ref<LocalSinger[]>([]);
+const singerId = ref(-1);
+const selectedSinger = computed(() => localSingers.value.find(s => s.id === singerId.value));
+const singerInfo = computed(() => {
+  const s = selectedSinger.value;
+  return s ? [s.folder, s.author, s.encoding, s.acoustic, s.vocoder,
+    s.count + (s.kind === 'classic' ? ' oto' : ' phones'), s.invalid && '⚠ ' + s.invalid].filter(Boolean).join(' · ') : 'SuperCharm';
+});
+
+async function discoverSingers() {
+  try {
+    const response = await fetch('/api/singers');
+    if (!response.ok) return;
+    const list = await response.json();
+    if (Array.isArray(list)) localSingers.value = list;
+  } catch {
+    // A static or older deployment can still use the default engine.
+  }
+}
+
 const backendStatus = ref<'checking' | 'online' | 'offline'>('checking');
 const backendDetail = ref('');
 const openFileName = ref('');
@@ -3029,6 +3061,7 @@ async function runStartup() {
   const [healthResult, g2pResult] = await Promise.allSettled([
     backend.health ? backend.health() : requestHealth(),
     g2pEngine.init(),
+    discoverSingers(),
   ]);
   window.clearInterval(ticker);
   const elapsed = Date.now() - started;
@@ -3043,7 +3076,7 @@ async function runStartup() {
         ? healthResult.reason.message
         : String(healthResult.reason);
   }
-  if (backendStatus.value !== 'online') {
+  if (backendStatus.value !== 'online' && !localSingers.value.length) {
     welcomeError.value = true;
     welcomeErrorMessage.value = t('welcome.offline');
     return;
@@ -3055,6 +3088,9 @@ async function runStartup() {
         ? g2pResult.reason.message
         : String(g2pResult.reason);
     return;
+  }
+  if (backendStatus.value === 'offline' && localSingers.value.length) {
+    singerId.value = localSingers.value[0].id;
   }
   restoreAvatarSettings();
   const savedTemplate = await loadTempProject();
@@ -4851,11 +4887,15 @@ async function ensureSynthesized() {
   const withVoice = selectedMode.includes('vocal');
   const requests = withVoice ? currentPlan.requests : [];
   const unsupported = requests.map(asDict).find(r => r.unsupportedThickness !== undefined);
-  if (unsupported) throw new Error(t('tool.unsupportedThickness') + ' · ' + unsupported.unsupportedThickness);
+  const singer = selectedSinger.value;
+  if (!singer && unsupported) throw new Error(t('tool.unsupportedThickness') + ' · ' + unsupported.unsupportedThickness);
   const [decoded, instrumentLanes, imported, beat] = await Promise.all([
     Promise.all(
       requests.map(async (request) => {
-        const blob = await backend.synthesizeRequest(request);
+        const { notes, pitch_notes, total_seconds } = asDict(request);
+        const blob = singer
+          ? await requestBackendSynthesis('singer-' + singer.id, { notes, pitch_notes, total_seconds })
+          : await backend.synthesizeRequest(request);
         return decodeWavPcm16(await blob.arrayBuffer());
       }),
     ),
@@ -5567,6 +5607,18 @@ onMounted(() => {
           <img src="/_585.png" alt="" /><br />
           <span>{{ t('toolbar.fileInfo') }}</span>
         </span>
+
+        <label v-if="localSingers.length" class="tool-item" :title="singerInfo">
+          {{ t('toolbar.singer') }}<br />
+          <select v-model="singerId" class="retro-select singer-select" :disabled="converting || rowConverting !== null" @change="clearExport">
+            <option :value="-1">SuperCharm</option>
+            <optgroup v-for="kind in ['classic', 'diffsinger']" :key="kind" :label="kind === 'classic' ? 'UTAU' : 'DiffSinger'">
+              <option v-for="bank in localSingers.filter(s => s.kind === kind)" :key="bank.id" :value="bank.id">
+                {{ bank.name }}{{ bank.invalid ? ' ⚠' : '' }}
+              </option>
+            </optgroup>
+          </select>
+        </label>
 
         <span class="tool-item background-select">
           <span>{{ t('toolbar.background') }}</span><br />
@@ -8198,6 +8250,7 @@ onMounted(() => {
   text-align: center;
 }
 
+.singer-select { width: 122px; }
 .bg-select {
   width: 84px;
   margin-top: 2px;

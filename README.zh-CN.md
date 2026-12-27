@@ -8,6 +8,31 @@
 
 编辑器表面上沿用原版大市唱的经典外观，底层使用 TypeScript + Vue 3 + Vite 的现代技术栈。
 
+## 本地传统声库与 DiffSinger
+
+本机已安装 Python 3.11 时，可按下面的方式启用。无需安装或启动 OpenUtau。未创建配置时仍按原方式使用 SuperCharm，无需 Python。
+
+~~~powershell
+python -m pip install -r server/requirements.txt
+if (!(Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
+~~~
+
+在项目根目录编辑 config.yaml。Windows 路径请用单引号，列表可填写多个目录。示例如下。
+
+~~~yaml
+singers:
+  - 'D:\Banks\Singers'
+vocoder_root: 'D:\Banks\Dependencies'
+~~~
+
+运行 `npm run dev`，或构建后运行 `npm run serve`。可用环境变量 SINGER_PYTHON 指定 Python 可执行文件。使用本机回环地址打开编辑器，在工具栏的「人声引擎 / 声库」选择歌手，再执行转换、播放或导出。当前选择对全部人声行生效，刷新后重置，不写入工程。音色设置里的大市唱音色试听仍使用原引擎。
+
+- 启动时递归识别 character.txt 或 character.yaml。修改配置或声库后重启前端服务。只使用可信来源的模型和声音素材，声库放在项目目录以外。配置文件不提交，非回环监听不启用本地引擎。
+- 传统声库读取 oto.ini、prefix.map、prefix/*.map 和常用 subbanks 音域，使用 WORLD 处理音高、辅音和时长。优先匹配歌词别名，其次尝试普通话拼音。⚠ 表示有条目无法使用，悬停可看数量。缺失别名会终止该次转换。
+- DiffSinger 使用 dsconfig.yaml 指定的声学模型、音素表及 ONNX 声码器。优先使用库内 dsvocoder，否则在 vocoder_root 下按名称查找，默认使用 Singers 的同级 Dependencies。支持本机测试的中文音素表、speedup 和 steps 输入。空闲 60 秒后释放模型。
+- 当前为独立 CPU 实现，使用谱面时长和音高，支持连音。暂未实现独立时长、音高、方差预测器、多说话人嵌入、完整多语种音素器、VCV/跨音符拼接规则和全部技巧。单行最长 900 秒，单音节最长 60 秒。传统声库及模型覆盖范围取决于具体素材。
+- 运行 `python -B server/test_singers.py` 测试解析和合成。设置环境变量 SINGER_TEST_CONFIG 为 config.yaml 后还会逐库合成短音并检查采样率、时长和非静音。
+
 ## 与后端的关系
 
 - 后端仓库：[SuperCharm](https://github.com/dashcharm-dev/SuperCharm)

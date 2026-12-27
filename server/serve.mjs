@@ -1,3 +1,4 @@
+import { loadSingers } from './singers.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -9,6 +10,7 @@ const DIST_DIR = path.join(REPO_ROOT, 'dist');
 const port = Number(process.env.FRONTEND_PORT ?? 8694);
 const host = process.env.FRONTEND_HOST ?? '127.0.0.1';
 const config = resolveBackendConfig();
+config.singers = loadSingers(host);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',

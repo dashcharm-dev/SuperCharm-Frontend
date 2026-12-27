@@ -1,9 +1,11 @@
+import { loadSingers } from './singers.mjs';
 import http from 'node:http';
 import { createServer as createViteServer } from 'vite';
 import { handleBridge, resolveBackendConfig } from './bridge.mjs';
 
 const port = Number(process.env.FRONTEND_PORT ?? 8694);
 const config = resolveBackendConfig();
+config.singers = loadSingers();
 const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
 
 const server = http.createServer((req, res) => {

@@ -1,0 +1,5 @@
+# Paths are relative to config.yaml. Use single quotes for Windows paths.
+singers:
+  - './Singers'
+# Optional directory containing <vocoder name>/vocoder.yaml and its model.
+# vocoder_root: ./Dependencies

@@ -275,6 +275,7 @@ export default {
   'toolbar.dictionary': '用户词典',
   'toolbar.fileInfoTitle': '文件信息',
   'toolbar.fileInfo': '文件信息',
+  'toolbar.singer': '人声引擎 / 声库',
   'toolbar.background': '背景图片',
   'background.local': '本地图片',
   'background.choose': '选择本地图片（仅本次）…',

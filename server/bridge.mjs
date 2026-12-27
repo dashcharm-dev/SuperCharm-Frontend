@@ -218,6 +218,17 @@ export async function handleBridge(req, res, config) {
   const registry = createBackendRegistry(resolvedConfig);
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
 
+  // Never expose a local catalog through an unrelated Host or a cross-site POST.
+  const host = req.headers?.host ?? '';
+  const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host);
+  const sameOrigin = !req.headers?.origin || req.headers.origin === 'http://' + host;
+  const localBanks = localHost && sameOrigin ? resolvedConfig.singers ?? [] : [];
+  if (url.pathname === '/api/singers') {
+    if (req.method !== 'GET') sendJson(res, 405, { error: 'GET only' });
+    else sendJson(res, 200, localBanks.map(bank => bank.summary));
+    return true;
+  }
+
   if (url.pathname === '/api/backends') {
     if (req.method !== 'GET') {
       sendJson(res, 405, { error: 'use GET for /api/backends' });
@@ -240,7 +251,9 @@ export async function handleBridge(req, res, config) {
       sendJson(res, 400, { error: 'invalid backend id' });
       return true;
     }
-    const adapter = registry.get(backendId);
+    const local = /^singer-(\d+)$/.exec(backendId);
+    const adapter = local && backendMatch[2] === 'synthesize'
+      ? localBanks[Number(local[1])] : registry.get(backendId);
     if (!adapter) {
       sendJson(res, 404, { error: `unknown backend: ${backendId}` });
       return true;

@@ -1,0 +1,138 @@
+"""Local-only voicebank index. Paths originate from trusted configuration, never HTTP."""
+from pathlib import Path
+import json
+import re
+import sys
+import yaml
+
+
+def read_yaml(file):
+    return (yaml.safe_load(file.read_text('utf-8-sig')) or {}) if file.is_file() else {}
+
+
+def inside(root, name):
+    file = (root / name).resolve()
+    if not file.is_relative_to(root.resolve()):
+        raise ValueError('File outside bank')
+    return file
+
+
+def decoded(file, encoding):
+    data = file.read_bytes()
+    charset = re.search(rb'(?m)^#Charset:\s*([-\w]+)', data[:1024])
+    if charset:
+        encoding = charset[1].decode()
+    if data.startswith(b'\xef\xbb\xbf'):
+        encoding = 'utf-8-sig'
+    return data.decode(encoding, errors='replace').splitlines()
+
+
+def classic(root, cfg, encoding):
+    aliases, maps = {}, {}
+    invalid = 0
+    for file in [root / 'prefix.map', *sorted((root / 'prefix').glob('*.map'))]:
+        if file.exists():
+            for line in decoded(file, encoding):
+                parts = line.split('\t')
+                if len(parts) == 3:
+                    maps.setdefault(parts[0], []).append(parts[1:])
+    for oto in sorted(root.rglob('oto.ini')):
+        folder = oto.parent
+        samples = {p.name.casefold(): p for p in folder.iterdir()
+                   if p.suffix.lower() == '.wav' and p.is_file()}
+        known = {}
+        for line in decoded(oto, encoding):
+            if '=' not in line or line.startswith('#'):
+                continue
+            name, fields = line.split('=', 1)
+            path = samples.get(name.strip().casefold())
+            if not path:
+                invalid += 1
+                continue
+            alias, *values = fields.split(',')
+            try:
+                times = [float(v.strip() or 0) for v in (values + [''] * 5)[:5]]
+            except ValueError:
+                invalid += 1
+                continue
+            aliases.setdefault(alias.strip() or path.stem, (path, times))
+            known.setdefault(path, times)
+        for path in samples.values():
+            if path not in known or cfg.get('use_filename_as_alias'):
+                aliases.setdefault(path.stem, (path, known.get(path, [0] * 5)))
+    if not aliases:
+        raise ValueError('No usable oto.ini entries')
+    return dict(aliases=aliases, maps=maps, invalid=invalid, subbanks=cfg.get('subbanks') or [])
+
+
+def diffusion(root, dependencies):
+    cfg = read_yaml(root / 'dsconfig.yaml')
+    model = inside(root, cfg['acoustic'])
+    phones = inside(root, cfg['phonemes']).read_text('utf-8-sig').splitlines()
+    vocab = {p.strip(): i for i, p in enumerate(phones) if p.strip()}
+    voc = root / 'dsvocoder'
+    if not (voc / 'vocoder.yaml').is_file():
+        voc = inside(dependencies, cfg.get('vocoder') or 'nsf_hifigan')
+    settings = read_yaml(voc / 'vocoder.yaml')
+    if not settings:
+        raise ValueError('Missing vocoder.yaml')
+    vocoder = inside(voc, settings['model'])
+    for path in (model, vocoder):
+        if not path.is_file():
+            raise ValueError('Missing model ' + path.name)
+    return dict(model=model, vocab=vocab, vocoder=vocoder, settings=settings, cfg=cfg)
+
+
+def load(root, dependencies):
+    cfg = read_yaml(root / 'character.yaml')
+    encoding = (cfg.get('text_file_encoding') or 'shift_jis').lower()
+    codec = {'shift_jis': 'cp932', 'gb2312': 'gb18030'}.get(encoding, encoding)
+    meta = {}
+    if (root / 'character.txt').is_file():
+        for line in decoded(root / 'character.txt', codec):
+            pair = re.split('[=:：]', line, 1)
+            if len(pair) == 2:
+                meta[pair[0].strip().lower()] = pair[1].strip()
+    if not cfg.get('singer_type') and (root / 'enuconfig.yaml').exists():
+        raise ValueError('Unsupported ENUNU bank')
+    kind = (cfg.get('singer_type') or ('diffsinger' if (root / 'dsconfig.yaml').exists()
+                                       else 'classic')).lower()
+    summary = dict(name=cfg.get('name') or meta.get('name') or meta.get('名前') or root.name,
+                   folder=root.name, author=cfg.get('author') or meta.get('author', ''),
+                   kind=kind, encoding=encoding)
+    if kind == 'classic':
+        data = classic(root, cfg, codec)
+        summary.update(count=len(data['aliases']), invalid=data['invalid'])
+    elif kind == 'diffsinger':
+        data = diffusion(root, dependencies)
+        summary.update(count=len(data['vocab']), acoustic=data['model'].name,
+                       vocoder=data['vocoder'].name)
+    else:
+        raise ValueError('Unsupported singer type')
+    return summary, data
+
+
+def scan(config):
+    cfg = read_yaml(config)
+    roots = cfg.get('singers') or []
+    seen = set()
+    for entry in ([roots] if isinstance(roots, str) else roots):
+        base = (config.parent / entry).resolve()
+        if not base.is_dir():
+            print('Missing singer directory', base, file=sys.stderr)
+            continue
+        deps = (config.parent / cfg['vocoder_root']).resolve() if cfg.get('vocoder_root') else base.parent / 'Dependencies'
+        for root in sorted({p.parent for pattern in ('character.txt', 'character.yaml')
+                            for p in base.rglob(pattern)}):
+            if root in seen:
+                continue
+            seen.add(root)
+            try:
+                summary, _ = load(root, deps)
+                yield dict(summary=summary, root=str(root), deps=str(deps))
+            except Exception as exc:
+                print(root.name, exc, file=sys.stderr)
+
+
+if __name__ == '__main__':
+    print(json.dumps(list(scan(Path(sys.argv[1])))))

@@ -1,0 +1,8 @@
+# Optional local CPU renderer, tested on Python 3.11
+numpy>=1.26
+scipy>=1.11
+pyworld==0.3.5
+pypinyin>=0.50
+soundfile>=0.12
+onnxruntime>=1.21
+PyYAML>=6.0

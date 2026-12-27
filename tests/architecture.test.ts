@@ -132,7 +132,7 @@ function createResponse(): {
   }, captured };
 }
 
-function createJsonRequest(method: string, url: string, payload: unknown): unknown {
+function createJsonRequest(method: string, url: string, payload: unknown) {
   const req = Readable.from([Buffer.from(JSON.stringify(payload))]);
   return Object.assign(req, { method, url });
 }
@@ -174,6 +174,24 @@ describe('pluggable G2P and synthesis backends', () => {
     expect(plan.backendId).toBe('supercharm');
     expect(plan.requests).toEqual([]);
     expect(plan.stats).toEqual({ lanes: 0, notes: 0 });
+  });
+
+  it('limits singer discovery and rendering to the local editor', async () => {
+    const config = createBridgeConfig([]);
+    const summary = { id: 0, name: 'Demo', kind: 'classic' as const };
+    config.singers = [{ summary, synthesize: createFakeAdapter('demo').synthesize }];
+    const host = '127.0.0.1:8694';
+    for (const origin of ['http://' + host, 'https://other.test']) {
+      const headers = { host, origin };
+      const list = createResponse();
+      await handleBridge({ method: 'GET', url: '/api/singers', headers }, list.res, config);
+      const allowed = origin === 'http://' + host;
+      expect(JSON.parse(list.captured.body)).toEqual(allowed ? [summary] : []);
+      const req = createJsonRequest('POST', '/api/backends/singer-0/synthesize', { notes: [] });
+      const audio = createResponse();
+      await handleBridge(Object.assign(req, { headers }), audio.res, config);
+      expect(audio.captured.statusCode).toBe(allowed ? 200 : 404);
+    }
   });
 
   it('routes generic backend health and synthesis endpoints in the local bridge', async () => {

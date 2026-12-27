@@ -3,6 +3,7 @@ from functools import lru_cache
 import io
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -12,6 +13,7 @@ import soundfile as sf
 from scipy.signal import resample_poly
 from pypinyin import lazy_pinyin
 from voicebanks import load
+from tensor_cache import run_cached
 
 RATE = 16000
 
@@ -74,7 +76,17 @@ def pitch_curve(notes, times):
     return result
 
 
-def classic(bank, notes, pitches, length):
+def apply_curve(f0, times, curve):
+    if curve is None:
+        return f0
+    position = np.clip(times * 200, 0, curve.size - 1)
+    left = position.astype(int)
+    fraction = position - left
+    midi = curve[left] + fraction * (curve[np.minimum(left + 1, curve.size - 1)] - curve[left])
+    return np.where(f0 > 0, hz(midi), 0).astype(f0.dtype)
+
+
+def classic(bank, notes, pitches, length, curve=None):
     import pyworld as world
     output = np.zeros(length)
     for start, end, midi, text in notes:
@@ -99,6 +111,7 @@ def classic(bank, notes, pitches, length):
         idx = np.minimum(np.round(pos / .005).astype(int), len(grid) - 1)
         target = pitch_curve(pitches, origin + t)
         target[target == 0] = hz(midi)
+        target = apply_curve(target, origin + t, curve)
         target[f0[idx] == 0] = 0
         wave = world.synthesize(target, spec[idx], noise[idx], rate)
         wave = resample_poly(wave, RATE, rate)[:round(span * RATE)]
@@ -128,56 +141,296 @@ def runtime():
     return ort, cfg
 
 
-def session(file, cpu=False):
+# Set once a GPU provider fails in this worker; later sessions go straight to CPU.
+GPU_FAILED = False
+
+
+class GpuProviderError(RuntimeError):
+    """The user selected a GPU provider and it failed; never fall back to CPU silently."""
+
+
+def gpu_failure_detail(exc):
+    text = str(exc).strip()
+    if '887A0006' in text or '887A0005' in text:
+        return 'GPU device removed (DXGI 887A0006 / Windows TDR timeout)'
+    return text or type(exc).__name__
+
+
+def _tensor_value(graph, name):
+    for item in graph.initializer:
+        if item.name == name:
+            return item
+    for node in graph.node:
+        if node.op_type == 'Constant' and name in node.output:
+            for attr in node.attribute:
+                if attr.name == 'value':
+                    return attr.t
+    return None
+
+
+def _chunked_cumsum(model):
+    # CUDA EP runs CumSum serially over the axis; chunking long resampled axes keeps it parallel.
+    from onnx import helper, numpy_helper, TensorProto
+    graph = model.graph
+    opset = max((item.version for item in model.opset_import if item.domain in ('', 'ai.onnx')), default=0)
+    if opset < 13:
+        return None
+    producers = {out: node for node in graph.node for out in node.output}
+    targets = []
+    for node in graph.node:
+        if node.op_type != 'CumSum' or len(node.input) < 2:
+            continue
+        axis = _tensor_value(graph, node.input[1])
+        if axis is None:
+            continue
+        axes = numpy_helper.to_array(axis).reshape(-1).tolist()
+        if axes != [1]:
+            continue
+        cursor = node.input[0]
+        resize = None
+        for _ in range(8):
+            parent = producers.get(cursor)
+            if parent is None:
+                break
+            if parent.op_type == 'Resize':
+                resize = parent
+                break
+            cursor = parent.input[0] if parent.input else ''
+        if resize is None:
+            continue
+        chunk = 512
+        if len(resize.input) > 2:
+            scales = _tensor_value(graph, resize.input[2])
+            if scales is not None:
+                values = numpy_helper.to_array(scales).reshape(-1).tolist()
+                factors = [int(round(v)) for v in values if v > 1]
+                if factors and float(factors[-1]) == max(values):
+                    chunk = factors[-1]
+        if chunk < 2:
+            continue
+        targets.append((node, chunk))
+    if not targets:
+        return None
+    nodes = []
+    for index, (node, chunk) in enumerate(targets):
+        base = node.name or ('cumsum_%d' % index)
+        p = base + '_chunk'
+        graph.initializer.extend([
+            numpy_helper.from_array(np.array([0], np.int64), p + '_ax0'),
+            numpy_helper.from_array(np.array([1], np.int64), p + '_ax1'),
+            numpy_helper.from_array(np.array([2], np.int64), p + '_ax2'),
+            numpy_helper.from_array(np.array(chunk, np.int64), p + '_chunk'),
+            numpy_helper.from_array(np.array([-1], np.int64), p + '_last'),
+            numpy_helper.from_array(np.array([2147483647], np.int64), p + '_end'),
+            numpy_helper.from_array(np.array([1], np.int64), p + '_lead'),
+        ])
+        new = [
+            helper.make_node('Shape', [node.input[0]], [p + '_shape']),
+            helper.make_node('Gather', [p + '_shape', p + '_ax1'], [p + '_h'], axis=0),
+            helper.make_node('Gather', [p + '_shape', p + '_ax2'], [p + '_c'], axis=0),
+            helper.make_node('Div', [p + '_h', p + '_chunk'], [p + '_parts']),
+            helper.make_node('Unsqueeze', [p + '_chunk', p + '_ax0'], [p + '_step']),
+            helper.make_node('Concat', [p + '_lead', p + '_parts', p + '_step', p + '_c'], [p + '_pattern'], axis=0),
+            helper.make_node('Reshape', [node.input[0], p + '_pattern'], [p + '_folded']),
+            helper.make_node('CumSum', [p + '_folded', p + '_ax2'], [p + '_local']),
+            helper.make_node('Slice', [p + '_local', p + '_last', p + '_end', p + '_ax2'], [p + '_tail']),
+            helper.make_node('Squeeze', [p + '_tail', p + '_ax2'], [p + '_sums']),
+            helper.make_node('CumSum', [p + '_sums', p + '_ax1'], [p + '_inclusive']),
+            helper.make_node('Sub', [p + '_inclusive', p + '_sums'], [p + '_offsets']),
+            helper.make_node('Unsqueeze', [p + '_offsets', p + '_ax2'], [p + '_lifted']),
+            helper.make_node('Add', [p + '_local', p + '_lifted'], [p + '_staged']),
+            helper.make_node('Reshape', [p + '_staged', p + '_shape'], [node.output[0]]),
+        ]
+        for position, item in enumerate(new):
+            item.name = '%s_node_%d' % (p, position)
+        nodes.extend(new)
+    rebuilt = []
+    replacements = {id(node): True for node, _ in targets}
+    for node in graph.node:
+        if id(node) in replacements:
+            rebuilt.extend(nodes[:15])
+            for item in nodes[:15]:
+                nodes.remove(item)
+        else:
+            rebuilt.append(node)
+    del graph.node[:]
+    graph.node.extend(rebuilt)
+    return model
+
+
+@lru_cache(maxsize=4)
+def cuda_model_bytes(file):
+    try:
+        import onnx
+        model = onnx.load(str(file))
+        if _chunked_cumsum(model) is None:
+            return None
+        return model.SerializeToString()
+    except Exception as exc:
+        print('CUDA graph patch skipped:', file.name, exc, file=sys.stderr, flush=True)
+        return None
+
+
+PROVIDER_ALIASES = {
+    'cpu': 'cpu',
+    'cpuexecutionprovider': 'cpu',
+    'cuda': 'cuda',
+    'cudaexecutionprovider': 'cuda',
+    'directml': 'directml',
+    'dml': 'directml',
+    'dmlexecutionprovider': 'directml',
+}
+
+
+def normalize_provider(value):
+    key = str(value or 'auto').strip().lower().replace(' ', '')
+    if key in ('auto', 'gpu'):
+        return key
+    return PROVIDER_ALIASES.get(key, 'auto')
+
+
+def provider_plan(role='acoustic'):
+    cfg = options()
+    requested = normalize_provider(cfg.get('provider', 'auto'))
+    roles = cfg.get('roles') if isinstance(cfg.get('roles'), dict) else {}
+    choice = normalize_provider(roles.get(role, 'auto'))
+    strict = requested in ('cuda', 'directml')
+    if choice == 'auto':
+        if requested == 'cpu':
+            return 'cpu', False
+        # DirectML's watchdog can silently corrupt long single-kernel models; keep
+        # the small duration and long vocoder passes on CPU unless overridden.
+        if requested == 'directml' and role in ('duration', 'vocoder'):
+            return 'cpu', False
+        return requested, strict
+    if choice == 'gpu':
+        return (requested if requested in ('cuda', 'directml') else 'auto'), strict
+    return choice, choice in ('cuda', 'directml')
+
+
+def role_target(role='acoustic', cpu=False):
+    global GPU_FAILED
+    if cpu:
+        return 'cpu', 0, False
+    ort, cfg = runtime()
+    requested, strict = provider_plan(role)
+    if GPU_FAILED and requested != 'cpu':
+        if strict:
+            raise GpuProviderError(f'{requested} provider is unavailable after an earlier GPU failure')
+        requested = 'cpu'
+    available = ort.get_available_providers()
+    device = max(0, int(cfg.get('device_id', 0) or 0))
+    if requested == 'cpu':
+        return 'cpu', 0, False
+    if requested == 'auto' and role in ('duration', 'vocoder'):
+        if 'CUDAExecutionProvider' not in available and 'DmlExecutionProvider' in available:
+            return 'cpu', 0, False
+    if requested in ('cuda', 'directml'):
+        needed = 'CUDAExecutionProvider' if requested == 'cuda' else 'DmlExecutionProvider'
+        if needed not in available:
+            raise GpuProviderError(f'{requested} is not available in this runtime: {available}')
+        return requested, device, strict
+    for name, needed in (('cuda', 'CUDAExecutionProvider'), ('directml', 'DmlExecutionProvider')):
+        if needed in available:
+            return name, device, strict
+    return 'cpu', 0, strict
+
+
+@lru_cache(maxsize=32)
+def _session(path, target, device, strict):
+    global GPU_FAILED
+    file = Path(path)
     ort, cfg = runtime()
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 4
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    opts.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    cpu_count = os.cpu_count() or 4
+    threads = int(cfg.get('threads', 6) or 6)
+    opts.intra_op_num_threads = max(1, min(threads, cpu_count))
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     providers = ['CPUExecutionProvider']
-    requested = cfg.get('provider', 'auto').lower()
-    for name, provider in [('cuda', 'CUDAExecutionProvider'), ('directml', 'DmlExecutionProvider')]:
-        if not cpu and requested in ('auto', name) and provider in ort.get_available_providers():
-            providers.insert(0, (provider, {'device_id': int(cfg.get('device_id', 0))}))
-            if name == 'directml':
-                opts.enable_mem_pattern = False
-                opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-            break
+    if target == 'cuda':
+        providers.insert(0, ('CUDAExecutionProvider', {'device_id': device}))
+    elif target == 'directml':
+        providers.insert(0, ('DmlExecutionProvider', {'device_id': device}))
+        opts.enable_mem_pattern = False
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    else:
+        # Full optimizations crash this ORT build on some diffusion graphs under CPU EP.
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    source = file
+    if target == 'cuda':
+        patched = cuda_model_bytes(file)
+        if patched is not None:
+            source = patched
     try:
-        result = ort.InferenceSession(str(file), opts, providers=providers)
-    except Exception:
-        if len(providers) == 1:
+        result = ort.InferenceSession(source if isinstance(source, bytes) else str(file), opts, providers=providers)
+    except Exception as exc:
+        if target == 'cpu':
             raise
-        return session(file, True)
+        print('GPU session creation failed:', file.name, repr(exc), file=sys.stderr, flush=True)
+        if strict:
+            raise GpuProviderError(f'{target} session creation failed for {file.name}: {exc}') from exc
+        return _session(path, 'cpu', 0, False)
+    if target != 'cpu' and result.get_providers()[0] == 'CPUExecutionProvider':
+        message = f'{target} did not provide a GPU session for {file.name}, got {result.get_providers()}'
+        print(message, file=sys.stderr, flush=True)
+        if strict:
+            raise GpuProviderError(message)
+        GPU_FAILED = True
+        return _session(path, 'cpu', 0, False)
     print(file.name, result.get_providers()[0], file=sys.stderr, flush=True)
     return result
 
 
-@lru_cache(maxsize=3)
-def auxiliary_models(encoder, predictor):
-    return session(encoder, True), session(predictor, True)
+def session(file, cpu=False, role=None):
+    if cpu:
+        target, device, strict = 'cpu', 0, False
+    else:
+        target, device, strict = role_target(role or 'acoustic')
+    return _session(str(Path(file).resolve()), target, device, strict)
+
+
+def auxiliary_models(encoder, predictor, cpu=False, role='pitch'):
+    return session(encoder, cpu, role), session(predictor, cpu, role)
 
 
 def allocate(words, pair, frame):
+    global GPU_FAILED
     # word_div groups phonemes by syllable. Keep every word boundary on the score.
     counts = [len(seq) for seq, _, _ in words]
     predicted = None
     if pair:
         encoder, predictor, vocab, unit = pair
-        try:
-            enc, dur = auxiliary_models(encoder, predictor)
-            tokens = [vocab[p] for seq, _, _ in words for p in seq]
-            word_dur = [max(1, round(n * frame / unit)) for _, n, _ in words]
-            midi = [round(m) for seq, _, m in words for _ in seq]
-            features = enc.run(None, dict(tokens=np.array([tokens], np.int64),
-                word_div=np.array([counts], np.int64), word_dur=np.array([word_dur], np.int64)))
-            inputs = dict(zip([i.name for i in enc.get_outputs()], features))
-            inputs['ph_midi'] = np.array([midi], np.int64)
-            predicted = dur.run(None, inputs)[0].reshape(-1)
-            if len(predicted) != len(tokens) or not np.isfinite(predicted).all():
-                raise ValueError('invalid predicted durations')
-        except Exception as exc:
-            print('Duration fallback:', exc, file=sys.stderr)
-            predicted = None
+        for attempt in range(2):
+            try:
+                enc, dur = auxiliary_models(encoder, predictor, False, 'duration')
+                tokens = [vocab[p] for seq, _, _ in words for p in seq]
+                word_dur = [max(1, round(n * frame / unit)) for _, n, _ in words]
+                midi = [round(m) for seq, _, m in words for _ in seq]
+                features = run_cached(enc, encoder, None, dict(tokens=np.array([tokens], np.int64),
+                    word_div=np.array([counts], np.int64), word_dur=np.array([word_dur], np.int64)), validate=finite_tensor)
+                inputs = dict(zip([i.name for i in enc.get_outputs()], features))
+                inputs['ph_midi'] = np.array([midi], np.int64)
+                predicted = run_cached(dur, predictor, None, inputs, validate=finite_tensor)[0].reshape(-1)
+                if len(predicted) != len(tokens) or not np.isfinite(predicted).all():
+                    raise ValueError('invalid predicted durations')
+                break
+            except GpuProviderError:
+                raise
+            except Exception as exc:
+                target, _, strict = role_target('duration')
+                if target != 'cpu':
+                    if strict:
+                        detail = gpu_failure_detail(exc)
+                        print('GPU duration inference failed:', detail, file=sys.stderr, flush=True)
+                        raise GpuProviderError(f'{target} duration inference failed: {detail}') from exc
+                    if attempt == 0 and not GPU_FAILED:
+                        print('GPU auxiliary inference failed, retrying on CPU:', exc, file=sys.stderr)
+                        GPU_FAILED = True
+                        continue
+                print('Duration fallback:', exc, file=sys.stderr)
+                predicted = None
+                break
     offset = 0
     durations = []
     for seq, n, _ in words:
@@ -197,35 +450,68 @@ def allocate(words, pair, frame):
     return durations
 
 
-@lru_cache(maxsize=1)
+def finite_tensor(outputs):
+    for value in outputs:
+        array = np.asarray(value)
+        if not np.isfinite(array).all() or np.max(np.abs(array), initial=0) > 1e4:
+            return False
+    return True
+
+
+def valid_waveform(outputs, rate):
+    wave = np.asarray(outputs[0]).reshape(-1)
+    if wave.size == 0 or not np.isfinite(wave).all():
+        return False
+    peak = float(np.max(np.abs(wave)))
+    if peak < 1e-4 or peak > 10:
+        return False
+    spectrum = np.abs(np.fft.rfft(wave)) ** 2
+    total = float(spectrum.sum())
+    if not np.isfinite(total) or total <= 0:
+        return False
+    freqs = np.fft.rfftfreq(wave.size, 1 / rate)
+    high = float(spectrum[freqs > 4000].sum() / total)
+    return not (high > 0.75 and peak < 0.15)
+
+
 def models(acoustic, vocoder, cpu=False):
-    return session(acoustic, cpu), session(vocoder, cpu)
+    return session(acoustic, cpu, 'acoustic'), session(vocoder, cpu, 'vocoder')
 
 
-def diffuse(bank, notes, pitches, length):
-    acoustic, vocoder = models(bank['model'], bank['vocoder'])
+def diffuse(bank, notes, pitches, length, curve=None, config=None):
+    global GPU_FAILED
+    acoustic, vocoder = models(bank['model'], bank['vocoder'], GPU_FAILED)
     try:
-        return synthesize_groups(bank, notes, pitches, length, acoustic, vocoder)
+        return synthesize_groups(bank, notes, pitches, length, curve, acoustic, vocoder, config)
     except (ValueError, KeyError):
         raise
+    except GpuProviderError:
+        raise
     except Exception as exc:
-        if all(m.get_providers() == ['CPUExecutionProvider'] for m in (acoustic, vocoder)):
+        requested = runtime()[1].get('provider', 'auto').lower()
+        gpu_in_use = any(m.get_providers()[0] != 'CPUExecutionProvider' for m in (acoustic, vocoder))
+        if requested in ('cuda', 'directml') and gpu_in_use:
+            print('GPU inference failed:', exc, file=sys.stderr, flush=True)
+            raise GpuProviderError(f'{requested} inference failed: {exc}') from exc
+        if not gpu_in_use or GPU_FAILED:
             raise
         print('GPU inference failed, retrying on CPU:', exc, file=sys.stderr)
+        GPU_FAILED = True
         cpu = models(bank['model'], bank['vocoder'], True)
-        return synthesize_groups(bank, notes, pitches, length, *cpu)
+        return synthesize_groups(bank, notes, pitches, length, curve, cpu[0], cpu[1], config)
 
 
-def predict(pair, words, durations, frame, midi, variance=False):
+def predict(pair, words, durations, frame, midi, variance=False, role=None):
     encoder, predictor, vocab, unit = pair
+    role = role or ('variance' if variance else 'pitch')
     if not math.isclose(frame, unit):
         raise ValueError('auxiliary model frame rate differs from acoustic model')
-    enc, model = auxiliary_models(encoder, predictor)
+    enc, model = auxiliary_models(encoder, predictor, GPU_FAILED, role)
     tokens = [vocab[p] for seq, _, _ in words for p in seq]
     counts = [len(seq) for seq, _, _ in words]
     lengths = [n for _, n, _ in words]
-    features = enc.run(['encoder_out'], dict(tokens=np.array([tokens], np.int64),
-        word_div=np.array([counts], np.int64), word_dur=np.array([lengths], np.int64)))
+    features = run_cached(enc, encoder, ['encoder_out'], dict(tokens=np.array([tokens], np.int64),
+        word_div=np.array([counts], np.int64), word_dur=np.array([lengths], np.int64)), validate=finite_tensor)
     inputs = dict(encoder_out=features[0], ph_dur=np.array([durations], np.int64),
                   pitch=midi, steps=np.array(12, np.int64), speedup=np.array(10, np.int64))
     if variance:
@@ -242,10 +528,32 @@ def predict(pair, words, durations, frame, midi, variance=False):
         value = inputs[item.name]
         feed[item.name] = value.reshape(1) if not value.ndim and item.shape == [1] else value
     names = ['energy_pred', 'breathiness_pred'] if variance else ['pitch_pred']
-    out = model.run(names, feed)
+    out = run_cached(model, predictor, names, feed, validate=finite_tensor)
     if any(v.shape != midi.shape or not np.isfinite(v).all() for v in out):
         raise ValueError('invalid predictor output')
     return out
+
+
+def predict_retry(pair, words, durations, frame, midi, variance=False, label='auxiliary'):
+    global GPU_FAILED
+    role = label if label in ('pitch', 'variance') else ('variance' if variance else 'pitch')
+    try:
+        return predict(pair, words, durations, frame, midi, variance, role)
+    except GpuProviderError:
+        raise
+    except Exception as exc:
+        target, _, strict = role_target(role)
+        if target == 'cpu':
+            raise
+        if strict:
+            detail = gpu_failure_detail(exc)
+            print(f'GPU {label} inference failed:', detail, file=sys.stderr, flush=True)
+            raise GpuProviderError(f'{target} {label} inference failed: {detail}') from exc
+        if GPU_FAILED:
+            raise
+        print('GPU auxiliary inference failed, retrying on CPU:', exc, file=sys.stderr)
+        GPU_FAILED = True
+        return predict(pair, words, durations, frame, midi, variance, role)
 
 
 def tune_pitch(score, curve, words, strength):
@@ -261,7 +569,7 @@ def tune_pitch(score, curve, words, strength):
     return score + np.float32(strength) * smoothed.astype(np.float32)[None]
 
 
-def expression(bank, words, durations, frame, f0, config):
+def expression(bank, words, durations, frame, f0, config, performed=None):
     energy, breath = np.full_like(f0, -12), np.full_like(f0, -35)
     voiced = f0 > 0
     # Supply adjacent note values for silence tokens, then restore the rest mask.
@@ -270,31 +578,56 @@ def expression(bank, words, durations, frame, f0, config):
     midi = score
     if bank['pitch'] and config.get('use_pitch', True) and config.get('pitch_strength', .65) != 0:
         try:
-            curve, = predict(bank['pitch'], words, durations, frame, score)
+            curve, = predict_retry(bank['pitch'], words, durations, frame, score, label='pitch')
             strength = float(np.clip(config.get('pitch_strength', .65), 0, 1))
             if not np.isfinite(strength):
                 raise ValueError('invalid pitch strength')
             midi = tune_pitch(score, curve, words, strength)
             f0 = np.where(voiced, 440 * np.exp2((midi - 69) / 12), 0).astype(np.float32)
+        except GpuProviderError:
+            raise
         except Exception as exc:
             print('Pitch fallback:', exc, file=sys.stderr)
+    if performed is not None:
+        # Preserve explicit bends and vibrato even with pitch prediction disabled.
+        delta = midi - score
+        f0 = (performed * np.exp2(delta / 12)).astype(np.float32)
+        midi = midi.copy()
+        midi[voiced] = 69 + 12 * np.log2(f0[voiced] / 440)
     if bank['variance'] and config.get('use_variance', True):
         try:
-            energy, breath = predict(bank['variance'], words, durations, frame, midi, True)
+            energy, breath = predict_retry(bank['variance'], words, durations, frame, midi, True, label='variance')
+        except GpuProviderError:
+            raise
         except Exception as exc:
             print('Variance fallback:', exc, file=sys.stderr)
     return f0, energy, breath
 
 
-def synthesize_groups(bank, notes, pitches, length, acoustic, vocoder):
+def synthesize_groups(bank, notes, pitches, length, curve, acoustic, vocoder, config=None):
+    config = config if config is not None else runtime()[1]
     settings, vocab = bank['settings'], bank['vocab']
     rate = int(settings['sample_rate'])
     frame = int(settings['hop_size']) / rate
     output = np.zeros(length)
     # Bound model memory and avoid generating long stretches of silence.
+    try:
+        max_span = float(config.get('group_span_seconds', 8) or 8)
+    except (TypeError, ValueError):
+        max_span = 8
+    try:
+        max_gap = float(config.get('group_gap_seconds', 1.0) or 1.0)
+    except (TypeError, ValueError):
+        max_gap = 1.0
+    if not math.isfinite(max_span):
+        max_span = 8
+    if not math.isfinite(max_gap):
+        max_gap = 1.0
+    max_span = max(1.0, min(60.0, max_span))
+    max_gap = max(0.05, min(30.0, max_gap))
     groups = []
     for note in notes:
-        if not groups or note[0] - groups[-1][-1][1] > .25 or note[1] - groups[-1][0][0] > 15:
+        if not groups or note[0] - groups[-1][-1][1] > max_gap or note[1] - groups[-1][0][0] > max_span:
             groups.append([])
         groups[-1].append(note)
     for group in groups:
@@ -312,20 +645,33 @@ def synthesize_groups(bank, notes, pitches, length, acoustic, vocoder):
             cursor = b
         words.append((['SP'], 8, group[-1][2]))
         tokens = [vocab[p] for seq, _, _ in words for p in seq]
-        durations = allocate(words, bank['duration'] if runtime()[1].get('use_duration', True) else None, frame)
+        durations = allocate(words, bank['duration'] if config.get('use_duration', True) else None, frame)
         times = origin + np.arange(cursor + 8) * frame
         f0 = pitch_curve(pitches, times).astype(np.float32)[None, :]
-        f0, energy, breath = expression(bank, words, durations, frame, f0, runtime()[1])
-        depth = bank['cfg'].get('max_depth') or 1000
+        performed = apply_curve(f0, times, curve) if curve is not None else None
+        f0, energy, breath = expression(bank, words, durations, frame, f0, config, performed)
+        steps = max(1, min(100, int(config.get('steps') or 12)))
+        depth_ratio = config.get('depth', 1.0)
+        try:
+            depth_ratio = float(depth_ratio)
+        except (TypeError, ValueError):
+            depth_ratio = 1.0
+        depth_ratio = min(1.0, max(0.0, depth_ratio)) if math.isfinite(depth_ratio) else 1.0
+        depth = (bank['cfg'].get('max_depth') or 1000) * depth_ratio
         inputs = dict(tokens=np.array([tokens], np.int64), durations=np.array([durations], np.int64),
                       f0=f0, gender=f0 * 0, velocity=np.ones_like(f0), energy=energy,
-                      breathiness=breath, steps=np.array(12, np.int64),
+                      breathiness=breath, steps=np.array(steps, np.int64),
                       speedup=np.array(10, np.int64))
         for item in acoustic.get_inputs():
             if item.name == 'depth':
-                inputs['depth'] = np.array(depth, np.float32 if item.type == 'tensor(float)' else np.int64)
-        mel = acoustic.run(None, {i.name: inputs[i.name] for i in acoustic.get_inputs()})[0]
-        wave = vocoder.run(None, {'mel': mel, 'f0': f0})[0].reshape(-1)
+                if item.type == 'tensor(float)':
+                    inputs['depth'] = np.array(depth, np.float32)
+                else:
+                    inputs['depth'] = np.array(max(0, int(round(depth))), np.int64)
+        mel = run_cached(acoustic, bank['model'], None,
+            {i.name: inputs[i.name] for i in acoustic.get_inputs()}, validate=finite_tensor)[0]
+        wave = run_cached(vocoder, bank['vocoder'], None, {'mel': mel, 'f0': f0},
+            validate=lambda outputs: valid_waveform(outputs, rate))[0].reshape(-1)
         audio = resample_poly(wave, RATE, rate)
         a = round(group[0][0] * RATE)
         b = round(group[-1][1] * RATE)
@@ -360,8 +706,22 @@ def render(root, deps, request):
         raise ValueError('Invalid or excessively long syllable')
     pitches = [timing(n) for n in request.get('pitch_notes') or request['notes']]
     summary, bank = cached_bank(root, deps)
-    engine = classic if summary['kind'] == 'classic' else diffuse
-    wave = engine(bank, notes, pitches, math.ceil(duration * RATE))
+    curve = request.get('midi_curve_200hz')
+    if curve is not None:
+        curve = np.asarray(curve, np.float64)
+        if (curve.shape != (math.ceil(duration * 200) + 1,) or not np.isfinite(curve).all()):
+            raise ValueError('Invalid pitch curve')
+        curve = np.clip(curve, 0, 127)
+    if summary['kind'] == 'classic':
+        wave = classic(bank, notes, pitches, math.ceil(duration * RATE), curve)
+    else:
+        config = dict(options())
+        overrides = request.get('diff_settings')
+        if isinstance(overrides, dict):
+            for key in ('steps', 'depth', 'pitch_strength', 'use_pitch', 'use_variance', 'use_duration'):
+                if key in overrides:
+                    config[key] = overrides[key]
+        wave = diffuse(bank, notes, pitches, math.ceil(duration * RATE), curve, config)
     peak = np.max(np.abs(wave))
     if not np.isfinite(peak) or peak < 1e-7:
         raise ValueError('Empty or invalid audio')
@@ -374,15 +734,22 @@ def worker(root, deps):
     # Requests are serialized by Node. A signed length frames PCM or UTF-8 errors.
     import struct
     for line in sys.stdin.buffer:
+        fatal = False
         try:
             data = render(root, deps, json.loads(line))
             size = len(data)
+        except GpuProviderError as exc:
+            data = (gpu_failure_detail(exc)).encode('utf8')
+            size = -len(data)
+            fatal = True
         except Exception as exc:
             data = (str(exc) or type(exc).__name__).encode('utf8')
             size = -len(data)
         sys.stdout.buffer.write(struct.pack('<i', size))
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
+        if fatal:
+            break
 
 
 if __name__ == '__main__':

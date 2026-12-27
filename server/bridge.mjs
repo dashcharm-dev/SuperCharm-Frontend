@@ -4,17 +4,60 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { synthesizeMidiRequest } from './midi.mjs';
+import { SynthesisCache } from './cache.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const EXE_NAME = process.platform === 'win32' ? 'SuperCharm.exe' : 'SuperCharm';
 const BACKEND_ROUTE = /^\/api\/backends\/([^/]+)\/(health|synthesize)$/;
+const BRIDGE_CACHES = new WeakMap();
+
+function bridgeCache(config) {
+  let cache = BRIDGE_CACHES.get(config);
+  if (!cache) {
+    const directory = config.cacheDir ?? null;
+    cache = {
+      wav: new SynthesisCache({ directory }),
+      midi: new SynthesisCache({ maxEntries: 512, directory }),
+    };
+    BRIDGE_CACHES.set(config, cache);
+  }
+  return cache;
+}
 
 export function resolveBackendConfig(overrides = {}) {
   const host = overrides.host ?? process.env.SUPERCHARM_HOST ?? '127.0.0.1';
   const port = Number(overrides.port ?? process.env.SUPERCHARM_PORT ?? 8693);
   const exe = overrides.exe ?? process.env.SUPERCHARM_EXE ?? defaultExe();
-  return { host, port, exe };
+  const engines = {
+    diffsinger: overrides.diffsingerUrl ?? process.env.DIFFSINGER_URL ?? 'http://127.0.0.1:8692',
+    classic: overrides.classicUrl ?? process.env.CLASSIC_URL ?? 'http://127.0.0.1:8691',
+  };
+  const cacheDir = overrides.cacheDir ?? process.env.SYNTHESIS_CACHE_DIR ?? path.join(REPO_ROOT, '.runtime.local', 'synthesis-cache');
+  return { host, port, exe, engines, cacheDir };
+}
+
+function engineBase(config, service) {
+  const base = config.engines?.[service] ?? 'http://127.0.0.1:' + (service === 'classic' ? 8691 : 8692);
+  return String(base).replace(/\/+$/, '');
+}
+
+async function loadEngineCatalog(config) {
+  if (!config.engines) return [];
+  const engineEntries = Object.entries(config.engines);
+  const groups = await Promise.all(engineEntries.map(async ([service, base]) => {
+    const root = String(base).replace(/\/+$/, '');
+    try {
+      const response = await fetch(root + '/singers', { signal: AbortSignal.timeout(2000) });
+      if (!response.ok) return [];
+      const list = await response.json();
+      return Array.isArray(list) ? list.map(item => ({ ...item, service, base: root, remoteId: item.id })) : [];
+    } catch {
+      return [];
+    }
+  }));
+  let nextId = 0;
+  return groups.flat().map(bank => ({ ...bank, id: nextId++ }));
 }
 
 function defaultExe() {
@@ -179,38 +222,57 @@ async function handleHealth(res, adapter) {
   }
 }
 
-async function handleSynthesize(req, res, adapter) {
+function sendWav(res, wav) {
+  res.writeHead(200, {
+    'Content-Type': 'audio/wav',
+    'Content-Length': wav.length,
+    'Cache-Control': 'no-store',
+  });
+  res.end(wav);
+}
+
+async function handleSynthesize(req, res, adapter, config) {
   const parsed = await readJsonBody(req, res);
   if (!parsed.ok) return;
+  const cache = bridgeCache(config).wav;
+  const cacheKey = SynthesisCache.key('adapter', adapter.descriptor.id, parsed.value);
+  const cached = cache.get(cacheKey);
+  if (cached) {
+    sendWav(res, cached);
+    return;
+  }
   try {
     const { wav } = await adapter.synthesize(parsed.value);
-    res.writeHead(200, {
-      'Content-Type': 'audio/wav',
-      'Content-Length': wav.length,
-      'Cache-Control': 'no-store',
-    });
-    res.end(wav);
+    cache.set(cacheKey, wav);
+    sendWav(res, wav);
   } catch (error) {
     sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
   }
 }
 
-async function handleMidiSynthesize(req, res) {
+async function handleMidiSynthesize(req, res, config) {
   const parsed = await readJsonBody(req, res);
   if (!parsed.ok) return;
-  try {
-    const raw = await synthesizeMidiRequest(parsed.value);
-    res.writeHead(200, {
-      'Content-Type': 'application/octet-stream',
-      'Content-Length': raw.length,
-      'X-Sample-Rate': '16000',
-      'X-Format': 's16le-mono',
-      'Cache-Control': 'no-store',
-    });
-    res.end(raw);
-  } catch (error) {
-    sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+  const cache = bridgeCache(config).midi;
+  const cacheKey = SynthesisCache.key('midi', parsed.value);
+  let raw = cache.get(cacheKey);
+  if (!raw) {
+    try {
+      raw = await synthesizeMidiRequest(parsed.value);
+      cache.set(cacheKey, raw);
+    } catch (error) {
+      sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
   }
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': raw.length,
+    'X-Sample-Rate': '16000',
+    'X-Format': 's16le-mono',
+    'Cache-Control': 'no-store',
+  });
+  res.end(raw);
 }
 
 export async function handleBridge(req, res, config) {
@@ -222,10 +284,112 @@ export async function handleBridge(req, res, config) {
   const host = req.headers?.host ?? '';
   const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host);
   const sameOrigin = !req.headers?.origin || req.headers.origin === 'http://' + host;
-  const localBanks = localHost && sameOrigin ? resolvedConfig.singers ?? [] : [];
+  let localBanks = [];
+  if (localHost && sameOrigin) {
+    if (Array.isArray(resolvedConfig.singers)) {
+      localBanks = resolvedConfig.singers.map((bank, index) => ({
+        ...bank.summary,
+        id: bank.summary.id ?? index,
+        service: 'legacy',
+        base: null,
+        remoteId: null,
+        legacy: bank,
+        portraitPath: bank.portraitPath ?? null,
+      }));
+    } else {
+      localBanks = await loadEngineCatalog(resolvedConfig);
+    }
+  }
   if (url.pathname === '/api/singers') {
     if (req.method !== 'GET') sendJson(res, 405, { error: 'GET only' });
-    else sendJson(res, 200, localBanks.map(bank => bank.summary));
+    else {
+      sendJson(res, 200, localBanks.map((bank) => {
+        const summary = { ...bank };
+        delete summary.service;
+        delete summary.base;
+        delete summary.remoteId;
+        delete summary.legacy;
+        delete summary.portraitPath;
+        return summary;
+      }));
+    }
+    return true;
+  }
+
+  const portraitMatch = /^\/api\/singers\/(\d+)\/portrait$/.exec(url.pathname);
+  if (portraitMatch) {
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { error: 'GET only' });
+      return true;
+    }
+    const bank = localBanks[Number(portraitMatch[1])];
+    if (!bank) {
+      sendJson(res, 404, { error: 'no portrait' });
+      return true;
+    }
+    if (bank.legacy) {
+      if (!bank.portraitPath || !fs.existsSync(bank.portraitPath)) {
+        sendJson(res, 404, { error: 'no portrait' });
+        return true;
+      }
+      const types = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.bmp': 'image/bmp', '.gif': 'image/gif' };
+      const type = types[path.extname(bank.portraitPath).toLowerCase()] ?? 'application/octet-stream';
+      res.writeHead(200, { 'Content-Type': type, 'Cache-Control': 'no-cache' });
+      fs.createReadStream(bank.portraitPath).pipe(res);
+      return true;
+    }
+    try {
+      const upstream = await fetch(`${bank.base}/singers/${bank.remoteId}/portrait`, {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!upstream.ok) {
+        sendJson(res, 404, { error: 'no portrait' });
+        return true;
+      }
+      const body = Buffer.from(await upstream.arrayBuffer());
+      res.writeHead(200, {
+        'Content-Type': upstream.headers.get('content-type') ?? 'application/octet-stream',
+        'Content-Length': body.length,
+        'Cache-Control': 'no-cache',
+      });
+      res.end(body);
+    } catch (error) {
+      sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+    }
+    return true;
+  }
+
+  if (url.pathname === '/api/config/onnx') {
+    if (!localHost || !sameOrigin) {
+      sendJson(res, 403, { error: 'local requests only' });
+      return true;
+    }
+    try {
+      let body;
+      if (req.method === 'POST') {
+        const parsed = await readJsonBody(req, res);
+        if (!parsed.ok) return true;
+        body = JSON.stringify(parsed.value);
+      } else if (req.method !== 'GET') {
+        sendJson(res, 405, { error: 'use GET or POST for /api/config/onnx' });
+        return true;
+      }
+      const upstream = await fetch(engineBase(resolvedConfig, 'diffsinger') + '/config/onnx', {
+        method: req.method,
+        headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+        body,
+        signal: AbortSignal.timeout(20000),
+      });
+      const text = await upstream.text();
+      if (req.method === 'POST' && upstream.ok) BRIDGE_CACHES.get(resolvedConfig)?.wav.clear();
+      res.writeHead(upstream.status, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(text);
+    } catch (error) {
+      sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+    }
     return true;
   }
 
@@ -252,8 +416,72 @@ export async function handleBridge(req, res, config) {
       return true;
     }
     const local = /^singer-(\d+)$/.exec(backendId);
-    const adapter = local && backendMatch[2] === 'synthesize'
-      ? localBanks[Number(local[1])] : registry.get(backendId);
+    if (local) {
+      const bank = localBanks[Number(local[1])];
+      if (!bank) {
+        sendJson(res, 404, { error: `unknown backend: ${backendId}` });
+        return true;
+      }
+      if (backendMatch[2] === 'health') {
+        if (req.method !== 'GET') {
+          sendJson(res, 405, { error: `use GET for /api/backends/${backendId}/health` });
+          return true;
+        }
+        sendJson(res, 200, { status: 'ok', singer: bank.name, kind: bank.kind });
+        return true;
+      }
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { error: `use POST for /api/backends/${backendId}/synthesize` });
+        return true;
+      }
+      const parsed = await readJsonBody(req, res);
+      if (!parsed.ok) return true;
+      const cache = bridgeCache(resolvedConfig).wav;
+      const cacheKey = SynthesisCache.key(
+        'local',
+        bank.service ?? '',
+        bank.base ?? '',
+        bank.remoteId ?? '',
+        bank.folder ?? bank.name ?? '',
+        parsed.value,
+      );
+      const cached = cache.get(cacheKey);
+      if (cached) {
+        sendWav(res, cached);
+        return true;
+      }
+      try {
+        if (bank.legacy) {
+          const { wav } = await bank.legacy.synthesize(parsed.value);
+          cache.set(cacheKey, wav);
+          sendWav(res, wav);
+          return true;
+        }
+        const upstream = await fetch(bank.base + '/synthesize', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...parsed.value, singer: bank.remoteId }),
+          signal: AbortSignal.timeout(330000),
+        });
+        if (!upstream.ok) {
+          let detail = `engine HTTP ${upstream.status}`;
+          try {
+            const payload = await upstream.json();
+            if (payload?.error) detail = payload.error;
+          } catch {
+            // keep status-only message
+          }
+          throw new Error(detail);
+        }
+        const wav = Buffer.from(await upstream.arrayBuffer());
+        cache.set(cacheKey, wav);
+        sendWav(res, wav);
+      } catch (error) {
+        sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+      }
+      return true;
+    }
+    const adapter = registry.get(backendId);
     if (!adapter) {
       sendJson(res, 404, { error: `unknown backend: ${backendId}` });
       return true;
@@ -270,7 +498,7 @@ export async function handleBridge(req, res, config) {
       sendJson(res, 405, { error: `use POST for /api/backends/${backendId}/synthesize` });
       return true;
     }
-    await handleSynthesize(req, res, adapter);
+    await handleSynthesize(req, res, adapter, resolvedConfig);
     return true;
   }
 
@@ -293,7 +521,7 @@ export async function handleBridge(req, res, config) {
       sendJson(res, 405, { error: 'use POST for /api/midi-synthesize' });
       return true;
     }
-    await handleMidiSynthesize(req, res);
+    await handleMidiSynthesize(req, res, resolvedConfig);
     return true;
   }
 
@@ -304,7 +532,7 @@ export async function handleBridge(req, res, config) {
     }
     const supercharm = registry.get('supercharm');
     if (supercharm) {
-      await handleSynthesize(req, res, supercharm);
+      await handleSynthesize(req, res, supercharm, resolvedConfig);
     } else {
       sendJson(res, 503, { error: 'supercharm backend is not registered' });
     }

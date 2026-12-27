@@ -128,7 +128,7 @@ onBeforeUnmount(()=>window.removeEventListener('keydown',key,true));
         </g>
       </svg>
     </div>
-    <input v-model.number="zoom" type="range" min="1" max="5" step=".05" :aria-label="t('diction.zoom')" />
+    <input v-model.number="zoom" type="range" min="1" max="5" step=".05" data-default="1" :aria-label="t('diction.zoom')" />
   </section>
 </template>
 

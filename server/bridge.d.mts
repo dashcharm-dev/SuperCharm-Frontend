@@ -15,6 +15,7 @@ export interface BridgeConfig {
   host: string;
   port: number;
   exe: string;
+  cacheDir?: string;
   singers?: Array<Pick<BridgeBackendAdapter, 'synthesize'> & {
     summary: { id: number; name: string; kind: 'classic' | 'diffsinger' };
   }>;

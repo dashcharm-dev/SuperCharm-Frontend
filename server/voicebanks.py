@@ -131,6 +131,19 @@ def load(root, dependencies):
     summary = dict(name=cfg.get('name') or meta.get('name') or meta.get('名前') or root.name,
                    folder=root.name, author=cfg.get('author') or meta.get('author', ''),
                    kind=kind, encoding=encoding)
+    portrait = None
+    for candidate in (cfg.get('portrait'), meta.get('image')):
+        if not candidate:
+            continue
+        try:
+            file = inside(root, str(candidate))
+        except ValueError:
+            continue
+        if file.is_file():
+            portrait = file.name
+            break
+    summary['portrait'] = portrait
+    summary['portrait_opacity'] = cfg.get('portrait_opacity')
     if kind == 'classic':
         data = classic(root, cfg, codec)
         summary.update(count=len(data['aliases']), invalid=data['invalid'])

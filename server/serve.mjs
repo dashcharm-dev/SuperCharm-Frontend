@@ -1,16 +1,16 @@
-import { loadSingers } from './singers.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleBridge, resolveBackendConfig } from './bridge.mjs';
+import { ensureEngines } from './engines.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = path.join(REPO_ROOT, 'dist');
 const port = Number(process.env.FRONTEND_PORT ?? 8694);
 const host = process.env.FRONTEND_HOST ?? '127.0.0.1';
+const engines = await ensureEngines();
 const config = resolveBackendConfig();
-config.singers = loadSingers(host);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -77,6 +77,14 @@ const server = http.createServer((req, res) => {
       }
     });
 });
+
+function shutdown() {
+  engines.stop();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 500).unref();
+}
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
 
 server.listen(port, host, () => {
   console.log(`SuperCharm-Frontend server: http://${host}:${port}`);

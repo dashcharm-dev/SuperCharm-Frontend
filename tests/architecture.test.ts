@@ -194,6 +194,44 @@ describe('pluggable G2P and synthesis backends', () => {
     }
   });
 
+  it('caches unchanged synthesis requests for every bridge engine', async () => {
+    const fake = createFakeAdapter('cached');
+    let adapterCalls = 0;
+    const synthesizeAdapter = fake.synthesize;
+    fake.synthesize = async (request) => {
+      adapterCalls += 1;
+      return synthesizeAdapter(request);
+    };
+    const config = createBridgeConfig([fake]);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = createResponse();
+      await handleBridge(
+        createJsonRequest('POST', '/api/backends/cached/synthesize', { notes: [60] }),
+        response.res,
+        config,
+      );
+      expect(response.captured.statusCode).toBe(200);
+    }
+    expect(adapterCalls).toBe(1);
+
+    let localCalls = 0;
+    config.singers = [{
+      summary: { id: 0, name: 'Local', kind: 'classic' },
+      synthesize: async () => {
+        localCalls += 1;
+        return { wav: Buffer.from('local-wav') };
+      },
+    }];
+    const headers = { host: '127.0.0.1:8694', origin: 'http://127.0.0.1:8694' };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = createResponse();
+      const request = createJsonRequest('POST', '/api/backends/singer-0/synthesize', { notes: [61] });
+      await handleBridge(Object.assign(request, { headers }), response.res, config);
+      expect(response.captured.statusCode).toBe(200);
+    }
+    expect(localCalls).toBe(1);
+  });
+
   it('routes generic backend health and synthesis endpoints in the local bridge', async () => {
     const fake = createFakeAdapter('fake');
     const supercharm = createFakeAdapter('supercharm');

@@ -1,11 +1,11 @@
-import { loadSingers } from './singers.mjs';
 import http from 'node:http';
 import { createServer as createViteServer } from 'vite';
 import { handleBridge, resolveBackendConfig } from './bridge.mjs';
+import { ensureEngines } from './engines.mjs';
 
 const port = Number(process.env.FRONTEND_PORT ?? 8694);
+const engines = await ensureEngines();
 const config = resolveBackendConfig();
-config.singers = loadSingers();
 const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
 
 const server = http.createServer((req, res) => {
@@ -26,6 +26,14 @@ const server = http.createServer((req, res) => {
       }
     });
 });
+
+function shutdown() {
+  engines.stop();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 500).unref();
+}
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`SuperCharm-Frontend dev server: http://127.0.0.1:${port}`);

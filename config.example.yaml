@@ -7,7 +7,24 @@ singers:
 onnx:
   provider: auto  # auto, directml, cuda, cpu
   device_id: 0
+  threads: 6  # max render threads (clamped to CPU cores)
+  steps: 12
+  depth: 1.0  # 0..1, DiffSinger render depth
   use_duration: true
   use_pitch: true
   pitch_strength: 0.65  # 0 = score pitch, 1 = full corrected contour
   use_variance: true
+  # Per-model execution override: auto, gpu, cpu, cuda, directml.
+  # auto uses the global provider; on DirectML the vocoder and duration models
+  # default to CPU (long DirectML vocoder runs can hit the Windows TDR watchdog).
+  # Use gpu/cuda/directml here to force a model onto a specific runtime.
+  roles:
+    acoustic: auto
+    pitch: auto
+    variance: auto
+    duration: auto
+    vocoder: auto
+  # Longest phrase group rendered in one model pass (seconds) and largest rest
+  # gap merged into one pass. Larger values reduce repeated model overhead.
+  group_span_seconds: 8
+  group_gap_seconds: 1.0

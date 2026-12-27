@@ -1,25 +1,29 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const local = (name) => fileURLToPath(new URL(name, import.meta.url));
 const python = process.env.SINGER_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
 const flags = ['-B', '-X', 'utf8'];
 
-export function loadSingers(host = '127.0.0.1') {
+export function loadSingers(host = '127.0.0.1', { kinds } = {}) {
   const file = local('../config.yaml');
   if (!existsSync(file) || !['127.0.0.1', 'localhost', '::1'].includes(host)) return [];
   const index = spawnSync(python, [...flags, local('voicebanks.py'), file],
     { windowsHide: true, encoding: 'utf8', timeout: 60000 });
   if (index.stderr || index.error) console.warn(index.stderr || index.error);
   if (index.status !== 0) return [];
-  const banks = JSON.parse(index.stdout);
+  const allowed = kinds ? new Set(kinds.map(kind => kind.toLowerCase())) : null;
+  const banks = JSON.parse(index.stdout)
+    .filter(({ summary }) => !allowed || allowed.has(String(summary.kind).toLowerCase()));
   console.log('Local singers:', banks.length);
   // One model at a time, even when the editor requests every row concurrently.
   let queue = Promise.resolve();
   let worker;
   return banks.map(({ summary, root, deps }, id) => ({
     summary: { ...summary, id },
+    portraitPath: summary.portrait ? path.join(root, summary.portrait) : null,
     synthesize(request) {
       const job = queue.then(() => {
         if (worker?.id !== id || worker.child.killed || worker.child.exitCode !== null) {
@@ -30,6 +34,12 @@ export function loadSingers(host = '127.0.0.1') {
       });
       queue = job.catch(() => {});
       return job;
+    },
+    reset() {
+      if (worker?.id === id) {
+        worker.stop();
+        worker = undefined;
+      }
     },
   }));
 }

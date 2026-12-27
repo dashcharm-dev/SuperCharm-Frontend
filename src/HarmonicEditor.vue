@@ -92,7 +92,7 @@ function remove(){
     <label><input type="radio" :checked="settings.厚度方式===perBand" @change="switchMode(perBand)" />{{ t('tool.perBand') }}</label>
     <div v-if="settings.厚度方式===uniform">
       {{ t('tool.thickness') }} {{ t('tool.thin') }}
-      <input v-model.number="settings.全频段厚度" type="range" min="-1" max="1" step=".0001" @change="commit" @dblclick="settings.全频段厚度=0;commit()" />
+      <input v-model.number="settings.全频段厚度" type="range" min="-1" max="1" step=".0001" data-default="0" @change="commit" @dblclick="settings.全频段厚度=0;commit()" />
       {{ t('tool.thick') }} {{ settings.全频段厚度.toFixed(4) }}
     </div>
     <label v-if="!binary"><input v-model="denoise" type="checkbox" @change="active=0" />{{ t('tool.shapeNoise') }}</label>

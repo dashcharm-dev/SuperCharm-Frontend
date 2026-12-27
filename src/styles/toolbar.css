@@ -1,0 +1,358 @@
+.legacy-panel-iframe {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  z-index: 15000;
+  background: transparent;
+}
+
+.tool-item.disabled {
+  opacity: 0.3;
+  pointer-events: none;
+}
+
+.local-background {
+  position: fixed;
+  inset: 0;
+  z-index: -3;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+.background-dim {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -2;
+  pointer-events: none;
+}
+
+.toolbar-wrap {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  text-align: right;
+  z-index: 10000;
+  pointer-events: none;
+}
+
+.toolbar {
+  display: inline-block;
+  min-height: 75px;
+  box-sizing: border-box;
+  white-space: nowrap;
+  border-width: 2px;
+  border-style: outset;
+  border-radius: 10px;
+  backdrop-filter: blur(10px);
+  padding: 5px;
+  pointer-events: auto;
+  text-align: left;
+}
+
+.hidden-file {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(1px, 1px, 1px, 1px);
+}
+
+.tool-item {
+  display: inline-block;
+  vertical-align: top;
+  cursor: pointer;
+  text-align: center;
+  user-select: none;
+  line-height: 1.25;
+}
+
+.toolbar > .tool-item {
+  margin-right: 6px;
+}
+
+.tool-item img {
+  width: 32px;
+  height: 32px;
+}
+
+.play-item {
+  position: relative;
+  width: 61px;
+  text-align: left;
+}
+
+.play-button {
+  display: inline-block;
+  width: 32px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.expand-box {
+  position: absolute;
+  left: 38px;
+  top: -8px;
+  text-align: center;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.expand-label {
+  font-size: smaller;
+}
+
+.download-wrap {
+  position: relative;
+}
+
+.download-menu {
+  position: absolute;
+  top: 52px;
+  left: -40px;
+  display: inline-block;
+  text-align: left;
+  background-color: rgba(255, 255, 255, 0.75);
+  border-style: outset;
+  border-width: 1px;
+  padding: 5px;
+  z-index: 1000000;
+  white-space: nowrap;
+}
+
+.download-row {
+  display: block;
+  cursor: pointer;
+  border-top-style: outset;
+  border-top-width: 1px;
+  border-bottom-style: outset;
+  border-bottom-width: 1px;
+  padding: 1px 4px;
+}
+
+.download-row:hover {
+  background-color: aquamarine;
+}
+
+.download-row img {
+  width: 21px;
+  height: 21px;
+  vertical-align: middle;
+}
+
+.retro-select {
+  font-size: 13.3333px;
+}
+
+.mode-select {
+  width: 170px;
+  margin-top: 2px;
+  font-size: 16px;
+}
+
+.convert-group {
+  display: inline-block;
+  vertical-align: top;
+  width: 68px;
+  position: relative;
+  margin-right: 6px;
+  text-align: center;
+}
+
+.convert-button {
+  display: inline-block;
+  cursor: pointer;
+  text-align: center;
+}
+
+.convert-button img {
+  position: relative;
+  left: -5px;
+  width: 32px;
+  height: 32px;
+}
+
+.auto-convert {
+  position: absolute;
+  left: 52px;
+  top: -10px;
+  text-align: center;
+}
+
+.auto-convert input {
+  margin-top: 4px;
+}
+
+.small-note {
+  font-size: smaller;
+  color: brown;
+}
+
+.background-select,
+.language-select {
+  vertical-align: top;
+  text-align: center;
+}
+
+.singer-select { width: 122px; }
+.timbre-list-group {
+  margin-top: 6px;
+  padding: 2px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  opacity: .7;
+  border-bottom: 1px solid rgba(128, 128, 128, .35);
+}
+.timbre-list-group:first-child { margin-top: 0; }
+.singer-detail { padding: 8px 12px; }
+.singer-detail-name { margin: 0 0 8px; font-size: 18px; }
+.singer-detail-table { border-collapse: collapse; font-size: 13px; }
+.singer-detail-table th {
+  text-align: left;
+  padding: 3px 12px 3px 0;
+  opacity: .7;
+  font-weight: normal;
+  white-space: nowrap;
+  vertical-align: top;
+}
+.singer-detail-table td { padding: 3px 0; word-break: break-all; }
+.singer-detail-hint { margin-top: 10px; font-size: 12px; opacity: .75; }
+.diff-settings {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(128, 128, 128, .35);
+}
+.diff-settings-title { margin: 0 0 6px; font-size: 14px; }
+.diff-settings .form-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }
+.diff-settings .form-label { min-width: 110px; }
+.diff-value { min-width: 36px; font-variant-numeric: tabular-nums; }
+.diff-runner { font-size: 13px; opacity: .85; }
+.bg-select {
+  width: 84px;
+  margin-top: 2px;
+}
+
+.lang-select {
+  width: 96px;
+  margin-top: 2px;
+}
+
+.top-spacer {
+  display: inline-block;
+  height: 65px;
+}
+
+.song-title-wrap {
+  text-align: center;
+}
+
+.song-title-input {
+  font-weight: bold;
+  font-size: x-large;
+  text-align: center;
+  width: 100%;
+  border: 0;
+  background-color: rgb(0 0 0 / 0);
+}
+
+.section-label {
+  font-weight: bold;
+  font-size: large;
+}
+
+.rows-list {
+  font-size: 18px;
+}
+
+.rows-list.centered {
+  text-align: center;
+}
+
+.rows-after {
+  margin-top: 16px;
+}
+
+.row-line {
+  line-height: normal;
+}
+
+.row-lyric {
+  position: relative;
+  display: inline-block;
+  cursor: pointer;
+  color: inherit;
+}
+
+.row-lyric.row-playing {
+  background-color: rgba(255, 117, 226, 0.4);
+}
+
+.row-play-arrow {
+  position: absolute;
+  top: -34px;
+  width: 30px;
+  height: 34px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.row-play-underline {
+  position: absolute;
+  top: 100%;
+  margin-top: 1px;
+  width: 18px;
+  height: 6px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.row-waiting {
+  display: inline-block;
+  margin-left: 4px;
+  vertical-align: middle;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.row-waiting img {
+  width: 16px;
+  height: 16px;
+}
+
+.row-speaker {
+  width: 16px;
+  height: 16px;
+  margin-left: 4px;
+  vertical-align: middle;
+  cursor: pointer;
+}
+
+.legacy-shell .toolbar {
+  font-size: 15px;
+}
+
+.legacy-shell.locale-zh-TW .toolbar {
+  font-size: 15px;
+}
+
+.legacy-shell.locale-en-US .toolbar {
+  font-size: 11px;
+}
+
+.legacy-shell.locale-ja-JP .toolbar {
+  font-size: 10px;
+}
+
+.legacy-shell.locale-ko-KR .toolbar {
+  font-size: 11px;
+}

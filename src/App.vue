@@ -12,7 +12,6 @@ import { buildUfdata } from './core/ufdata';
 import { isBand, isDraftBand } from './core/timbreGrab';
 import TimbreGrab from './TimbreGrab.vue';
 import { createThicknessData, readThickness } from './core/thickness';
-import HarmonicEditor from './HarmonicEditor.vue';
 import { clearTemporary, readTemporary, saveTemporary } from './core/tempProject';
 import ToneCurves from './ToneCurves.vue';
 import CurvePlot from './CurvePlot.vue';
@@ -65,6 +64,7 @@ interface AutoComposeEyeModel {
   [key: string]: unknown;
 }
 
+const HarmonicEditor = defineAsyncComponent(() => import('./HarmonicEditor.vue'));
 const ComposeSteps = defineAsyncComponent(() => import('./ComposeSteps.vue'));
 
 const composeMenu = [
@@ -541,6 +541,7 @@ function applyLyricWithG2P(row: Record<string, unknown>, text: string, lang: str
 
 const rows = ref<RowView[]>([]);
 const activeRowIndex = ref(0);
+const mobileToolsOpen = ref(false);
 const autoExpand = ref(true);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
@@ -2596,6 +2597,17 @@ function deleteRow() {
   rawRows.splice(deleteRawIndex, 1);
   refreshProjectViews(-1);
   pushProjectHistory();
+  saveTempProject();
+}
+
+async function addSentence() {
+  finishPendingLyrics();
+  // A blank project already contains its first editable row.
+  if (!activeRow.value || activeRow.value.notes.length || activeRowLyric.value.trim()) insertRow();
+  await nextTick();
+  if (lyricInput.value === document.activeElement) onLyricFocus();
+  else focusLyric();
+  lyricInput.value?.scrollIntoView({ block: 'center', inline: 'nearest' });
 }
 
 function insertRow() {
@@ -2669,6 +2681,7 @@ function insertRow() {
   rawRows.splice(insertAt, 0, newRow);
   refreshProjectViews(insertAt);
   pushProjectHistory();
+  saveTempProject();
 }
 
 function languageAtCursor(): string {
@@ -4010,6 +4023,7 @@ function deleteTimbre() {
 }
 
 function openPanel(title: string, body = '') {
+  if (/SUPERCHARM_(TIMIDITY|SF2)/.test(body)) body = t('tool.midiUnavailable');
   panel.value = { title, body };
 }
 
@@ -4146,6 +4160,7 @@ function undoProject(): void {
   if (previous && typeof previous === 'object' && !Array.isArray(previous)) {
     stopPlayback();
     applyProjectDocument(previous as Record<string, unknown>, { resetHistory: false });
+    saveTempProject();
   }
 }
 
@@ -4156,10 +4171,12 @@ function redoProject(): void {
   if (next && typeof next === 'object' && !Array.isArray(next)) {
     stopPlayback();
     applyProjectDocument(next as Record<string, unknown>, { resetHistory: false });
+    saveTempProject();
   }
 }
 
 function tempSaveProject(): void {
+  finishPendingLyrics();
   ensureProjectDocument();
   saveTempProject();
 }
@@ -4324,6 +4341,7 @@ function commitLyricInput() {
   refreshProjectPlan();
   clearExport();
   pushProjectHistory();
+  saveTempProject();
 }
 
 function insertLyric(text: string) {
@@ -5035,7 +5053,46 @@ async function checkBackend() {
   backendDetail.value = result.detail;
 }
 
+let enlargedSlider: HTMLInputElement | null = null;
+let sliderStep = 1;
+
+function resetSlider() {
+  enlargedSlider?.style.removeProperty('width');
+  enlargedSlider = null;
+  sliderStep = 1;
+}
+
+let lastTap: PointerEvent | undefined;
+let lastTouchGrow = -Infinity;
+
+function onSliderTap(event: PointerEvent) {
+  if (event.pointerType !== 'touch') return;
+  if (lastTap && lastTap.target === event.target && event.timeStamp - lastTap.timeStamp < 350 &&
+      Math.hypot(event.clientX - lastTap.clientX, event.clientY - lastTap.clientY) < 20) {
+    lastTouchGrow = event.timeStamp;
+    lastTap = undefined;
+    enlargeSlider(event);
+  } else {
+    lastTap = event;
+  }
+}
+
+function enlargeSlider(event: MouseEvent) {
+  if (event.type === 'dblclick' && event.timeStamp - lastTouchGrow < 500) return;
+  const slider = event.target;
+  if (!(slider instanceof HTMLInputElement) || !slider.matches('.retro-range:enabled')) return;
+  if (slider !== enlargedSlider) resetSlider();
+  enlargedSlider = slider;
+  sliderStep = Math.min(6, sliderStep + 1);
+  slider.style.width = 96 * sliderStep + 'px';
+}
+
+watch(activeRowIndex, resetSlider);
+
 onMounted(() => {
+  document.addEventListener('click', event => {
+    if (event.target !== enlargedSlider) resetSlider();
+  }, true);
   const legacyWindow = window as unknown as Record<string, unknown>;
   legacyWindow.closeHelpPanel = closeHelpPanel;
   legacyWindow.closeGithubPanel = closeGithubPanel;
@@ -5075,6 +5132,7 @@ onMounted(() => {
       ) {
         eyeDropdownOpen.value = false;
       }
+      if (!(target instanceof Element && target.closest('.download-wrap'))) showDownloadMenu.value = false;
       const insideLyrics = Boolean(target && lyricsBlockRef.value?.contains(target));
       if (insideLyrics) {
         lyricPointerInside = true;
@@ -5104,7 +5162,11 @@ onMounted(() => {
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
     <div class="toolbar-wrap">
-      <div id="_52" class="toolbar">
+      <div id="_52" class="toolbar" :class="{ compact: !mobileToolsOpen }">
+        <button class="mobile-tools" type="button" :aria-expanded="mobileToolsOpen"
+          @click="mobileToolsOpen = !mobileToolsOpen">
+          {{ t('tool.moreTools') }} {{ mobileToolsOpen ? '▴' : '▾' }}
+        </button>
         <input id="_53" class="hidden-file" type="file" accept=".dsc,.json" @change="onPickFile" />
         <label for="_53" class="tool-item" :title="t('toolbar.uploadTitle')">
           <img src="/_291.png" alt="" /><br />
@@ -5113,8 +5175,8 @@ onMounted(() => {
 
         <span
           class="tool-item download-wrap"
-          @mouseenter="showDownloadMenu = true"
-          @mouseleave="showDownloadMenu = false"
+          @pointerenter="$event.pointerType === 'mouse' && (showDownloadMenu = true)"
+          @pointerleave="$event.pointerType === 'mouse' && (showDownloadMenu = false)"
         >
           <span :title="t('toolbar.downloadTitle')" @click="showDownloadMenu = !showDownloadMenu">
             <img src="/_292.png" alt="" /><br />
@@ -5401,6 +5463,10 @@ onMounted(() => {
     </div>
     <br />
 
+    <button type="button" class="add-sentence" :disabled="busy || converting"
+      @mousedown.prevent @click="addSentence">
+＋ {{ t('tool.addSentence') }}
+</button>
     <div v-show="showLyricsBlock" ref="lyricsBlockRef" class="lyrics-block">
       <div class="section-label lyric-label" @click="focusLyric">{{ t('editor.lyricLabel') }}</div>
       <input
@@ -5835,7 +5901,7 @@ onMounted(() => {
           </template>
         </div>
 
-        <div v-if="activeRow" class="row-params">
+        <div v-if="activeRow" class="row-params" @pointerup="onSliderTap" @dblclick="enlargeSlider">
           <span class="row-params-col convert-col">
             <span
               v-if="activeRowConverted"
@@ -6801,7 +6867,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <div v-else-if="toolPanel === 'importAudio'" class="tool-editor-content">
+      <div v-else-if="toolPanel === 'importAudio'" class="tool-editor-content" @pointerup="onSliderTap" @dblclick="enlargeSlider">
         <div class="form-row">
           <label class="file-label">
             {{ t('tool.importAudio') }}
@@ -6814,7 +6880,7 @@ onMounted(() => {
         <div class="form-row">
           <span class="form-label">{{ t('tool.dryWet') }}</span>
           <input
-            type="range"
+            class="retro-range" type="range"
             min="0"
             max="1"
             step="0.01"
@@ -6824,7 +6890,7 @@ onMounted(() => {
           <span>{{ Number(audioPanel['被人声滤波干湿比'] ?? 0).toFixed(2) }}</span>
           <span class="form-label">{{ t('tool.volume') }}</span>
           <input
-            type="range"
+            class="retro-range" type="range"
             min="0"
             max="1"
             step="0.01"
@@ -6836,7 +6902,7 @@ onMounted(() => {
         <div class="form-row">
           <span class="form-label">{{ t('tool.shift') }}</span>
           <input
-            type="range"
+            class="retro-range" type="range"
             min="-80000"
             max="80000"
             step="1"
@@ -8724,5 +8790,63 @@ onMounted(() => {
     white-space: normal;
     max-width: calc(100vw - 8px);
   }
+}
+
+.mobile-tools { display: none; }
+.add-sentence {
+  float: right;
+  cursor: pointer;
+  font: inherit;
+  min-height: 32px;
+  margin-bottom: 4px;
+}
+
+.lyric-input, .rows-after { clear: both; display: block; }
+.retro-range { touch-action: manipulation; }
+.row-params-col { max-width: 100%; }
+.volume-line, .param-line { max-width: 100%; flex-wrap: wrap; }
+.volume-line { justify-content: center; }
+.welcome-center { max-width: calc(100vw - 16px); }
+.welcome-card {
+  max-width: 100%;
+  box-sizing: border-box;
+  max-height: 90dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .mobile-tools {
+    display: block;
+    order: 1;
+    margin-left: auto;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+    border: 0;
+    min-height: 44px;
+  }
+  .toolbar.compact .play-item ~ .tool-item { display: none; }
+  .toolbar-wrap { position: relative; text-align: left; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px 0; max-width: 100%; }
+  .toolbar > .tool-item { min-width: 40px; }
+  .top-spacer, .top-spacer + br { display: none; }
+  .song-title-wrap { margin-top: 12px; }
+  .add-sentence { min-height: 44px; padding: 0 12px; }
+  .lyric-label { line-height: 44px; }
+  .lyric-input { min-height: 40px; background: rgb(255 255 255 / 40%); }
+  .row-line { line-height: 2; overflow-wrap: anywhere; }
+  .technique-toolbar, .score-head { overflow-x: auto; }
+  .row-actions { flex-wrap: wrap; justify-content: center; }
+  .row-params { justify-content: center; }
+  .row-params-col { flex-wrap: wrap; }
+  .volume-line { display: grid; grid-template-columns: auto minmax(0, 1fr); white-space: normal; }
+  .retro-range { max-width: 100%; height: 32px; }
+  .volumes-col { align-items: stretch; }
+  .welcome-center { width: calc(100vw - 16px); }
+  .welcome-card { padding: 16px; }
+  .welcome-title { font-size: 22px; }
+  .welcome-message { font-size: 18px; }
+  .welcome-progress, .welcome-progress-bg { width: 100%; }
 }
 </style>

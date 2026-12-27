@@ -761,29 +761,31 @@ const rowsAfter = computed(() =>
   activeRowIndex.value === -1 ? [] : rows.value.slice(activeRowIndex.value + 1),
 );
 
-const staffWidth = computed(() => {
-  const row = activeRow.value;
-  if (!row) return 1000;
-  return Math.max(400, Math.round((row.totalBeats + 2) * PX_PER_BEAT));
+// Preview only the edited row. Keep the original notes for the final merge
+// so intermediate IME edits never discard pitch, timing or techniques.
+const lyricPreview = ref<RowView | null>(null);
+watch([editingLyric, activeRowLyric, language, activeRowIndex], ([editing, text, lang], _, cleanup) => {
+  if (!editing || lyricPreview.value?.index !== activeRowIndex.value) lyricPreview.value = null;
+  if (!editing) return;
+  const timer = window.setTimeout(() => {
+    const row = activeRow.value;
+    if (!row || !getActiveG2PEngine().isReady()) return;
+    const draft = { ...currentRawRow() };
+    applyLyricWithG2P(draft, text, lang);
+    const preview = buildRowViews({ 声乐曲: [draft] }).rows[0];
+    if (preview) {
+      preview.index = row.index;
+      preview.notes.forEach((note, i) => { note.id = 'r' + row.index + '_n' + i; });
+    }
+    lyricPreview.value = preview ?? null;
+  }, 150);
+  cleanup(() => window.clearTimeout(timer));
 });
 
-const progressBarStyle = computed(() => {
-  const margin = 3;
-  const barWidth = 400;
-  const length = Math.trunc(((barWidth - margin) * welcomeProgress.value) / 100);
-  if (length < 20) {
-    const half = length / 2;
-    return {
-      left: { width: `${half}px` },
-      mid: { left: `${margin + half}px`, width: '1px' },
-      right: { left: `${margin + half + 1}px`, width: `${half}px` },
-    };
-  }
-  return {
-    left: { width: '10px' },
-    mid: { left: `${margin + 10}px`, width: `${length - 20}px` },
-    right: { left: `${margin + length - 10}px`, width: '10px' },
-  };
+const staffWidth = computed(() => {
+  const row = lyricPreview.value ?? activeRow.value;
+  if (!row) return 1000;
+  return Math.max(400, Math.round((row.totalBeats + 2) * PX_PER_BEAT));
 });
 
 const rulerTicks = computed<RulerTick[]>(() => {
@@ -828,7 +830,7 @@ function displayTextWidth(text: string): number {
 }
 
 const staffNotes = computed<StaffNote[]>(() => {
-  const row = activeRow.value;
+  const row = lyricPreview.value ?? activeRow.value;
   if (!row) return [];
   const scrollRow = pitchScrollRow.value;
   return row.notes.map((note, i) => {
@@ -1655,6 +1657,7 @@ function syncStretchToRaw(
 
 function startNoteDrag(event: PointerEvent, staffNote: StaffNote, mode: 'move' | 'resize') {
   if (event.button !== 0) return;
+  finishPendingLyrics();
   const row = activeRow.value;
   if (!row) return;
   const note = row.notes.find((item) => item.id === staffNote.key);
@@ -4100,6 +4103,7 @@ function applyProjectDocument(
 
 function saveTempProject(): void {
   if (!projectDocument) return;
+  projectDocument['歌曲名称'] = songTitle.value;
   try {
     void saveTemporary(JSON.stringify(projectDocument)).then(
       () => { tempFailed.value = false; },
@@ -4244,6 +4248,9 @@ function cancelLyricCommit() {
 
 function commitLyricsAndHide() {
   cancelLyricCommit();
+  lyricPreview.value = null;
+  // Vue defers v-model updates during composition. Read the visible text on commit.
+  if (editingLyric.value && lyricInput.value) activeRowLyric.value = lyricInput.value.value;
   editingLyric.value = false;
   const origin = lyricEditOrigin;
   lyricEditOrigin = null;
@@ -5091,6 +5098,10 @@ watch(activeRowIndex, resetSlider);
 
 onMounted(() => {
   document.addEventListener('click', event => {
+    // Commit before toolbar handlers can rebuild the view from stale project data.
+    if (event.target instanceof Node && !lyricsBlockRef.value?.contains(event.target)) {
+      finishPendingLyrics();
+    }
     if (event.target !== enlargedSlider) resetSlider();
   }, true);
   const legacyWindow = window as unknown as Record<string, unknown>;
@@ -5115,6 +5126,7 @@ onMounted(() => {
     else if (eyeDropdownOpen.value) eyeDropdownOpen.value = false;
     else if (activeRow.value) collapseRow();
   });
+  window.addEventListener('pagehide', finishPendingLyrics);
   window.addEventListener('keyup', syncModifierKeys);
   window.addEventListener('pointermove', syncModifierKeys);
   window.addEventListener('blur', () => {
@@ -5140,7 +5152,6 @@ onMounted(() => {
         return;
       }
       lyricPointerInside = false;
-      if (editingLyric.value || lyricCommitTimer !== null) scheduleLyricCommit();
     },
     true,
   );
@@ -6322,9 +6333,13 @@ onMounted(() => {
           </div>
           <div v-if="!welcomeError" class="welcome-progress">
             <div class="welcome-progress-bg"></div>
-            <img class="welcome-progress-left" src="/_269.png" :style="progressBarStyle.left" alt="" />
-            <img class="welcome-progress-mid" src="/_268.png" :style="progressBarStyle.mid" alt="" />
-            <img class="welcome-progress-right" src="/_270.png" :style="progressBarStyle.right" alt="" />
+            <div class="welcome-progress-track">
+              <div class="welcome-progress-fill" :style="{ width: welcomeProgress + '%' }">
+                <img src="/_269.png" alt="" />
+                <img src="/_268.png" alt="" />
+                <img src="/_270.png" alt="" />
+              </div>
+            </div>
           </div>
           <div class="welcome-message">
             {{ welcomeError ? welcomeErrorMessage : t('welcome.loading') }}
@@ -8653,28 +8668,25 @@ onMounted(() => {
   box-sizing: border-box;
 }
 
-.welcome-progress-left {
+.welcome-progress-track {
   position: absolute;
-  left: 3px;
-  top: 4px;
-  height: 27px;
-  width: 10px;
+  inset: 3px;
 }
 
-.welcome-progress-mid {
-  position: absolute;
-  left: 13px;
-  top: 4px;
-  height: 27px;
-  width: 1px;
+.welcome-progress-fill {
+  display: flex;
+  height: 100%;
+  overflow: hidden;
 }
 
-.welcome-progress-right {
-  position: absolute;
-  left: 23px;
-  top: 4px;
-  height: 27px;
+.welcome-progress-fill img {
   width: 10px;
+  min-width: 0;
+  height: 100%;
+}
+
+.welcome-progress-fill img:nth-child(2) {
+  flex: 1 1 0;
 }
 
 .welcome-message {
@@ -8826,6 +8838,8 @@ onMounted(() => {
     border: 0;
     min-height: 44px;
   }
+  .convert-group { display: inline-flex; align-items: center; width: auto; gap: 3px; }
+  .auto-convert { position: static; }
   .toolbar.compact .play-item ~ .tool-item { display: none; }
   .toolbar-wrap { position: relative; text-align: left; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 6px 0; max-width: 100%; }
@@ -8848,5 +8862,6 @@ onMounted(() => {
   .welcome-title { font-size: 22px; }
   .welcome-message { font-size: 18px; }
   .welcome-progress, .welcome-progress-bg { width: 100%; }
+  .welcome-center .welcome-card { width: 100%; }
 }
 </style>

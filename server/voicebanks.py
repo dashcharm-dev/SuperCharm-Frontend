@@ -77,14 +77,14 @@ def classic(root, cfg, encoding):
     return dict(aliases=aliases, maps=maps, invalid=invalid, subbanks=cfg.get('subbanks') or [])
 
 
-def duration_pair(root):
+def predictor_pair(root, kind):
     # Some distributions rename dsdur. Prefer a complete dedicated pair.
-    for folder in [root / 'dsdur', root, *sorted(root.iterdir())]:
+    for folder in [root / ('ds' + kind), root, *sorted(root.iterdir())]:
         try:
             cfg = read_yaml(folder / 'dsconfig.yaml')
-            if not cfg.get('dur') or not cfg.get('linguistic'):
+            if not cfg.get(kind) or not cfg.get('linguistic'):
                 continue
-            encoder, predictor, table = (inside(folder, cfg[k]) for k in ('linguistic', 'dur', 'phonemes'))
+            encoder, predictor, table = (inside(folder, cfg[k]) for k in ('linguistic', kind, 'phonemes'))
             if encoder == predictor or not encoder.is_file() or not predictor.is_file():
                 continue
             vocab = {p.strip(): i for i, p in enumerate(table.read_text('utf-8-sig').splitlines()) if p.strip()}
@@ -109,7 +109,9 @@ def diffusion(root, dependencies):
     for path in (model, vocoder):
         if not path.is_file():
             raise ValueError('Missing model ' + path.name)
-    return dict(duration=duration_pair(root), model=model, vocab=vocab, vocoder=vocoder, settings=settings, cfg=cfg)
+    return dict(duration=predictor_pair(root, 'dur'), pitch=predictor_pair(root, 'pitch'),
+                variance=predictor_pair(root, 'variance'), model=model, vocab=vocab,
+                vocoder=vocoder, settings=settings, cfg=cfg)
 
 
 def load(root, dependencies):
@@ -134,8 +136,9 @@ def load(root, dependencies):
         summary.update(count=len(data['aliases']), invalid=data['invalid'])
     elif kind == 'diffsinger':
         data = diffusion(root, dependencies)
-        summary.update(duration=data['duration'][1].name if data['duration'] else None,
-                       count=len(data['vocab']), acoustic=data['model'].name,
+        summary.update({key: data[key][1].name if data[key] else None
+                        for key in ('duration', 'pitch', 'variance')})
+        summary.update(count=len(data['vocab']), acoustic=data['model'].name,
                        vocoder=data['vocoder'].name)
     else:
         raise ValueError('Unsupported singer type')

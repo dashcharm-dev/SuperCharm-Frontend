@@ -152,8 +152,8 @@ def session(file, cpu=False):
     return result
 
 
-@lru_cache(maxsize=1)
-def duration_models(encoder, predictor):
+@lru_cache(maxsize=3)
+def auxiliary_models(encoder, predictor):
     return session(encoder, True), session(predictor, True)
 
 
@@ -164,7 +164,7 @@ def allocate(words, pair, frame):
     if pair:
         encoder, predictor, vocab, unit = pair
         try:
-            enc, dur = duration_models(encoder, predictor)
+            enc, dur = auxiliary_models(encoder, predictor)
             tokens = [vocab[p] for seq, _, _ in words for p in seq]
             word_dur = [max(1, round(n * frame / unit)) for _, n, _ in words]
             midi = [round(m) for seq, _, m in words for _ in seq]
@@ -216,6 +216,76 @@ def diffuse(bank, notes, pitches, length):
         return synthesize_groups(bank, notes, pitches, length, *cpu)
 
 
+def predict(pair, words, durations, frame, midi, variance=False):
+    encoder, predictor, vocab, unit = pair
+    if not math.isclose(frame, unit):
+        raise ValueError('auxiliary model frame rate differs from acoustic model')
+    enc, model = auxiliary_models(encoder, predictor)
+    tokens = [vocab[p] for seq, _, _ in words for p in seq]
+    counts = [len(seq) for seq, _, _ in words]
+    lengths = [n for _, n, _ in words]
+    features = enc.run(['encoder_out'], dict(tokens=np.array([tokens], np.int64),
+        word_div=np.array([counts], np.int64), word_dur=np.array([lengths], np.int64)))
+    inputs = dict(encoder_out=features[0], ph_dur=np.array([durations], np.int64),
+                  pitch=midi, steps=np.array(12, np.int64), speedup=np.array(10, np.int64))
+    if variance:
+        inputs.update(energy=np.full_like(midi, -12), breathiness=np.full_like(midi, -35),
+                      retake=np.ones((*midi.shape, 2), bool))
+    else:
+        # A tied syllable can contain several different written pitches.
+        cuts = np.flatnonzero(np.diff(midi[0])) + 1
+        starts = np.unique(np.r_[0, cuts, np.cumsum(lengths)[:-1]])
+        inputs.update(note_midi=midi[:, starts], note_dur=np.diff(np.r_[starts, midi.size])[None].astype(np.int64),
+                      expr=np.ones_like(midi), retake=np.ones_like(midi, bool))
+    feed = {}
+    for item in model.get_inputs():
+        value = inputs[item.name]
+        feed[item.name] = value.reshape(1) if not value.ndim and item.shape == [1] else value
+    names = ['energy_pred', 'breathiness_pred'] if variance else ['pitch_pred']
+    out = model.run(names, feed)
+    if any(v.shape != midi.shape or not np.isfinite(v).all() for v in out):
+        raise ValueError('invalid predictor output')
+    return out
+
+
+def tune_pitch(score, curve, words, strength):
+    # Remove drift within each note without flattening slides and vibrato.
+    boundaries = np.cumsum([n for _, n, _ in words])
+    cuts = np.unique(np.r_[0, boundaries, np.flatnonzero(np.diff(score[0])) + 1])
+    residual = curve - score
+    for start, end in zip(cuts, cuts[1:]):
+        section = residual[0, start:end]
+        section -= np.median(section)
+    residual = np.clip(residual, -1.5, 1.5)
+    smoothed = np.convolve(np.pad(residual[0], 1, mode='edge'), [.25, .5, .25], 'valid')
+    return score + np.float32(strength) * smoothed.astype(np.float32)[None]
+
+
+def expression(bank, words, durations, frame, f0, config):
+    energy, breath = np.full_like(f0, -12), np.full_like(f0, -35)
+    voiced = f0 > 0
+    # Supply adjacent note values for silence tokens, then restore the rest mask.
+    score = np.repeat([m for _, _, m in words], [n for _, n, _ in words]).astype(np.float32)[None]
+    score[voiced] = 69 + 12 * np.log2(f0[voiced] / 440)
+    midi = score
+    if bank['pitch'] and config.get('use_pitch', True) and config.get('pitch_strength', .65) != 0:
+        try:
+            curve, = predict(bank['pitch'], words, durations, frame, score)
+            strength = float(np.clip(config.get('pitch_strength', .65), 0, 1))
+            if not np.isfinite(strength):
+                raise ValueError('invalid pitch strength')
+            midi = tune_pitch(score, curve, words, strength)
+            f0 = np.where(voiced, 440 * np.exp2((midi - 69) / 12), 0).astype(np.float32)
+        except Exception as exc:
+            print('Pitch fallback:', exc, file=sys.stderr)
+    if bank['variance'] and config.get('use_variance', True):
+        try:
+            energy, breath = predict(bank['variance'], words, durations, frame, midi, True)
+        except Exception as exc:
+            print('Variance fallback:', exc, file=sys.stderr)
+    return f0, energy, breath
+
+
 def synthesize_groups(bank, notes, pitches, length, acoustic, vocoder):
     settings, vocab = bank['settings'], bank['vocab']
     rate = int(settings['sample_rate'])
@@ -245,10 +315,11 @@ def synthesize_groups(bank, notes, pitches, length, acoustic, vocoder):
         durations = allocate(words, bank['duration'] if runtime()[1].get('use_duration', True) else None, frame)
         times = origin + np.arange(cursor + 8) * frame
         f0 = pitch_curve(pitches, times).astype(np.float32)[None, :]
+        f0, energy, breath = expression(bank, words, durations, frame, f0, runtime()[1])
         depth = bank['cfg'].get('max_depth') or 1000
         inputs = dict(tokens=np.array([tokens], np.int64), durations=np.array([durations], np.int64),
-                      f0=f0, gender=f0 * 0, velocity=np.ones_like(f0), energy=f0 * 0 - 12,
-                      breathiness=f0 * 0 - 35, steps=np.array(12, np.int64),
+                      f0=f0, gender=f0 * 0, velocity=np.ones_like(f0), energy=energy,
+                      breathiness=breath, steps=np.array(12, np.int64),
                       speedup=np.array(10, np.int64))
         for item in acoustic.get_inputs():
             if item.name == 'depth':

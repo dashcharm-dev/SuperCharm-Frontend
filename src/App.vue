@@ -642,6 +642,8 @@ interface LocalSinger {
   encoding: string;
   invalid?: number;
   duration?: string;
+  pitch?: string;
+  variance?: string;
   acoustic?: string;
   vocoder?: string;
 }
@@ -650,7 +652,7 @@ const singerId = ref(-1);
 const selectedSinger = computed(() => localSingers.value.find(s => s.id === singerId.value));
 const singerInfo = computed(() => {
   const s = selectedSinger.value;
-  return s ? [s.folder, s.author, s.encoding, s.acoustic, s.duration, s.vocoder,
+  return s ? [s.folder, s.author, s.encoding, s.acoustic, s.duration, s.pitch, s.variance, s.vocoder,
     s.count + (s.kind === 'classic' ? ' oto' : ' phones'), s.invalid && '⚠ ' + s.invalid].filter(Boolean).join(' · ') : 'SuperCharm';
 });
 

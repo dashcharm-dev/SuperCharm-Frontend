@@ -8,3 +8,6 @@ onnx:
   provider: auto  # auto, directml, cuda, cpu
   device_id: 0
   use_duration: true
+  use_pitch: true
+  pitch_strength: 0.65  # 0 = score pitch, 1 = full corrected contour
+  use_variance: true

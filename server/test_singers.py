@@ -7,7 +7,7 @@ import unittest
 
 import numpy as np
 import soundfile as sf
-from render import allocate, phones, render, select_sample
+from render import allocate, expression, phones, tune_pitch, render, select_sample
 from voicebanks import scan, load
 
 
@@ -47,6 +47,20 @@ class SingerTests(unittest.TestCase):
         summary, data = load(self.bank, self.base)
         self.assertEqual(summary['invalid'], 0)
         self.assertEqual(data['aliases']['de'][1][1], 12)
+
+    def test_pitch_drift_and_rests(self):
+        words = [(['n', 'i'], 8, 60), (['SP'], 2, 64)]
+        score = np.array([[60] * 4 + [64] * 6], np.float32)
+        curve = score + np.array([[4, 4, 4, 4, -8, -9, -7, -8, 0, 0]], np.float32)
+        corrected = tune_pitch(score, curve, words, .65)
+        np.testing.assert_allclose(corrected[0, :4], 60)
+        self.assertLess(np.max(np.abs(corrected - score)), 1)
+        self.assertGreater(np.std(corrected[0, 4:8]), 0)
+        f0 = np.array([[261.] * 8 + [0., 0.]], np.float32)
+        unchanged, energy, breath = expression({'pitch': True, 'variance': True}, words,
+            [3, 5, 2], .01, f0, {'pitch_strength': 0, 'use_variance': False})
+        np.testing.assert_array_equal(unchanged, f0)
+        self.assertTrue((energy == -12).all() and (breath == -35).all())
 
     def test_duration_boundaries(self):
         words = [(['SP'], 8, 60), (['sh', 'ir'], 36, 60), (['g', 'ong'], 36, 60)]

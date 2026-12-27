@@ -1128,6 +1128,8 @@ const techniqueGuidePaths = computed<string[]>(() => {
 const TECHNIQUE_RGB: Record<string, string> = {
   amplitude: '0 128 0',
   frequency: '0 0 255',
+  articulation_amp: '136 59 12',
+  articulation_freq: '149 38 126',
   trill: '50 50 255',
   bubble: '100 0 100',
   echo: '200 150 0',
@@ -1259,7 +1261,8 @@ const techniqueEventPaths = computed<TechniqueCurve[]>(() => {
       const stroke = rgbAlpha(rgb, focused ? 0.5 : 0.0625);
       if (up) out.push({ key: `ev-${index}-up`, d: up, fill: 'none', stroke });
       if (down) out.push({ key: `ev-${index}-down`, d: down, fill: 'none', stroke });
-    } else if (event.type === 'bubble') {
+    } else {
+      // Match the single-peak fallback in techniqueHandles, including both articulation tools.
       const d = samplePath((beat) => techniqueDome(event, beat));
       if (!d) continue;
       out.push({

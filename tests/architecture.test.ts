@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import '../src/core/plugins';
 import {
   getActiveG2PEngine,
@@ -191,6 +191,27 @@ describe('pluggable G2P and synthesis backends', () => {
       const audio = createResponse();
       await handleBridge(Object.assign(req, { headers }), audio.res, config);
       expect(audio.captured.statusCode).toBe(allowed ? 200 : 404);
+    }
+  });
+
+  it('loads local catalogs only on demand and shares concurrent lookups', async () => {
+    const config = { ...createBridgeConfig([createFakeAdapter('native')]),
+      engines: { classic: 'http://localhost:8691', diffsinger: 'http://localhost:8692' } };
+    const fetchCatalog = vi.fn(async () => new Response('[]'));
+    vi.stubGlobal('fetch', fetchCatalog);
+    const run = (url: string, method = 'GET', host = 'localhost') => handleBridge(
+      Object.assign(createJsonRequest(method, url, {}), { headers: { host } }), createResponse().res, config);
+    try {
+      expect(await run('/assets/app.js')).toBe(false);
+      await run('/api/backends/native/synthesize', 'POST');
+      await run('/api/singers', 'GET', 'other.invalid');
+      expect(fetchCatalog).not.toHaveBeenCalled();
+      await Promise.all([run('/api/singers'), run('/api/singers/0/portrait')]);
+      expect(fetchCatalog).toHaveBeenCalledTimes(2);
+      await run('/api/singers');
+      expect(fetchCatalog).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 

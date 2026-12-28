@@ -11,6 +11,7 @@ const MAX_BODY_BYTES = 64 * 1024 * 1024;
 const EXE_NAME = process.platform === 'win32' ? 'SuperCharm.exe' : 'SuperCharm';
 const BACKEND_ROUTE = /^\/api\/backends\/([^/]+)\/(health|synthesize)$/;
 const BRIDGE_CACHES = new WeakMap();
+const CATALOG_REQUESTS = new WeakMap();
 
 function bridgeCache(config) {
   let cache = BRIDGE_CACHES.get(config);
@@ -269,18 +270,19 @@ async function handleMidiSynthesize(req, res, config) {
 }
 
 export async function handleBridge(req, res, config) {
+  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+  if (!url.pathname.startsWith('/api/')) return false;
   const resolvedConfig = config ?? resolveBackendConfig();
   const registry = createBackendRegistry(resolvedConfig);
-  const url = new URL(req.url ?? '/', 'http://127.0.0.1');
 
   // Never expose a local catalog through an unrelated Host or a cross-site POST.
   const host = req.headers?.host ?? '';
   const localHost = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host);
   const sameOrigin = !req.headers?.origin || req.headers.origin === 'http://' + host;
-  let localBanks = [];
-  if (localHost && sameOrigin) {
+  async function localCatalog() {
+    if (!localHost || !sameOrigin) return [];
     if (Array.isArray(resolvedConfig.singers)) {
-      localBanks = resolvedConfig.singers.map((bank, index) => ({
+      return resolvedConfig.singers.map((bank, index) => ({
         ...bank.summary,
         id: bank.summary.id ?? index,
         service: 'legacy',
@@ -289,13 +291,22 @@ export async function handleBridge(req, res, config) {
         legacy: bank,
         portraitPath: bank.portraitPath ?? null,
       }));
-    } else {
-      localBanks = await loadEngineCatalog(resolvedConfig);
+    }
+    // Share overlapping portrait/catalog loads without retaining stale singer IDs.
+    const pending = CATALOG_REQUESTS.get(resolvedConfig);
+    if (pending) return pending;
+    const job = loadEngineCatalog(resolvedConfig);
+    CATALOG_REQUESTS.set(resolvedConfig, job);
+    try {
+      return await job;
+    } finally {
+      CATALOG_REQUESTS.delete(resolvedConfig);
     }
   }
   if (url.pathname === '/api/singers') {
     if (req.method !== 'GET') sendJson(res, 405, { error: 'GET only' });
     else {
+      const localBanks = await localCatalog();
       sendJson(res, 200, localBanks.map((bank) => {
         const summary = { ...bank };
         delete summary.service;
@@ -315,7 +326,7 @@ export async function handleBridge(req, res, config) {
       sendJson(res, 405, { error: 'GET only' });
       return true;
     }
-    const bank = localBanks[Number(portraitMatch[1])];
+    const bank = (await localCatalog())[Number(portraitMatch[1])];
     if (!bank) {
       sendJson(res, 404, { error: 'no portrait' });
       return true;
@@ -410,7 +421,7 @@ export async function handleBridge(req, res, config) {
     }
     const local = /^singer-(\d+)$/.exec(backendId);
     if (local) {
-      const bank = localBanks[Number(local[1])];
+      const bank = (await localCatalog())[Number(local[1])];
       if (!bank) {
         sendJson(res, 404, { error: `unknown backend: ${backendId}` });
         return true;

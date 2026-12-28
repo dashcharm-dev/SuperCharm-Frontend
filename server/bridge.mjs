@@ -13,6 +13,34 @@ const BACKEND_ROUTE = /^\/api\/backends\/([^/]+)\/(health|synthesize)$/;
 const BRIDGE_CACHES = new WeakMap();
 const CATALOG_REQUESTS = new WeakMap();
 
+class QueueFull extends Error {}
+
+// Per bridge, not per tab. Transfer a released slot directly to the oldest
+// waiter so a burst of new arrivals cannot bypass it.
+function renderQueue(limit) {
+  let active = 0;
+  let queuedBytes = 0;
+  const waiting = [];
+  return async (size, start) => {
+    if (active < limit) {
+      active++;
+    } else {
+      if (waiting.length >= 32 || queuedBytes + size > MAX_BODY_BYTES) {
+        throw new QueueFull('Synthesis queue is full. Please retry shortly.');
+      }
+      queuedBytes += size;
+      await new Promise(resolve => waiting.push(resolve));
+      queuedBytes -= size;
+    }
+    try {
+      return await start();
+    } finally {
+      if (waiting.length) waiting.shift()();
+      else active--;
+    }
+  };
+}
+
 function bridgeCache(config) {
   let cache = BRIDGE_CACHES.get(config);
   if (!cache) {
@@ -20,6 +48,8 @@ function bridgeCache(config) {
     cache = {
       wav: new SynthesisCache({ directory }),
       midi: new SynthesisCache({ maxEntries: 512, directory }),
+      runNative: renderQueue(8),
+      runMidi: renderQueue(2),
     };
     BRIDGE_CACHES.set(config, cache);
   }
@@ -108,7 +138,7 @@ async function readJsonBody(req, res) {
     return { ok: false };
   }
   try {
-    return { ok: true, value: JSON.parse(body.toString('utf8')) };
+    return { ok: true, value: JSON.parse(body.toString('utf8')), size: body.length };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     sendJson(res, 400, { error: `request body must be JSON: ${detail}` });
@@ -237,26 +267,28 @@ function sendWav(res, wav) {
 async function handleSynthesize(req, res, adapter, config) {
   const parsed = await readJsonBody(req, res);
   if (!parsed.ok) return;
-  const cache = bridgeCache(config).wav;
+  const { wav: cache, runNative } = bridgeCache(config);
   const cacheKey = SynthesisCache.key('adapter', adapter.descriptor.id, parsed.value);
   try {
-    const wav = await cache.getOrCreate(cacheKey, async () => (await adapter.synthesize(parsed.value)).wav);
+    const render = async () => (await adapter.synthesize(parsed.value)).wav;
+    const wav = await cache.getOrCreate(cacheKey, () => adapter.descriptor.id === 'supercharm'
+      ? runNative(parsed.size, render) : render());
     sendWav(res, wav);
   } catch (error) {
-    sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+    sendJson(res, error instanceof QueueFull ? 503 : 502, { error: error instanceof Error ? error.message : String(error) });
   }
 }
 
 async function handleMidiSynthesize(req, res, config) {
   const parsed = await readJsonBody(req, res);
   if (!parsed.ok) return;
-  const cache = bridgeCache(config).midi;
+  const { midi: cache, runMidi } = bridgeCache(config);
   const cacheKey = SynthesisCache.key('midi', parsed.value);
   let raw;
   try {
-    raw = await cache.getOrCreate(cacheKey, () => synthesizeMidiRequest(parsed.value));
+    raw = await cache.getOrCreate(cacheKey, () => runMidi(parsed.size, () => synthesizeMidiRequest(parsed.value)));
   } catch (error) {
-    sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+    sendJson(res, error instanceof QueueFull ? 503 : 502, { error: error instanceof Error ? error.message : String(error) });
     return;
   }
   res.writeHead(200, {

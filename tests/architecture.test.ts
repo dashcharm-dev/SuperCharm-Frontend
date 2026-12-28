@@ -215,6 +215,38 @@ describe('pluggable G2P and synthesis backends', () => {
     }
   });
 
+  it('bounds native workers across both routes, shares queued jobs and releases failed slots', async () => {
+    const fake = createFakeAdapter('supercharm');
+    const starts: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    fake.synthesize = async request => {
+      const id = (request as { id: number }).id;
+      starts.push(id);
+      await gate;
+      if (id === 0) throw new Error('failed');
+      return { wav: Buffer.from('ok') };
+    };
+    const config = createBridgeConfig([fake]);
+    const post = async (id: number) => {
+      const response = createResponse();
+      const route = id % 2 ? '/api/synthesize' : '/api/backends/supercharm/synthesize';
+      await handleBridge(createJsonRequest('POST', route, { id }), response.res, config);
+      return response.captured.statusCode;
+    };
+    const jobs = Array.from({ length: 41 }, (_, id) => post(id));
+    const duplicate = post(12);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(starts).toHaveLength(8);
+    release();
+    const statuses = await Promise.all(jobs);
+    expect(statuses[0]).toBe(502);
+    expect(statuses[40]).toBe(503);
+    expect(await duplicate).toBe(200);
+    expect(starts).toEqual(Array.from({ length: 40 }, (_, i) => i));
+    expect(await post(40)).toBe(200);
+  });
+
   it('coalesces simultaneous bridge requests and retries after a shared failure', async () => {
     const fake = createFakeAdapter('parallel');
     let calls = 0;

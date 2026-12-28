@@ -3006,6 +3006,10 @@ const markerEditorBindings = computed(() => ({
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
     <Toolbar v-model:follow="followPlayback" v-bind="toolbarBindings" />
+    <div v-if="(busy || converting) && statusText.startsWith(t('status.synthesizing'))"
+      class="synthesis-progress" aria-hidden="true">
+{{ statusText }}
+</div>
 
     <div class="top-spacer"></div><br />
 

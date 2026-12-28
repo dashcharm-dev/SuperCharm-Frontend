@@ -52,17 +52,18 @@ function setup(starts = [16000, 0], singerId: number | null = 1) {
   const currentTime = ref(0);
   const openPanel = vi.fn();
   const synthInfo = ref('');
+  const statusText = ref('');
   const playback = usePlayback({
     plan, rows, exportBlob, openPanel, mode: ref('vocal'), techniqueView: ref('notes'),
     t: (key: string) => key === 'panel.synthesisRow' ? 'Row {row}' : key,
     effectiveRowSingerId: () => singerId, rowUsesLocalSinger: () => singerId !== null,
     instrumentSoloSamples: new Map(), stopPreview: vi.fn(), rowConverting: ref(null),
-    busy: ref(false), converting: ref(false), statusText: ref(''), beatMode: ref(false),
+    busy: ref(false), converting: ref(false), statusText, beatMode: ref(false),
     projectDocument: ref({}), diffSettings: ref({}), exportUrl: ref(null), synthInfo,
     mixedSamplesCache: ref(null), waveformVersion: ref(0), convertedRows: ref({}),
     currentTime, soloRowIndex: ref(null), isPlaying: ref(false),
   });
-  return { playback, request, pending, finish, startsAt, stopped, exportBlob, openPanel, rows, buffers, currentTime, plan, synthInfo };
+  return { playback, request, pending, finish, startsAt, stopped, exportBlob, openPanel, rows, buffers, currentTime, plan, synthInfo, statusText };
 }
 
 it('renders only the selected SuperCharm lane, preserving its timeline position', async () => {
@@ -120,6 +121,18 @@ it('shares an in-flight SuperCharm request between identical lanes without dropp
   x.finish();
   await run;
   expect(decodeWavPcm16(await x.exportBlob.value!.arrayBuffer()).samples[0]).toBeGreaterThan(1500);
+});
+
+it('counts completed tasks and ignores late progress after cancellation', async () => {
+  const x = setup([0, 16000], null);
+  const run = x.playback.convertAll();
+  expect(x.statusText.value).toContain('0/2');
+  x.finish();
+  await vi.waitFor(() => expect(x.statusText.value).toContain('1/2'));
+  x.playback.cancelConvert();
+  x.finish();
+  await run;
+  expect(x.statusText.value).toBe('');
 });
 
 it('bounds native clients and stops submitting queued rows on cancellation', async () => {

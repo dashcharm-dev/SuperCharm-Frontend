@@ -255,6 +255,7 @@ function rowError(index: number, source: string, cause: unknown) {
 async function synthesizeInstruments(
   instrumentRows: InstrumentRowPlan[],
   valid = () => true,
+  onSlotReady?: () => void,
 ): Promise<Array<{ row: InstrumentRowPlan; samples: Float64Array }>> {
   if (instrumentRows.length === 0) return [];
   const rawByRow = instrumentRows.map(() => new Array<Int16Array | null>(5).fill(null));
@@ -293,6 +294,7 @@ async function synthesizeInstruments(
         midiCache.set(key, raw);
       }
       rawByRow[task.rowPos][task.slot.slot_index] = raw;
+      onSlotReady?.();
     }
   };
   await Promise.all(Array.from({ length: Math.min(2, tasks.length) }, () => worker()));
@@ -498,6 +500,20 @@ async function renderPlan(onlyRow?: RowView) {
     return voice;
   };
   const progressive = local && !partial && order.length > 0;
+  const instruments = importOnly || selectedMode === 'beat' ? [] : currentPlan.instruments ?? [];
+  const selectedInstruments = partial ? instruments.filter(item => item.row_index === partial.index) : instruments;
+  const total = selectedInstruments.reduce((n, row) => n + row.slots.length, order.length);
+  let completed = 0;
+  function reportProgress() {
+    if (!partial && total > 1 && valid()) {
+      statusText.value = `${t('status.synthesizing')} ${completed}/${total}`;
+    }
+  }
+  function taskReady() {
+    completed++;
+    reportProgress();
+  }
+  reportProgress();
   if (progressive) preview = { samples: new Int16Array(), rate: 16000 };
   // Bound concurrent backend clients, and leave unsent phrases out of a cancelled run.
   // Local workers render the first phrase here and stream the rest in timeline order.
@@ -509,15 +525,15 @@ async function renderPlan(onlyRow?: RowView) {
       while (cursor < count && valid()) {
         const pos = cursor++;
         voices[pos] = await renderVoice(order[pos].index);
+        taskReady();
       }
     }
     await Promise.all(Array.from({ length: Math.min(6, count) }, worker));
     return voices;
   }
-  const instruments = importOnly || selectedMode === 'beat' ? [] : currentPlan.instruments ?? [];
   const [voices, instrumentLanes, imported, beat] = await Promise.all([
     renderInitialVoices(),
-    synthesizeInstruments(partial ? instruments.filter(item => item.row_index === partial.index) : instruments, valid),
+    synthesizeInstruments(selectedInstruments, valid, taskReady),
     withImport && !partial ? decodeGlobalAudio(asDict(projectDocument.value?.全局音频)) : undefined,
     beatMode.value && !partial ? renderBeats(projectDocument.value?.声乐曲,normalizeBeatData(projectDocument.value?.打节拍),currentPlan.totalSamples) : undefined,
   ]).catch(error => {
@@ -533,6 +549,7 @@ async function renderPlan(onlyRow?: RowView) {
   for (const [pos, item] of order.entries()) {
     if (!valid()) return;
     const voice = voices[pos] ?? await renderVoice(item.index);
+    if (!voices[pos]) taskReady();
     if (!valid()) return;
     for (const lane of currentPlan.rowLanes) {
       if (lane.request_index !== item.index || (partial && lane.row_index !== partial.index)) continue;
@@ -540,7 +557,6 @@ async function renderPlan(onlyRow?: RowView) {
       markRowConverted(lane.row_index);
     }
     if (progressive) {
-      statusText.value = `${t('status.synthesizing')} ${pos + 1}/${order.length}`;
       const next = order[pos + 1];
       const samples = mix.seal(next?.start);
       preview = { samples, rate: sampleRate };

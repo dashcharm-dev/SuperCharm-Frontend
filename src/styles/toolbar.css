@@ -1,3 +1,24 @@
+.synthesis-progress {
+  position: fixed;
+  top: 68px;
+  right: 12px;
+  z-index: 210;
+  pointer-events: none;
+  padding: 4px 9px;
+  border: 1px solid #78858b;
+  border-radius: 4px;
+  background: #f6fbffef;
+  color: #18374a;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  animation: show-synthesis-progress 0.3s step-end;
+}
+
+@keyframes show-synthesis-progress {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 .legacy-panel-iframe {
   position: fixed;
   left: 0;

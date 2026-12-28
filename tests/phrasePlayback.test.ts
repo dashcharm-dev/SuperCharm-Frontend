@@ -123,6 +123,19 @@ it('shares an in-flight SuperCharm request between identical lanes without dropp
   expect(decodeWavPcm16(await x.exportBlob.value!.arrayBuffer()).samples[0]).toBeGreaterThan(1500);
 });
 
+it('reuses the other 99 vocal rows after a single edit in a long project', async () => {
+  const x = setup(Array(100).fill(0), null);
+  const wav = new Blob([encodeWavPcm16(new Int16Array(16000), 16000).buffer as ArrayBuffer]);
+  x.request.mockResolvedValue(wav);
+  await x.playback.convertAll();
+  expect(x.request).toHaveBeenCalledTimes(100);
+  x.playback.clearExport();
+  x.plan.value.requests[0].notes[0].midi = 42;
+  await x.playback.convertAll();
+  expect(x.openPanel).not.toHaveBeenCalled();
+  expect(x.request).toHaveBeenCalledTimes(101);
+});
+
 it('counts completed tasks and ignores late progress after cancellation', async () => {
   const x = setup([0, 16000], null);
   const run = x.playback.convertAll();

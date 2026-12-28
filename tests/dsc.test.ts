@@ -29,6 +29,38 @@ interface GoldenPlan {
 }
 
 describe('dsc standard-request conversion', () => {
+  it('normalizes legacy plosive transitions without rewriting edited stages', () => {
+    const stages = [
+      { 类型: '爆破声带音', 开始音标: '釟', 结束音标: '夿', 持续时间: 97 },
+      { 类型: '_9546', 开始音标: '夿', 结束音标: 'a', 持续时间: 159, 继续: true, 待续: true },
+      { 类型: '普通声带音', 开始音标: 'a', 结束音标: 'i', 持续时间: 744 },
+    ];
+    const note = { 时长: 1, 音高: 64, 歌词: '白', 音节发音: {
+      发音详细参数: { 核心发音小段数组: stages },
+    } };
+    const plan = interpretProject({ 声乐曲: [{ 音符: [note] }] }, loadData());
+    expect(plan.requests[0].baked_stages.n0.core[1]).toMatchObject({
+      type: 'voiced_plosive_to_vowel', start_key: '夿', end_key: 'a', duration: 159,
+      continues: true, to_continue: true,
+    });
+    expect(stages[1].类型).toBe('_9546');
+  });
+
+  it('fills empty pronunciation details from templates while preserving transitions', () => {
+    const data = loadData();
+    data.stageTemplates = JSON.parse(fs.readFileSync(
+      path.join(ROOT, 'public/data/mandarin-stage-templates.json'), 'utf8')).templates;
+    const syllable = { 原生表音法的音节: 'gong1', 发音详细参数: {
+      核心发音小段数组: [],
+      后面的音节过度发音小段: { 用于过度时使能: true, 持续时间: 180, 开始音标: 'u', 结束音标: 'i' },
+    } };
+    const note = { 时长: 1, 音高: 64, 歌词: '公', 音节发音: syllable };
+    const plan = interpretProject({ 声乐曲: [{ 音符: [note] }] }, data);
+    expect(plan.requests[0].baked_stages.n0.core).toHaveLength(3);
+    expect(plan.requests[0].following_transitions.n0).toMatchObject({ enabled: true, duration: 180 });
+    expect(syllable.发音详细参数.核心发音小段数组).toEqual([]);
+  });
+
   it('round-trips edited stage geometry and keeps the source template intact', () => {
     const data = loadData();
     data.stageTemplates = JSON.parse(fs.readFileSync(

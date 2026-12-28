@@ -54,7 +54,8 @@ export const STAGE_TYPE_NAMES: Record<string, string> = {
   附属独立浊辅音_然后过度: 'attached_voiced_consonant_then_transition',
   附属独立浊辅音_后跟浊辅音1_然后过度:
     'attached_voiced_consonant_then_voiced_consonant_1_then_transition',
-  _9546: 'legacy_9546',
+  // Older DSC files encode the voiced plosive-to-vowel transition as _9546.
+  _9546: 'voiced_plosive_to_vowel',
   _9547: 'legacy_9547',
   _9548: 'legacy_9548',
   _9549: 'legacy_9549',
@@ -495,20 +496,10 @@ function rowNotes(
     const detail = syllable['发音详细参数'];
     if (isDict(detail)) {
       const segments = detail['核心发音小段数组'];
-      let core: Dict | null = null;
-      if (Array.isArray(segments) && segments.length > 0) {
-        for (const segment of segments) {
-          if (isDict(segment) && segment['类型'] === '普通声带音') {
-            core = segment;
-            break;
-          }
-        }
-        if (core === null && isDict(segments[0])) core = segments[0];
-        bakedStages[noteId] = {
-          core: segments.filter(isDict).map(bakedSegment),
-        };
-      }
-      if (core !== null) {
+      const stored = Array.isArray(segments) ? segments.filter(isDict) : [];
+      if (stored.length) {
+        const core = stored.find(segment => segment['类型'] === '普通声带音') ?? stored[0];
+        bakedStages[noteId] = { core: stored.map(bakedSegment) };
         coreContinuations[noteId] = {
           from_left: truthy(core['继续']),
           to_right: truthy(core['待续']),
@@ -525,7 +516,9 @@ function rowNotes(
           end_key: textOrEmpty(transition['结束音标']),
         };
       }
-    } else if (frontendData.stageTemplates) {
+    }
+    // An empty detail block may still carry a user-edited following transition.
+    if (!bakedStages[noteId] && frontendData.stageTemplates) {
       const template = templateForNote(lyric, syllable, frontendData);
       if (template && template.stages.length > 0) {
         bakedStages[noteId] = {

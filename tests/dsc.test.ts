@@ -29,6 +29,36 @@ interface GoldenPlan {
 }
 
 describe('dsc standard-request conversion', () => {
+  it.each([
+    ['日', 'ʐ', 'ʅ', 1000],
+    ['人', 'ʐ', 'ɤ', 735],
+    ['妈', 'm', 'a', 420],
+  ] as const)('sustains a lone voiced consonant in %s (%s)', (lyric, key, vowel, duration) => {
+    const stage: Record<string, unknown> = {
+      类型: '浊辅音', 开始音标: key, 结束音标: key, 持续时间: duration, 继续: true,
+    };
+    const syllable = { 核心元音: vowel, 发音详细参数: { 核心发音小段数组: [stage] } };
+    const row = { 音符: [
+      { 歌词: '好', 时长: 1, 音高: 60 },
+      { 歌词: lyric, 时长: 1, 音高: 59, 音节发音: syllable },
+      { 歌词: '子', 时长: 1, 音高: 60 },
+    ] };
+    const data = loadData();
+    const request = interpretProject({ 声乐曲: [row] }, data).requests[0];
+    expect(request.phoneme_specs.n1).toEqual([expect.objectContaining({ role: 'N', sym: key })]);
+    expect(request.baked_stages.n1.core).toMatchObject([{ start_key: key, duration, continues: true }]);
+    expect(editableStages(lyric, syllable, data)).toEqual([stage]);
+    expect(request.phoneme_specs.n2[0].role).toBe('O');
+
+    // A separate vowel gives the onset its own timing again.
+    syllable.发音详细参数.核心发音小段数组.push({
+      ...stage, 类型: '普通声带音', 开始音标: vowel, 结束音标: vowel,
+    });
+    const separate = interpretProject({ 声乐曲: [row] }, data).requests[0];
+    expect(separate.phoneme_specs.n1[0].role).toBe('O');
+    expect(separate.phoneme_specs.n1.some(spec => spec.role === 'N')).toBe(true);
+  });
+
   it('normalizes legacy plosive transitions without rewriting edited stages', () => {
     const stages = [
       { 类型: '爆破声带音', 开始音标: '釟', 结束音标: '夿', 持续时间: 97 },

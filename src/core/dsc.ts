@@ -492,7 +492,7 @@ function rowNotes(
       left_aux: textOrEmpty(syllable['左附属辅音']),
       right_aux: textOrEmpty(syllable['右附属辅音']),
     };
-    phonemeSpecs[noteId] = phonemeSpecsForNote(lyric, fields, frontendData);
+    const specs = phonemeSpecsForNote(lyric, fields, frontendData);
     const detail = syllable['发音详细参数'];
     if (isDict(detail)) {
       const segments = detail['核心发音小段数组'];
@@ -530,6 +530,21 @@ function rowNotes(
         bakedStages[noteId] = { core: [fallback] };
         coreContinuations[noteId] = { from_left: true, to_right: false };
       }
+    }
+
+    // A lone voiced consonant is syllabic. Pair it with one sustained span;
+    // an onset span would move the only voiced stage into the preceding note.
+    const stages = bakedStages[noteId]?.core;
+    const only = stages?.length === 1 ? stages[0] : undefined;
+    if (only?.type === 'voiced_consonant' && only.start_key &&
+        (specs.length !== 1 || specs[0].role !== 'N')) {
+      const nucleus = specs.find(spec => spec.role === 'N');
+      phonemeSpecs[noteId] = [{
+        sym: only.start_key, role: 'N',
+        natural: nucleus?.natural ?? 0.1, stretch: nucleus?.stretch ?? 1,
+      }];
+    } else {
+      phonemeSpecs[noteId] = specs;
     }
   }
   return { notes: notesOut, pitchNotes, hasTies, following, coreContinuations, bakedStages, phonemeSpecs };

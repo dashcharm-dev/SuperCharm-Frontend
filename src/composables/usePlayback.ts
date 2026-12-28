@@ -228,6 +228,10 @@ async function onPickFile(event: Event) {
   const file = input.files?.[0];
   input.value = '';
   if (!file) return;
+  await openProjectFile(file);
+}
+
+async function openProjectFile(file: File) {
   try {
     statusText.value = `${t('status.parsing')} ${file.name} ...`;
     const project = parseDscText(await file.text());
@@ -967,5 +971,5 @@ function isEnlargedSlider(target: EventTarget | null) {
 
 watch(activeRowIndex, resetSlider);
 
-  return { autoExpandIfNeeded, cancelConvert, cancelSynthesis, checkBackend, clearExport, convertAll, convertRow, downloadAutoInstrument, downloadMidi, downloadProject, downloadSimplifiedProject, downloadSongFilterImage, downloadUfdata, downloadWav, enlargedSlider, ensureAudioContext, ensureSynthesized, exportWav, enlargeSlider, isEnlargedSlider, markAllRowsConverted, markRowConverted, onPickFile, onSliderTap, playAll, playRow, projectBaseName, rawRowAt, resetSlider, runAutoCompose, sliderStep, startMonitor, stopMonitor, stopPlayback, stopSource, synthesizeInstruments, toggleActiveRowPlay };
+  return { autoExpandIfNeeded, cancelConvert, cancelSynthesis, checkBackend, clearExport, convertAll, convertRow, downloadAutoInstrument, downloadMidi, downloadProject, downloadSimplifiedProject, downloadSongFilterImage, downloadUfdata, downloadWav, enlargedSlider, ensureAudioContext, ensureSynthesized, exportWav, enlargeSlider, isEnlargedSlider, markAllRowsConverted, markRowConverted, onPickFile, openProjectFile, onSliderTap, playAll, playRow, projectBaseName, rawRowAt, resetSlider, runAutoCompose, sliderStep, startMonitor, stopMonitor, stopPlayback, stopSource, synthesizeInstruments, toggleActiveRowPlay };
 }

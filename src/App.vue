@@ -2640,6 +2640,7 @@ const {
   exportWav,
   isEnlargedSlider,
   onPickFile,
+  openProjectFile,
   onSliderTap,
   playAll,
   playRow,
@@ -3024,7 +3025,7 @@ const markerEditorBindings = computed(() => ({
 </script>
 
 <template>
-  <ThemeSwitch />
+  <ThemeSwitch :playing="isPlaying && soloRowIndex === null" :time="currentTime" @project="openProjectFile" />
   <div class="legacy-shell" :style="{ overflowAnchor: followPlayback && isPlaying ? 'none' : undefined }" :class="`locale-${locale}`">
     <img v-if="localBackground" :key="localBackground" :src="localBackground"
       class="local-background" alt="" draggable="false" />

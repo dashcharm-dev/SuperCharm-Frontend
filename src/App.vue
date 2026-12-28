@@ -2294,13 +2294,36 @@ function applyProjectDocument(
   if (options.resetHistory !== false) resetProjectHistory();
 }
 
+let saveRevision = 0;
+function finishEdits() {
+  commitTitle();
+  finishPendingLyrics();
+}
+
+function saveHiddenTitle() {
+  if (document.hidden) commitTitle();
+}
+
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', finishEdits);
+  document.removeEventListener('visibilitychange', saveHiddenTitle);
+});
+
+function commitTitle() {
+  if (!projectDocument.value || (projectDocument.value['歌曲名称'] ?? '') === songTitle.value) return;
+  projectDocument.value['歌曲名称'] = songTitle.value;
+  pushProjectHistory();
+  saveTempProject();
+}
+
 function saveTempProject(): void {
   if (!projectDocument.value) return;
+  const revision = ++saveRevision;
   projectDocument.value['歌曲名称'] = songTitle.value;
   try {
     void saveTemporary(JSON.stringify(projectDocument.value)).then(
-      () => { tempFailed.value = false; },
-      () => { tempFailed.value = true; },
+      () => { if (revision === saveRevision) tempFailed.value = false; },
+      () => { if (revision === saveRevision) tempFailed.value = true; },
     );
   } catch {
     tempFailed.value = true;
@@ -2308,6 +2331,7 @@ function saveTempProject(): void {
 }
 
 function clearTempProject(): void {
+  saveRevision++;
   try {
     clearTemporary();
     tempFailed.value = false;
@@ -2657,7 +2681,8 @@ onMounted(() => {
     else if (eyeDropdownOpen.value) eyeDropdownOpen.value = false;
     else if (activeRow.value) collapseRow();
   });
-  window.addEventListener('pagehide', finishPendingLyrics);
+  window.addEventListener('pagehide', finishEdits);
+  document.addEventListener('visibilitychange', saveHiddenTitle);
   window.addEventListener('keyup', syncModifierKeys);
   window.addEventListener('pointermove', syncModifierKeys);
   window.addEventListener('blur', () => {
@@ -3016,6 +3041,7 @@ const markerEditorBindings = computed(() => ({
     <div class="song-title-wrap">
       <input
         v-model="songTitle"
+        @change="commitTitle"
         class="song-title-input"
         :placeholder="t('editor.songTitlePlaceholder')"
       />

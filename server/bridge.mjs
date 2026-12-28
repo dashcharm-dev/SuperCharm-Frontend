@@ -158,6 +158,8 @@ function runClient({ exe, host, port }, requestJson) {
         new Error(`SuperCharm client exited with code ${code}${detail ? `: ${detail}` : ''}`),
       );
     });
+    // An early client exit can close stdin before the full score is written.
+    child.stdin.on('error', reject);
     child.stdin.end(requestJson);
   });
 }
@@ -236,14 +238,8 @@ async function handleSynthesize(req, res, adapter, config) {
   if (!parsed.ok) return;
   const cache = bridgeCache(config).wav;
   const cacheKey = SynthesisCache.key('adapter', adapter.descriptor.id, parsed.value);
-  const cached = cache.get(cacheKey);
-  if (cached) {
-    sendWav(res, cached);
-    return;
-  }
   try {
-    const { wav } = await adapter.synthesize(parsed.value);
-    cache.set(cacheKey, wav);
+    const wav = await cache.getOrCreate(cacheKey, async () => (await adapter.synthesize(parsed.value)).wav);
     sendWav(res, wav);
   } catch (error) {
     sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
@@ -255,15 +251,12 @@ async function handleMidiSynthesize(req, res, config) {
   if (!parsed.ok) return;
   const cache = bridgeCache(config).midi;
   const cacheKey = SynthesisCache.key('midi', parsed.value);
-  let raw = cache.get(cacheKey);
-  if (!raw) {
-    try {
-      raw = await synthesizeMidiRequest(parsed.value);
-      cache.set(cacheKey, raw);
-    } catch (error) {
-      sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
-      return;
-    }
+  let raw;
+  try {
+    raw = await cache.getOrCreate(cacheKey, () => synthesizeMidiRequest(parsed.value));
+  } catch (error) {
+    sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+    return;
   }
   res.writeHead(200, {
     'Content-Type': 'application/octet-stream',
@@ -445,36 +438,27 @@ export async function handleBridge(req, res, config) {
         bank.folder ?? bank.name ?? '',
         parsed.value,
       );
-      const cached = cache.get(cacheKey);
-      if (cached) {
-        sendWav(res, cached);
-        return true;
-      }
       try {
-        if (bank.legacy) {
-          const { wav } = await bank.legacy.synthesize(parsed.value);
-          cache.set(cacheKey, wav);
-          sendWav(res, wav);
-          return true;
-        }
-        const upstream = await fetch(bank.base + '/synthesize', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...parsed.value, singer: bank.remoteId }),
-          signal: AbortSignal.timeout(330000),
-        });
-        if (!upstream.ok) {
-          let detail = `engine HTTP ${upstream.status}`;
-          try {
-            const payload = await upstream.json();
-            if (payload?.error) detail = payload.error;
-          } catch {
-            // keep status-only message
+        const wav = await cache.getOrCreate(cacheKey, async () => {
+          if (bank.legacy) return (await bank.legacy.synthesize(parsed.value)).wav;
+          const upstream = await fetch(bank.base + '/synthesize', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...parsed.value, singer: bank.remoteId }),
+            signal: AbortSignal.timeout(330000),
+          });
+          if (!upstream.ok) {
+            let detail = `engine HTTP ${upstream.status}`;
+            try {
+              const payload = await upstream.json();
+              if (payload?.error) detail = payload.error;
+            } catch {
+              // keep status-only message
+            }
+            throw new Error(detail);
           }
-          throw new Error(detail);
-        }
-        const wav = Buffer.from(await upstream.arrayBuffer());
-        cache.set(cacheKey, wav);
+          return Buffer.from(await upstream.arrayBuffer());
+        });
         sendWav(res, wav);
       } catch (error) {
         sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });

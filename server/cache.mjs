@@ -10,6 +10,7 @@ export class SynthesisCache {
     this.maxDiskBytes = maxDiskBytes;
     this.bytes = 0;
     this.entries = new Map();
+    this.pending = new Map();
     this.writes = 0;
   }
 
@@ -24,6 +25,22 @@ export class SynthesisCache {
 
   diskPath(key) {
     return path.join(this.directory, `${key}.bin`);
+  }
+
+  async getOrCreate(key, render) {
+    const pending = this.pending.get(key);
+    if (pending) return pending;
+    const hit = this.get(key);
+    if (hit) return hit;
+    const job = Promise.resolve().then(render);
+    this.pending.set(key, job);
+    try {
+      const audio = await job;
+      if (this.pending.get(key) === job) this.set(key, audio);
+      return audio;
+    } finally {
+      if (this.pending.get(key) === job) this.pending.delete(key);
+    }
   }
 
   get(key) {
@@ -108,6 +125,7 @@ export class SynthesisCache {
   }
 
   clear() {
+    this.pending.clear();
     this.entries.clear();
     this.bytes = 0;
   }

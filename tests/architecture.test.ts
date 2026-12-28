@@ -194,6 +194,28 @@ describe('pluggable G2P and synthesis backends', () => {
     }
   });
 
+  it('coalesces simultaneous bridge requests and retries after a shared failure', async () => {
+    const fake = createFakeAdapter('parallel');
+    let calls = 0;
+    fake.synthesize = async () => {
+      calls++;
+      await new Promise(resolve => setImmediate(resolve));
+      if (calls === 1) throw new Error('temporary failure');
+      return { wav: Buffer.from('ok') };
+    };
+    const config = createBridgeConfig([fake]);
+    const post = async () => {
+      const response = createResponse();
+      await handleBridge(createJsonRequest('POST', '/api/backends/parallel/synthesize', { notes: [60] }),
+        response.res, config);
+      return response.captured.statusCode;
+    };
+    expect(await Promise.all([post(), post()])).toEqual([502, 502]);
+    expect(await Promise.all([post(), post()])).toEqual([200, 200]);
+    expect(await post()).toBe(200);
+    expect(calls).toBe(2);
+  });
+
   it('caches unchanged synthesis requests for every bridge engine', async () => {
     const fake = createFakeAdapter('cached');
     let adapterCalls = 0;

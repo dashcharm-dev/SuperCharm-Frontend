@@ -53,6 +53,7 @@ interface Props {
   undoProject: any;
 }
 const props = defineProps<Props>();
+const follow = defineModel<boolean>('follow', { required: true });
 
 const autoExpandModel = computed({
   get: () => props.autoExpand,
@@ -129,9 +130,15 @@ const modeModel = computed({
             <img src="/_298.png" alt="" /><br />
             <span>{{ t('toolbar.stop') }}</span>
           </span>
-          <span class="expand-box" :title="t('toolbar.expandTitle')" @click.stop>
-            <span class="expand-label">{{ t('toolbar.expand') }}</span><br />
-            <input v-model="autoExpandModel" type="checkbox" />
+          <span class="expand-box" @click.stop>
+            <label :title="t('toolbar.expandTitle')">
+              {{ t('toolbar.expand') }}
+              <input v-model="autoExpandModel" type="checkbox" />
+            </label>
+            <label :title="t('toolbar.followTitle')">
+              {{ t('toolbar.follow') }}
+              <input v-model="follow" type="checkbox" />
+            </label>
           </span>
         </span>
 

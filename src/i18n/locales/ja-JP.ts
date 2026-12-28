@@ -267,6 +267,8 @@ export default {
   'toolbar.stop': '停止',
   'toolbar.expandTitle': '再生時に楽譜を自動展開',
   'toolbar.expand': '展開',
+  'toolbar.follow': '追従',
+  'toolbar.followTitle': '再生中の行まで自動スクロール',
   'toolbar.exportTitle': '声楽曲をエクスポート',
   'toolbar.export': 'エクスポート',
   'toolbar.connectOfflineTitle': 'オフライン中、クリックで接続',

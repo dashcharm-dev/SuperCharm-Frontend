@@ -267,6 +267,8 @@ export default {
   'toolbar.stop': '停止',
   'toolbar.expandTitle': '播放时，自动展开歌谱',
   'toolbar.expand': '展开',
+  'toolbar.follow': '跟随',
+  'toolbar.followTitle': '播放时自动滚动到当前行',
   'toolbar.exportTitle': '导出声乐曲',
   'toolbar.export': '导出',
   'toolbar.connectOfflineTitle': '离线中，点击连接',

@@ -468,6 +468,7 @@ const rows = ref<RowView[]>([]);
 const activeRowIndex = ref(0);
 const mobileToolsOpen = ref(false);
 const autoExpand = ref(true);
+const followPlayback = ref(false);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
 const rawDataVersion = ref(0);
@@ -1310,6 +1311,34 @@ const playingRowIndices = computed<Set<number>>(() => {
     if (time >= row.startSeconds && time < row.endSeconds) set.add(row.index);
   }
   return set;
+});
+
+// Only scroll when the playing row or its expanded/collapsed layout changes.
+const followedRow = computed(() => {
+  if (!followPlayback.value) return;
+  const playing = playingRowIndices.value;
+  const expanded = activeRow.value?.index;
+  if (expanded !== undefined && playing.has(expanded)) return expanded;
+  return playing.values().next().value;
+});
+
+watch([followedRow, activeRowIndex], async ([index]) => {
+  if (index === undefined) return;
+  // Wait for v-show to reveal the editor when expanding a collapsed row.
+  await nextTick();
+  if (followedRow.value !== index) return;
+  const target = activeRow.value?.index === index
+    ? lyricsBlockRef.value
+    : document.querySelector<HTMLElement>(`[data-playback-row="${index}"]`);
+  if (!target) return;
+  const rect = target.getBoundingClientRect();
+  const toolbar = document.querySelector('.toolbar-wrap');
+  const top = Math.max(0, toolbar?.getBoundingClientRect().bottom ?? 0) + 36;
+  const bottom = window.innerHeight - 24;
+  if (rect.top >= top && rect.bottom <= bottom) return;
+  // Leave space for the playback arrow and several upcoming lines.
+  const offset = Math.max(0, bottom - top - rect.height) * 0.25;
+  window.scrollBy({ top: rect.top - top - offset, behavior: 'instant' });
 });
 
 const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; percent: number }>>(
@@ -2532,7 +2561,6 @@ const playback = usePlayback({
   instrumentSoloSamples,
   isPlaying,
   localSlots,
-  lyricsBlockRef,
   mode,
   openPanel,
   plan,
@@ -2961,7 +2989,7 @@ const markerEditorBindings = computed(() => ({
       class="local-background" alt="" draggable="false" />
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
-    <Toolbar v-bind="toolbarBindings" />
+    <Toolbar v-model:follow="followPlayback" v-bind="toolbarBindings" />
 
     <div class="top-spacer"></div><br />
 
@@ -2978,6 +3006,7 @@ const markerEditorBindings = computed(() => ({
       <div
         v-for="(row, idx) in rowsBefore"
         :key="row.index"
+        :data-playback-row="row.index"
         class="row-line"
       >
         <span
@@ -3215,6 +3244,7 @@ const markerEditorBindings = computed(() => ({
       <div
         v-for="(row, idx) in rowsAfter"
         :key="row.index"
+        :data-playback-row="row.index"
         class="row-line"
       >
         <span

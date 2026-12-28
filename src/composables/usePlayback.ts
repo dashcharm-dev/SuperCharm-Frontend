@@ -30,7 +30,7 @@ import { samplePitch } from '../core/pitchCurve';
 type PlaybackDeps = Record<string, any>;
 
 export function usePlayback(deps: PlaybackDeps) {
-  const { activeRowIndex, activeRowPlaying, applyProjectDocument, autoExpand, backendDetail, backendStatus, beatMode, busy, convertedRows, converting, currentTime, diffSettings, effectiveRowSingerId, ensureProjectDocument, exportBlob, exportName, exportUrl, fileNameForProject, isPlaying, localSlots, lyricsBlockRef, mode, openPanel, pushProjectHistory, refreshProjectPlan, renderBeats, rowConverting, rowUsesLocalSinger, showDownloadMenu, soloRowIndex, songTitle, statusText, stopPreview, synthInfo, t, techniqueView, waveformVersion } = deps;
+  const { activeRowIndex, activeRowPlaying, applyProjectDocument, autoExpand, backendDetail, backendStatus, beatMode, busy, convertedRows, converting, currentTime, diffSettings, effectiveRowSingerId, ensureProjectDocument, exportBlob, exportName, exportUrl, fileNameForProject, isPlaying, localSlots, mode, openPanel, pushProjectHistory, refreshProjectPlan, renderBeats, rowConverting, rowUsesLocalSinger, showDownloadMenu, soloRowIndex, songTitle, statusText, stopPreview, synthInfo, t, techniqueView, waveformVersion } = deps;
   const activeRow = deps.activeRow as Ref<RowView | null>;
   const plan = deps.plan as Ref<BackendPlan | null>;
   const rows = deps.rows as Ref<RowView[]>;
@@ -69,14 +69,6 @@ function ensureAudioContext(): AudioContext | null {
   return audioContext;
 }
 
-function scrollToEditorBlock() {
-  const element = lyricsBlockRef.value;
-  if (!element) return;
-  const rect = element.getBoundingClientRect();
-  const top = Math.max(0, window.scrollY + rect.top);
-  window.scrollTo(0, top);
-}
-
 function autoExpandIfNeeded(time: number) {
   if (!autoExpand.value || !isPlaying.value) return;
   let first = -1;
@@ -92,7 +84,6 @@ function autoExpandIfNeeded(time: number) {
   if (first === -1) return;
   if (activeRowIndex.value < first || activeRowIndex.value > last) {
     activeRowIndex.value = first;
-    void nextTick(() => scrollToEditorBlock());
   }
 }
 
@@ -594,10 +585,6 @@ async function playAll() {
     if (!decodedBuffer) throw new Error(t('panel.emptyLanes'));
     stopSource();
     stopMonitor();
-    if (autoExpand.value && activeRowIndex.value !== -1) {
-      await nextTick();
-      scrollToEditorBlock();
-    }
     const node = context.createBufferSource();
     node.buffer = decodedBuffer;
     node.connect(context.destination);
@@ -935,5 +922,5 @@ function isEnlargedSlider(target: EventTarget | null) {
 
 watch(activeRowIndex, resetSlider);
 
-  return { autoExpandIfNeeded, cancelConvert, cancelSynthesis, checkBackend, clearExport, convertAll, convertRow, downloadAutoInstrument, downloadMidi, downloadProject, downloadSimplifiedProject, downloadSongFilterImage, downloadUfdata, downloadWav, enlargedSlider, ensureAudioContext, ensureSynthesized, exportWav, enlargeSlider, isEnlargedSlider, markAllRowsConverted, markRowConverted, onPickFile, onSliderTap, playAll, playRow, projectBaseName, rawRowAt, resetSlider, runAutoCompose, scrollToEditorBlock, sliderStep, startMonitor, stopMonitor, stopPlayback, stopSource, synthesizeInstruments, toggleActiveRowPlay };
+  return { autoExpandIfNeeded, cancelConvert, cancelSynthesis, checkBackend, clearExport, convertAll, convertRow, downloadAutoInstrument, downloadMidi, downloadProject, downloadSimplifiedProject, downloadSongFilterImage, downloadUfdata, downloadWav, enlargedSlider, ensureAudioContext, ensureSynthesized, exportWav, enlargeSlider, isEnlargedSlider, markAllRowsConverted, markRowConverted, onPickFile, onSliderTap, playAll, playRow, projectBaseName, rawRowAt, resetSlider, runAutoCompose, sliderStep, startMonitor, stopMonitor, stopPlayback, stopSource, synthesizeInstruments, toggleActiveRowPlay };
 }

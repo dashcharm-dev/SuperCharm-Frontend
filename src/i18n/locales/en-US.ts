@@ -267,6 +267,8 @@ export default {
   'toolbar.stop': 'Stop',
   'toolbar.expandTitle': 'Automatically expand score during playback',
   'toolbar.expand': 'Expand',
+  'toolbar.follow': 'Follow',
+  'toolbar.followTitle': 'Scroll to the playing row',
   'toolbar.exportTitle': 'Export vocal music',
   'toolbar.export': 'Export',
   'toolbar.connectOfflineTitle': 'Offline, click to connect',

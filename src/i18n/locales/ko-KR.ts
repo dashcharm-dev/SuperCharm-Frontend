@@ -267,6 +267,8 @@ export default {
   'toolbar.stop': '정지',
   'toolbar.expandTitle': '재생 시 악보 자동 펼치기',
   'toolbar.expand': '펼치기',
+  'toolbar.follow': '따라가기',
+  'toolbar.followTitle': '재생 중인 줄로 자동 스크롤',
   'toolbar.exportTitle': '성악곡(聲樂曲) 내보내기',
   'toolbar.export': '내보내기',
   'toolbar.connectOfflineTitle': '오프라인, 클릭하여 연결',

@@ -540,7 +540,7 @@
 .playback-line {
   position: relative;
   display: inline-block;
-  font-size: xx-large;
+  font-size: min(2rem, calc(76px / var(--voices, 1)));
   line-height: 1.25;
   white-space: nowrap;
 }

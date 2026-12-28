@@ -3,6 +3,7 @@ import { computed, unref, defineAsyncComponent, nextTick, onMounted, onBeforeUnm
 import { locale, localeOptions, setLocale, t } from './i18n';
 import type { Locale, MessageKey } from './i18n';
 import './core/plugins';
+import { playbackScrollDelta, slidePlayback } from './core/playbackScroll';
 import { audioUrl, normalizeAudio } from './core/globalAudio';
 import { requestHealth, requestMidiSynthesis } from './bridge/api';
 import { editableStages } from './core/dsc';
@@ -747,14 +748,6 @@ const showScore = computed(() => {
   return lyric.value.trim().length > 0;
 });
 
-const rowsBefore = computed(() =>
-  activeRowIndex.value === -1 ? rows.value : rows.value.slice(0, activeRowIndex.value),
-);
-
-const rowsAfter = computed(() =>
-  activeRowIndex.value === -1 ? [] : rows.value.slice(activeRowIndex.value + 1),
-);
-
 // Preview only the edited row. Keep the original notes for the final merge
 // so intermediate IME edits never discard pitch, timing or techniques.
 const lyricPreview = ref<RowView | null>(null);
@@ -1313,32 +1306,55 @@ const playingRowIndices = computed<Set<number>>(() => {
   return set;
 });
 
-// Only scroll when the playing row or its expanded/collapsed layout changes.
-const followedRow = computed(() => {
-  if (!followPlayback.value) return;
-  const playing = playingRowIndices.value;
-  const expanded = activeRow.value?.index;
-  if (expanded !== undefined && playing.has(expanded)) return expanded;
-  return playing.values().next().value;
+// Keep simultaneous lyrics together above the editor instead of splitting
+// them across the piano roll. Both lists retain the original row order.
+const chorusEnd = computed(() => {
+  const selected = activeRowIndex.value;
+  if (!followPlayback.value || selected < 0 || playingRowIndices.value.size < 2) return -1;
+  const first = rows.value.findIndex(row => playingRowIndices.value.has(row.index));
+  if (first < 0 || first > selected) return -1;
+  for (let i = rows.value.length - 1; i >= selected; i--) {
+    if (playingRowIndices.value.has(rows.value[i].index)) return i;
+  }
+  return -1;
 });
+const rowsBefore = computed(() => {
+  if (activeRowIndex.value === -1) return rows.value;
+  return rows.value.slice(0, chorusEnd.value >= 0 ? chorusEnd.value + 1 : activeRowIndex.value);
+});
+const afterStart = computed(() => Math.max(chorusEnd.value, activeRowIndex.value) + 1);
+const rowsAfter = computed(() => activeRowIndex.value === -1 ? [] : rows.value.slice(afterStart.value));
 
-watch([followedRow, activeRowIndex], async ([index]) => {
-  if (index === undefined) return;
-  // Wait for v-show to reveal the editor when expanding a collapsed row.
+// Watch changes in any voice without restarting the slide on every audio frame.
+const followedRows = computed(() => followPlayback.value ? [...playingRowIndices.value].join(',') : '');
+const playbackBar = ref<HTMLElement | null>(null);
+watch([followedRows, activeRowIndex], async ([indices], _, cleanup) => {
+  if (!indices) return;
+  let cancelled = false;
+  let stop: (() => void) | undefined;
+  function align() {
+    stop?.();
+    const toolbar = document.querySelector('.toolbar-wrap')?.getBoundingClientRect();
+    const top = Math.max(0, toolbar?.bottom ?? 0) + 36;
+    const bottom = (playbackBar.value?.getBoundingClientRect().top ?? window.innerHeight) - 16;
+    const group = Array.from(document.querySelectorAll<HTMLElement>('[data-playback-row] .row-playing'));
+    const expanded = activeRow.value?.index;
+    if (expanded !== undefined && playingRowIndices.value.has(expanded) && chorusEnd.value < 0 && lyricsBlockRef.value) {
+      group.push(lyricsBlockRef.value);
+    }
+    const lead = group.findIndex(el => el.parentElement?.dataset.playbackRow === String(expanded));
+    const bounds = group.map(el => el.getBoundingClientRect());
+    stop = slidePlayback(playbackScrollDelta(bounds, Math.max(0, lead), { top, bottom }));
+  }
+  cleanup(() => {
+    cancelled = true;
+    stop?.();
+    window.removeEventListener('resize', align);
+  });
   await nextTick();
-  if (followedRow.value !== index) return;
-  const target = activeRow.value?.index === index
-    ? lyricsBlockRef.value
-    : document.querySelector<HTMLElement>(`[data-playback-row="${index}"]`);
-  if (!target) return;
-  const rect = target.getBoundingClientRect();
-  const toolbar = document.querySelector('.toolbar-wrap');
-  const top = Math.max(0, toolbar?.getBoundingClientRect().bottom ?? 0) + 36;
-  const bottom = window.innerHeight - 24;
-  if (rect.top >= top && rect.bottom <= bottom) return;
-  // Leave space for the playback arrow and several upcoming lines.
-  const offset = Math.max(0, bottom - top - rect.height) * 0.25;
-  window.scrollBy({ top: rect.top - top - offset, behavior: 'instant' });
+  if (cancelled) return;
+  align();
+  window.addEventListener('resize', align);
 });
 
 const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; percent: number }>>(
@@ -2984,7 +3000,7 @@ const markerEditorBindings = computed(() => ({
 
 <template>
   <ThemeSwitch />
-  <div class="legacy-shell" :class="`locale-${locale}`">
+  <div class="legacy-shell" :style="{ overflowAnchor: followPlayback && isPlaying ? 'none' : undefined }" :class="`locale-${locale}`">
     <img v-if="localBackground" :key="localBackground" :src="localBackground"
       class="local-background" alt="" draggable="false" />
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
@@ -3250,7 +3266,7 @@ const markerEditorBindings = computed(() => ({
         <span
           class="row-lyric"
           :class="{ 'row-playing': playingRowIndices.has(row.index) }"
-          @click="selectRow(activeRowIndex + 1 + idx)"
+          @click="selectRow(afterStart + idx)"
         >
           {{ rowText(row) }}
           <template v-if="playingMarkers[row.index]">
@@ -3288,8 +3304,8 @@ const markerEditorBindings = computed(() => ({
       </div>
     </div>
 
-    <div v-if="isPlaying" class="playback-bar">
-      <div class="playback-lines">
+    <div v-if="isPlaying" ref="playbackBar" class="playback-bar">
+      <div class="playback-lines" :style="{ '--voices': Math.max(1, karaokeRows.length) }">
         <div v-for="item in karaokeRows" :key="item.row.index" class="playback-line">
           <span class="karaoke-base">{{ rowText(item.row) }}</span>
           <span

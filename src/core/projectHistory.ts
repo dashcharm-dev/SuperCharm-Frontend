@@ -7,26 +7,54 @@ export function normalizeProjectJson(json: string): string {
     .replace(/"注释"\s*:\s*"(?:\\.|[^"\\])*"/g, '"注释": ""');
 }
 
+interface Snapshot {
+  json: string;
+  audio?: string;
+}
+
+// Keep immutable base64 audio outside the JSON so ordinary note edits can
+// share the same string across snapshots. All editable metadata stays in JSON.
+function snapshot(project: unknown): Snapshot {
+  if (project && typeof project === 'object' && '全局音频' in project) {
+    const lane = project.全局音频;
+    if (lane && typeof lane === 'object' && '原始数据' in lane &&
+        typeof lane.原始数据 === 'string' && lane.原始数据.length) {
+      return {
+        json: JSON.stringify({ ...project, 全局音频: { ...lane, 原始数据: null } }),
+        audio: lane.原始数据,
+      };
+    }
+  }
+  return { json: JSON.stringify(project) };
+}
+
+function restore(entry: Snapshot): unknown {
+  const project = JSON.parse(entry.json);
+  if (entry.audio !== undefined) project.全局音频.原始数据 = entry.audio;
+  return project;
+}
+
 export class ProjectHistory {
-  private entries: string[] = [];
+  private entries: Snapshot[] = [];
   private index = -1;
 
   reset(project: unknown): void {
-    this.entries = [JSON.stringify(project)];
+    this.entries = [snapshot(project)];
     this.index = 0;
   }
 
   push(project: unknown): void {
-    const json = JSON.stringify(project);
+    const next = snapshot(project);
     if (this.index >= 0) {
       const current = this.entries[this.index];
-      if (normalizeProjectJson(current) === normalizeProjectJson(json)) {
-        this.entries[this.index] = json;
+      if (current.audio === next.audio &&
+          (current.json === next.json || normalizeProjectJson(current.json) === normalizeProjectJson(next.json))) {
+        this.entries[this.index] = next;
         return;
       }
     }
     this.entries.length = this.index + 1;
-    this.entries.push(json);
+    this.entries.push(next);
     if (this.entries.length > MAX_PROJECT_HISTORY) {
       this.entries.splice(0, this.entries.length - MAX_PROJECT_HISTORY);
     }
@@ -44,12 +72,12 @@ export class ProjectHistory {
   undo(): unknown | null {
     if (!this.canUndo) return null;
     this.index -= 1;
-    return JSON.parse(this.entries[this.index]) as unknown;
+    return restore(this.entries[this.index]);
   }
 
   redo(): unknown | null {
     if (!this.canRedo) return null;
     this.index += 1;
-    return JSON.parse(this.entries[this.index]) as unknown;
+    return restore(this.entries[this.index]);
   }
 }

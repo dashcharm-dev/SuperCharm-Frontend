@@ -6,6 +6,24 @@ import {
 } from '../src/core/noteClipboard';
 
 describe('project history', () => {
+  it('keeps imported audio independent of edits, replacement, removal and redo', () => {
+    const history = new ProjectHistory();
+    const project = { 全局音频: { 原始数据: 'AAAA', 音量: 1 }, n: 1 };
+    history.reset(project);
+    project.全局音频.音量 = 0.5;
+    history.push(project);
+    project.全局音频.原始数据 = 'BBBB';
+    history.push(project);
+    project.全局音频.原始数据 = '';
+    history.push(project);
+    expect(history.undo()).toMatchObject({ 全局音频: { 原始数据: 'BBBB', 音量: 0.5 } });
+    expect(history.undo()).toMatchObject({ 全局音频: { 原始数据: 'AAAA', 音量: 0.5 } });
+    expect(history.undo()).toMatchObject({ 全局音频: { 原始数据: 'AAAA', 音量: 1 } });
+    history.redo();
+    history.redo();
+    expect(history.redo()).toEqual(project);
+  });
+
   it('ignores timestamps, markers and comments when deciding duplicate snapshots', () => {
     const history = new ProjectHistory();
     const base = {

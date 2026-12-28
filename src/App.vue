@@ -3096,7 +3096,7 @@ const markerEditorBindings = computed(() => ({
         <span class="clickable" @click="insertLyric(',')">{{ t('editor.insertRest') }}</span>
       </div>
       <div v-if="tempFailed" role="alert" style="position:fixed;bottom:0;left:0;background:white;color:darkred;z-index:9999">{{ t('tool.saveError') }}</div>
-      <div class="visually-hidden" aria-live="polite">{{ statusText }} {{ synthInfo }}</div>
+      <div class="visually-hidden" aria-live="polite">{{ statusText }}</div>
       <br /><br />
 
       <template v-if="showScore">

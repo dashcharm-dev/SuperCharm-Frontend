@@ -453,6 +453,7 @@ export default {
   'status.sample': '采样',
   'panel.importTips': '导入提示',
   'panel.openFailed': '打开失败',
+  'panel.synthesisRow': '第 {row} 行',
   'panel.synthesizeFailed': '合成失败',
   'panel.play': '播放',
   'panel.playHint': '请先点“上传”导入 .dsc 工程文件。',

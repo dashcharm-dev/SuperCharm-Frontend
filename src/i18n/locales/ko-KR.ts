@@ -453,6 +453,7 @@ export default {
   'status.sample': '샘플',
   'panel.importTips': '가져오기 알림',
   'panel.openFailed': '열기 실패',
+  'panel.synthesisRow': '{row}행',
   'panel.synthesizeFailed': '합성 실패',
   'panel.play': '재생',
   'panel.playHint': '먼저 “업로드”를 눌러 .dsc 프로젝트 파일을 가져오세요.',

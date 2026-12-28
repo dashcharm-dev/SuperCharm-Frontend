@@ -453,6 +453,7 @@ export default {
   'status.sample': '取樣',
   'panel.importTips': '匯入提示',
   'panel.openFailed': '開啟失敗',
+  'panel.synthesisRow': '第 {row} 行',
   'panel.synthesizeFailed': '合成失敗',
   'panel.play': '播放',
   'panel.playHint': '請先點「上傳」匯入 .dsc 專案檔案。',

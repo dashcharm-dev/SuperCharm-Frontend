@@ -186,8 +186,7 @@ async function convertRow(row: RowView) {
     const partial = await ensureSynthesized(row);
     if (run !== synthRun) return;
     markRowConverted(row.index);
-    if (partial) synthInfo.value = t('status.synthesized');
-    statusText.value = synthInfo.value;
+    statusText.value = partial ? t('status.synthesized') : synthInfo.value;
   } catch (error) {
     if (run !== synthRun) return;
     statusText.value = '';
@@ -247,8 +246,15 @@ async function onPickFile(event: Event) {
   }
 }
 
+function rowError(index: number, source: string, cause: unknown) {
+  const label = t('panel.synthesisRow').replace('{row}', String(index + 1));
+  const detail = cause instanceof Error ? cause.message : String(cause);
+  return new Error(`${label} · ${source}\n${detail}`, { cause });
+}
+
 async function synthesizeInstruments(
   instrumentRows: InstrumentRowPlan[],
+  valid = () => true,
 ): Promise<Array<{ row: InstrumentRowPlan; samples: Float64Array }>> {
   if (instrumentRows.length === 0) return [];
   const rawByRow = instrumentRows.map(() => new Array<Int16Array | null>(5).fill(null));
@@ -262,7 +268,7 @@ async function synthesizeInstruments(
   });
   let cursor = 0;
   const worker = async () => {
-    while (cursor < tasks.length) {
+    while (cursor < tasks.length && valid()) {
       const task = tasks[cursor++];
       const request = {
         format: 'supercharm-midi-request-v1' as const,
@@ -279,13 +285,18 @@ async function synthesizeInstruments(
       const key = JSON.stringify(request);
       let raw = midiCache.get(key);
       if (!raw) {
-        raw = await requestMidiSynthesis(request);
+        try {
+          raw = await requestMidiSynthesis(request);
+        } catch (error) {
+          throw rowError(task.row.row_index, 'MIDI', error);
+        }
         midiCache.set(key, raw);
       }
       rawByRow[task.rowPos][task.slot.slot_index] = raw;
     }
   };
   await Promise.all(Array.from({ length: Math.min(2, tasks.length) }, () => worker()));
+  if (!valid()) return [];
   return instrumentRows.map((row, rowPos) => ({
     row,
     samples: mixInstrumentRow(row, rawByRow[rowPos]),
@@ -306,10 +317,11 @@ function createMix(
   currentPlan: BackendPlan,
   imported?: GlobalLane,
   beat?: Float64Array,
+  solo = false,
 ) {
-  let length = Math.max(currentPlan.totalSamples, 0);
+  let length = solo ? 0 : Math.max(currentPlan.totalSamples, 0);
   for (const instrument of instruments) {
-    const start = Math.round(instrument.row.start_seconds * sampleRate);
+    const start = solo ? 0 : Math.round(instrument.row.start_seconds * sampleRate);
     length = Math.max(length, start + instrument.samples.length);
   }
   if (imported && !beat && !currentPlan.requests.length && !currentPlan.instruments?.length) {
@@ -321,7 +333,7 @@ function createMix(
     for (let i = 0; i < Math.min(beat.length, sum.length); i++) sum[i] += beat[i];
   }
   for (const instrument of instruments) {
-    const start = Math.round(instrument.row.start_seconds * sampleRate);
+    const start = solo ? 0 : Math.round(instrument.row.start_seconds * sampleRate);
     for (let index = 0; index < instrument.samples.length; index += 1) {
       const target = start + index;
       if (target >= length) break;
@@ -342,7 +354,7 @@ function createMix(
     if (row) localDynamics(rowSamples, wav.sampleRate, row);
     const withAmplitude = applyAmplitudeEnvelope(rowSamples, lane.techniques, wav.sampleRate);
     const withEcho = applyEcho(withAmplitude, lane.techniques, wav.sampleRate);
-    const start = Math.round(lane.start_seconds * wav.sampleRate);
+    const start = solo ? 0 : Math.round(lane.start_seconds * wav.sampleRate);
     if (start + withEcho.length > length) {
       length = start + withEcho.length;
       const extended = new Float64Array(length);
@@ -389,7 +401,9 @@ async function ensureSynthesized(onlyRow?: RowView) {
 async function renderPlan(onlyRow?: RowView) {
   const currentPlan = plan.value;
   if (!currentPlan) throw new Error(t('panel.playHint'));
-  if (exportBlob.value && exportUrl.value) return;
+  const partial = mode.value.includes('vocal') || (onlyRow?.pureMusic && mode.value === 'instrument')
+    ? onlyRow : undefined;
+  if (!partial && exportBlob.value && exportUrl.value) return;
   const backend =
     getSynthesisBackend(currentPlan.backendId) ?? getActiveSynthesisBackend();
   const selectedMode = mode.value;
@@ -406,16 +420,32 @@ async function renderPlan(onlyRow?: RowView) {
     return { lane, raw, targetId: effectiveRowSingerId(raw) };
   });
   const local = laneTargets.some(target => target.targetId !== null);
-  const partial = local && onlyRow;
   const order = playbackOrder(currentPlan.rowLanes, requests.length).filter(({ index }) =>
     !partial || (!partial.pureMusic && laneTargets[index].lane?.row_index === partial.index));
   const unsupportedIndex = order.find(({ index }) =>
     laneTargets[index].targetId === null && asDict(requests[index]).unsupportedThickness !== undefined)?.index ?? -1;
   if (unsupportedIndex >= 0) {
-    throw new Error(t('tool.unsupportedThickness') + ' · ' + asDict(requests[unsupportedIndex]).unsupportedThickness);
+    const reason = t('tool.unsupportedThickness') + ' · ' + asDict(requests[unsupportedIndex]).unsupportedThickness;
+    throw rowError(laneTargets[unsupportedIndex].lane?.row_index ?? unsupportedIndex, backend.name, reason);
   }
-  const valid = () => run === synthRun && selectedMode === mode.value && currentPlan === plan.value;
+  let failed = false;
+  const valid = () => !failed && run === synthRun && selectedMode === mode.value && currentPlan === plan.value;
   let timingsChanged = false;
+  async function cachedVoice(key: string, render: () => Promise<Blob>): Promise<DecodedWav> {
+    const cached = voiceCache.get(key);
+    if (cached) return cached;
+    const pending = pendingVoices.get(key);
+    if (pending) return pending;
+    const job = render().then(blob => blob.arrayBuffer()).then(decodeWavPcm16);
+    pendingVoices.set(key, job);
+    try {
+      const voice = await job;
+      voiceCache.set(key, voice);
+      return voice;
+    } finally {
+      pendingVoices.delete(key);
+    }
+  }
   const renderVoice = async (index: number) => {
     const request = requests[index];
     const { notes, pitch_notes, total_seconds } = asDict(request);
@@ -423,11 +453,11 @@ async function renderPlan(onlyRow?: RowView) {
     const row = lane && rows.value.find(item => item.index === lane.row_index);
     if (targetId === null) {
       const key = JSON.stringify(['backend', backend.id, request]);
-      const cached = voiceCache.get(key);
-      if (cached) return cached;
-      const decodedVoice = decodeWavPcm16(await (await backend.synthesizeRequest(request)).arrayBuffer());
-      voiceCache.set(key, decodedVoice);
-      return decodedVoice;
+      try {
+        return await cachedVoice(key, () => backend.synthesizeRequest(request));
+      } catch (error) {
+        throw rowError(lane?.row_index ?? index, backend.name, error);
+      }
     }
     const base = { notes, pitch_notes, total_seconds,
       midi_curve_200hz: row && samplePitch(row, Number(total_seconds)),
@@ -437,20 +467,11 @@ async function renderPlan(onlyRow?: RowView) {
       const payload = raw && id === targetId && singer?.kind === 'diffsinger'
         ? { ...base, ...timingPayload(raw, notes, singer) } : base;
       const key = JSON.stringify(['local', id, payload]);
-      const cached = voiceCache.get(key);
-      if (cached) return cached;
-      // A stopped preview may have left this exact phrase running on the worker.
-      const pending = pendingVoices.get(key);
-      if (pending) return pending;
-      const job = requestBackendSynthesis('singer-' + id, payload)
-        .then(blob => blob.arrayBuffer()).then(decodeWavPcm16);
-      pendingVoices.set(key, job);
       try {
-        const decodedVoice = await job;
-        voiceCache.set(key, decodedVoice);
-        return decodedVoice;
-      } finally {
-        pendingVoices.delete(key);
+        return await cachedVoice(key, () => requestBackendSynthesis('singer-' + id, payload));
+      } catch (error) {
+        const bank = (deps.localSingers?.value as LocalSinger[] | undefined)?.find(s => s.id === id);
+        throw rowError(lane?.row_index ?? index, bank?.name ?? 'singer-' + id, error);
       }
     }
     const slots = raw && localSlots.value.get(raw);
@@ -478,25 +499,43 @@ async function renderPlan(onlyRow?: RowView) {
   };
   const progressive = local && !partial && order.length > 0;
   if (progressive) preview = { samples: new Int16Array(), rate: 16000 };
-  // Start accompaniment alongside the first voice. Local workers consume one request at a time.
+  // Bound concurrent backend clients, and leave unsent phrases out of a cancelled run.
+  // Local workers render the first phrase here and stream the rest in timeline order.
+  async function renderInitialVoices() {
+    const count = local ? Math.min(1, order.length) : order.length;
+    const voices = new Array<DecodedWav>(count);
+    let cursor = 0;
+    async function worker() {
+      while (cursor < count && valid()) {
+        const pos = cursor++;
+        voices[pos] = await renderVoice(order[pos].index);
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(6, count) }, worker));
+    return voices;
+  }
+  const instruments = importOnly || selectedMode === 'beat' ? [] : currentPlan.instruments ?? [];
   const [voices, instrumentLanes, imported, beat] = await Promise.all([
-    Promise.all((local ? order.slice(0, 1) : order).map(item => renderVoice(item.index))),
-    synthesizeInstruments(importOnly || selectedMode === 'beat' ? [] : currentPlan.instruments ?? []),
-    withImport ? decodeGlobalAudio(asDict(projectDocument.value?.全局音频)) : undefined,
-    beatMode.value ? renderBeats(projectDocument.value?.声乐曲,normalizeBeatData(projectDocument.value?.打节拍),currentPlan.totalSamples) : undefined,
-  ]);
+    renderInitialVoices(),
+    synthesizeInstruments(partial ? instruments.filter(item => item.row_index === partial.index) : instruments, valid),
+    withImport && !partial ? decodeGlobalAudio(asDict(projectDocument.value?.全局音频)) : undefined,
+    beatMode.value && !partial ? renderBeats(projectDocument.value?.声乐曲,normalizeBeatData(projectDocument.value?.打节拍),currentPlan.totalSamples) : undefined,
+  ]).catch(error => {
+    failed = true;
+    throw error;
+  });
   if (!valid()) return;
   if (!beat && !imported && !order.length && !instrumentLanes.length) throw new Error(t('panel.emptyLanes'));
-  instrumentSoloSamples.clear();
+  if (!partial) instrumentSoloSamples.clear();
   for (const lane of instrumentLanes) instrumentSoloSamples.set(lane.row.row_index, lane.samples);
   const sampleRate = voices[0]?.sampleRate ?? 16000;
-  const mix = createMix(sampleRate, instrumentLanes, currentPlan, imported, beat);
+  const mix = createMix(sampleRate, instrumentLanes, currentPlan, imported, beat, !!partial);
   for (const [pos, item] of order.entries()) {
     if (!valid()) return;
     const voice = voices[pos] ?? await renderVoice(item.index);
     if (!valid()) return;
     for (const lane of currentPlan.rowLanes) {
-      if (lane.request_index !== item.index) continue;
+      if (lane.request_index !== item.index || (partial && lane.row_index !== partial.index)) continue;
       mix.add(lane, voice);
       markRowConverted(lane.row_index);
     }
@@ -622,7 +661,7 @@ async function playRow(row: RowView) {
     const partial = await ensureSynthesized(row);
     if (run !== synthRun) return;
     markRowConverted(row.index);
-    if (partial) synthInfo.value = t('status.synthesized');
+    const rowStatus = partial ? t('status.synthesized') : synthInfo.value;
     if (!context) throw new Error('AudioContext is not available');
     if (context.state === 'suspended') await context.resume();
     if (row.pureMusic) {
@@ -644,7 +683,7 @@ async function playRow(row: RowView) {
         soloRowIndex.value = row.index;
         currentTime.value = row.startSeconds;
         isPlaying.value = true;
-        statusText.value = synthInfo.value;
+        statusText.value = rowStatus;
         node.start(0);
         startMonitor();
         return;
@@ -663,7 +702,7 @@ async function playRow(row: RowView) {
     stopSource();
     stopMonitor();
     const total = rowBuffer.duration;
-    let offset = row.startSeconds;
+    let offset = partial ? 0 : row.startSeconds;
     let duration = Math.max(0, row.endSeconds - row.startSeconds);
     if (!(duration > 0) || offset >= total) {
       offset = 0;
@@ -678,11 +717,11 @@ async function playRow(row: RowView) {
     node.onended = () => {
       if (sourceNode === node) stopPlayback();
     };
-    playbackContextStart = context.currentTime - offset;
+    playbackContextStart = context.currentTime - (partial ? row.startSeconds : offset);
     soloRowIndex.value = row.index;
-    currentTime.value = offset;
+    currentTime.value = partial ? row.startSeconds : offset;
     isPlaying.value = true;
-    statusText.value = synthInfo.value;
+    statusText.value = rowStatus;
     node.start(0, offset, duration);
     startMonitor();
   } catch (error) {

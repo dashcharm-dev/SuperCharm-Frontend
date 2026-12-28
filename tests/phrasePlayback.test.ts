@@ -2,18 +2,23 @@
 import { ref } from 'vue';
 import { usePlayback } from '../src/composables/usePlayback';
 import { encodeWavPcm16, decodeWavPcm16 } from '../src/core/wav';
-import { requestBackendSynthesis } from '../src/bridge/api';
+import { requestBackendSynthesis, requestMidiSynthesis } from '../src/bridge/api';
 import type { RowView } from '../src/core/rows';
 
-vi.mock('../src/bridge/api', () => ({ requestBackendSynthesis: vi.fn() }));
-vi.mock('../src/core/backends/registry', () => ({ getSynthesisBackend: () => ({ id: 'test' }) }));
+vi.mock('../src/bridge/api', () => ({ requestBackendSynthesis: vi.fn(), requestMidiSynthesis: vi.fn() }));
+vi.mock('../src/core/backends/registry', () => ({
+  getSynthesisBackend: () => ({
+    id: 'test', name: 'SuperCharm',
+    synthesizeRequest: (request: unknown) => requestBackendSynthesis('test', request),
+  }),
+}));
 
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.resetAllMocks();
 });
 
-function setup(starts = [16000, 0]) {
+function setup(starts = [16000, 0], singerId: number | null = 1) {
   const startsAt: number[] = [];
   const buffers: Float32Array[] = [];
   const stopped = vi.fn();
@@ -44,18 +49,90 @@ function setup(starts = [16000, 0]) {
   const rows = ref(starts.map((start, index) => ({ index, notes: [], techniques: [],
     startSeconds: start / 16000, endSeconds: start / 16000 + 1 })));
   const exportBlob = ref<Blob | null>(null);
+  const currentTime = ref(0);
   const openPanel = vi.fn();
+  const synthInfo = ref('');
   const playback = usePlayback({
     plan, rows, exportBlob, openPanel, mode: ref('vocal'), techniqueView: ref('notes'),
-    t: (key: string) => key, effectiveRowSingerId: () => 1, rowUsesLocalSinger: () => true,
+    t: (key: string) => key === 'panel.synthesisRow' ? 'Row {row}' : key,
+    effectiveRowSingerId: () => singerId, rowUsesLocalSinger: () => singerId !== null,
     instrumentSoloSamples: new Map(), stopPreview: vi.fn(), rowConverting: ref(null),
     busy: ref(false), converting: ref(false), statusText: ref(''), beatMode: ref(false),
-    projectDocument: ref({}), diffSettings: ref({}), exportUrl: ref(null), synthInfo: ref(''),
+    projectDocument: ref({}), diffSettings: ref({}), exportUrl: ref(null), synthInfo,
     mixedSamplesCache: ref(null), waveformVersion: ref(0), convertedRows: ref({}),
-    currentTime: ref(0), soloRowIndex: ref(null), isPlaying: ref(false),
+    currentTime, soloRowIndex: ref(null), isPlaying: ref(false),
   });
-  return { playback, request, pending, finish, startsAt, stopped, exportBlob, openPanel, rows, buffers };
+  return { playback, request, pending, finish, startsAt, stopped, exportBlob, openPanel, rows, buffers, currentTime, plan, synthInfo };
 }
+
+it('renders only the selected SuperCharm lane, preserving its timeline position', async () => {
+  const x = setup([16000, 16000], null);
+  const row = x.rows.value[1] as unknown as RowView;
+  const run = x.playback.playRow(row);
+  expect(x.request).toHaveBeenCalledTimes(1);
+  expect(x.request.mock.calls[0][1]).toMatchObject({ notes: [{ midi: 61 }] });
+  x.finish();
+  await run;
+  expect(x.openPanel).not.toHaveBeenCalled();
+  expect(x.buffers[0]).toHaveLength(16000);
+  expect(x.currentTime.value).toBe(1);
+  const all = x.playback.convertAll();
+  x.finish();
+  await all;
+  const mix = x.exportBlob.value!;
+  const summary = x.synthInfo.value;
+  expect(summary).toContain('32000');
+  const wav = decodeWavPcm16(await mix.arrayBuffer());
+  expect(wav.samples[16000]).toBeGreaterThan(1500);
+  await x.playback.playRow(row);
+  expect(x.buffers[1]).toEqual(x.buffers[0]);
+  expect(x.exportBlob.value).toBe(mix);
+  expect(x.synthInfo.value).toBe(summary);
+  expect(x.request).toHaveBeenCalledTimes(2);
+});
+
+it('isolates a MIDI solo and reports the affected row on failure', async () => {
+  const x = setup([0, 0], null);
+  Object.assign(x.plan.value, { instruments: [0, 1].map(index => ({
+    row_index: index, bpm: 120, slots: [{ program: index, slot_index: 0 }], notes: [],
+  })) });
+  vi.mocked(requestMidiSynthesis).mockRejectedValue(new Error('unavailable'));
+  await x.playback.playRow({ ...x.rows.value[1], pureMusic: true } as unknown as RowView);
+  expect(x.request).not.toHaveBeenCalled();
+  expect(requestMidiSynthesis).toHaveBeenCalledTimes(1);
+  expect(requestMidiSynthesis).toHaveBeenCalledWith(expect.objectContaining({ program: 1 }));
+  expect(x.openPanel.mock.calls.flat().join(' ')).toMatch(/Row 2.*MIDI.*unavailable/s);
+});
+
+it('identifies the failing project row and keeps the original diagnostic', async () => {
+  const x = setup([16000, 0], null);
+  x.request.mockRejectedValueOnce(new Error('missing phone for note n7'));
+  await x.playback.convertRow(x.rows.value[1] as unknown as RowView);
+  expect(x.openPanel).toHaveBeenCalledWith('panel.synthesizeFailed', 'Row 2 · SuperCharm\nmissing phone for note n7');
+  expect(x.exportBlob.value).toBeNull();
+});
+
+it('shares an in-flight SuperCharm request between identical lanes without dropping either voice', async () => {
+  const x = setup([0, 0], null);
+  x.plan.value.requests[1] = x.plan.value.requests[0];
+  const run = x.playback.convertAll();
+  expect(x.request).toHaveBeenCalledTimes(1);
+  x.finish();
+  await run;
+  expect(decodeWavPcm16(await x.exportBlob.value!.arrayBuffer()).samples[0]).toBeGreaterThan(1500);
+});
+
+it('bounds native clients and stops submitting queued rows on cancellation', async () => {
+  const x = setup(Array.from({ length: 20 }, (_, i) => i * 16000), null);
+  const run = x.playback.convertAll();
+  expect(x.pending).toHaveLength(6);
+  x.playback.cancelConvert();
+  while (x.pending.length) x.finish();
+  await run;
+  expect(x.request).toHaveBeenCalledTimes(6);
+  expect(x.exportBlob.value).toBeNull();
+  expect(x.openPanel).not.toHaveBeenCalled();
+});
 
 it('plays a finished prefix in timeline order before the final WAV exists', async () => {
   const x = setup();

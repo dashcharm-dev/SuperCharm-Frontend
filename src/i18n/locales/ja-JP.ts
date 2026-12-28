@@ -453,6 +453,7 @@ export default {
   'status.sample': 'サンプル',
   'panel.importTips': 'インポート通知',
   'panel.openFailed': '開けませんでした',
+  'panel.synthesisRow': '{row} 行目',
   'panel.synthesizeFailed': '合成に失敗しました',
   'panel.play': '再生',
   'panel.playHint': '先に「アップロード」から .dsc プロジェクトファイルをインポートしてください。',

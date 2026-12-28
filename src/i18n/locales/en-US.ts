@@ -454,6 +454,7 @@ export default {
   'status.sample': 'samples',
   'panel.importTips': 'Import notes',
   'panel.openFailed': 'Open failed',
+  'panel.synthesisRow': 'Row {row}',
   'panel.synthesizeFailed': 'Synthesis failed',
   'panel.play': 'Play',
   'panel.playHint': 'Click “Upload” first to import a .dsc project.',

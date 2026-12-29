@@ -624,13 +624,17 @@ async function playAll() {
     if (context.state === 'suspended') await context.resume();
     if (!decodedBuffer && exportBlob.value) {
       const data = await exportBlob.value.arrayBuffer();
-      decodedBuffer = await context.decodeAudioData(data.slice(0));
+      const decoded = await context.decodeAudioData(data);
+      if (run !== synthRun) return;
+      decodedBuffer = decoded;
     }
     if (!decodedBuffer) throw new Error(t('panel.emptyLanes'));
+    const output = deps.showAudio ? await deps.showAudio(context, decodedBuffer) : decodedBuffer;
+    if (run !== synthRun) return;
     stopSource();
     stopMonitor();
     const node = context.createBufferSource();
-    node.buffer = decodedBuffer;
+    node.buffer = output;
     node.connect(context.destination);
     sourceNode = node;
     node.onended = () => {

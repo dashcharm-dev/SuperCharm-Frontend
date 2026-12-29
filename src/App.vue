@@ -10,6 +10,7 @@ import { editableStages, parseDscText } from './core/dsc';
 import { PITCH_GRID, pitchFunction, trillPhase } from './core/pitchCurve';
 import PlaybackRows from './components/PlaybackRows.vue';
 import ThemeSwitch from './ThemeSwitch.vue';
+import { showAudio } from './core/showAudio';
 import TimbreGrab from './TimbreGrab.vue';
 import { saveTemporary } from './core/tempProject';
 import { getEyePresets } from './core/autocompose';
@@ -2429,6 +2430,7 @@ function insertLyric(text: string) {
 
 
 const playback = usePlayback({
+  showAudio,
   localSingers, rowSingers, saveTempProject,
   activeRow,
   activeRowIndex,

@@ -1,13 +1,12 @@
 ﻿<script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { maskSize, videoPosition, videoSync } from './core/videoMask';
+import { maskSize, SHOW_OFFSET_MS as offset, videoPosition, videoSync } from './core/videoMask';
 
 const props = defineProps<{ playing: boolean; time: number }>();
 const emit = defineEmits<{ ready: [] }>();
 const video = ref<HTMLVideoElement>();
 const frame = ref<SVGImageElement>();
 const error = ref('');
-const offset = 80;
 const duration = ref(0);
 const visible = ref(false);
 const width = ref(1);

@@ -1,3 +1,6 @@
+// The instrumental was separated from the same video. Keep both on one clock.
+export const SHOW_OFFSET_MS = 80;
+
 // Positive offsets delay the first video frame relative to project audio.
 export function videoPosition(time: number, offsetMs: number, duration: number) {
   const position = time - offsetMs / 1000;

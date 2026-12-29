@@ -8,6 +8,7 @@ import { audioUrl, normalizeAudio } from './core/globalAudio';
 import { requestHealth, requestMidiSynthesis } from './bridge/api';
 import { editableStages, parseDscText } from './core/dsc';
 import { PITCH_GRID, pitchFunction, trillPhase } from './core/pitchCurve';
+import PlaybackRows from './components/PlaybackRows.vue';
 import ThemeSwitch from './ThemeSwitch.vue';
 import TimbreGrab from './TimbreGrab.vue';
 import { saveTemporary } from './core/tempProject';
@@ -1277,32 +1278,25 @@ const playheadX = computed<number | null>(() => {
   return ((time - row.startSeconds) / row.beatSeconds) * beatWidth.value;
 });
 
-const playingRowIndices = computed<Set<number>>(() => {
-  const set = new Set<number>();
-  if (!isPlaying.value) return set;
+const playingPositions = computed<readonly number[]>(() => {
+  if (!isPlaying.value) return [];
   if (soloRowIndex.value !== null) {
-    set.add(soloRowIndex.value);
-    return set;
+    const pos = rows.value.findIndex(row => row.index === soloRowIndex.value);
+    return pos < 0 ? [] : [pos];
   }
-  const time = currentTime.value;
-  for (const row of rows.value) {
-    if (row.endSeconds <= row.startSeconds) continue;
-    if (time >= row.startSeconds && time < row.endSeconds) set.add(row.index);
-  }
-  return set;
+  return playback.timeline.value(currentTime.value);
 });
+const playingRows = computed(() => playingPositions.value.map(i => rows.value[i]));
+const playingRowIndices = computed(() => new Set(playingRows.value.map(row => row.index)));
 
 // Keep simultaneous lyrics together above the editor instead of splitting
 // them across the piano roll. Both lists retain the original row order.
 const chorusEnd = computed(() => {
   const selected = activeRowIndex.value;
   if (!followPlayback.value || selected < 0 || playingRowIndices.value.size < 2) return -1;
-  const first = rows.value.findIndex(row => playingRowIndices.value.has(row.index));
-  if (first < 0 || first > selected) return -1;
-  for (let i = rows.value.length - 1; i >= selected; i--) {
-    if (playingRowIndices.value.has(rows.value[i].index)) return i;
-  }
-  return -1;
+  const positions = playingPositions.value;
+  const last = positions[positions.length - 1];
+  return positions[0] <= selected && selected <= last ? last : -1;
 });
 const rowsBefore = computed(() => {
   if (activeRowIndex.value === -1) return rows.value;
@@ -1343,35 +1337,22 @@ watch([followedRows, activeRowIndex], async ([indices], _, cleanup) => {
   window.addEventListener('resize', align);
 });
 
-const playingMarkers = computed<Record<number, { kind: 'arrow' | 'underline'; percent: number }>>(
-  () => {
-    const out: Record<number, { kind: 'arrow' | 'underline'; percent: number }> = {};
-    if (!isPlaying.value) return out;
-    const time = currentTime.value;
-    if (soloRowIndex.value !== null) {
-      const row = rows.value.find((item) => item.index === soloRowIndex.value);
-      if (row && !row.pureMusic) {
-        out[row.index] = {
-          kind: 'arrow',
-          percent: row.summary ? karaokeProgress(row, time) * 100 : 0,
-        };
-      }
-      return out;
-    }
-    const active = rows.value
-      .filter(
-        (row) => !row.pureMusic && row.summary && time >= row.startSeconds && time < row.endSeconds,
-      )
-      .slice(0, 5);
-    active.forEach((row, index) => {
-      out[row.index] = {
-        kind: index === 0 ? 'arrow' : 'underline',
-        percent: karaokeProgress(row, time) * 100,
-      };
-    });
-    return out;
-  },
-);
+// The score markers and subtitle fill share the same progress calculation.
+const vocalProgress = computed(() => {
+  const time = currentTime.value;
+  const progress = new Map<number, number>();
+  for (const row of playingRows.value) {
+    if (row.summary && !row.pureMusic) progress.set(row.index, karaokeProgress(row, time));
+  }
+  return progress;
+});
+
+const markerRows = computed(() => playingRows.value
+  .filter(row => row.summary && !row.pureMusic).slice(0, 5).map(row => row.index));
+
+function markerProgress(index: number) {
+  return vocalProgress.value.get(index) ?? 0;
+}
 
 function rowWaiting(row: RowView): boolean {
   if (rowConverting.value === row.index) return true;
@@ -1397,20 +1378,12 @@ const karaokeRows = computed(() => {
     if (!row) return [];
     return [{ row, progress: row.summary ? karaokeProgress(row, time) : 0 }];
   }
-  const active = rows.value
-    .filter(
-      (row) =>
-        (row.summary || row.pureMusic) &&
-        row.endSeconds > row.startSeconds &&
-        time >= row.startSeconds &&
-        time < row.endSeconds,
-    )
-    .slice(0, 5);
+  const active = playingRows.value.filter(row => row.summary || row.pureMusic).slice(0, 5);
   return active.map((row) => ({
     row,
     progress: row.pureMusic
       ? (time - row.startSeconds) / (row.endSeconds - row.startSeconds)
-      : karaokeProgress(row, time),
+      : vocalProgress.value.get(row.index) ?? 0,
   }));
 });
 
@@ -2878,53 +2851,9 @@ const markerEditorBindings = computed(() => ({
     </div>
     <br />
 
-    <div id="_111" class="rows-list" :class="{ centered: activeRowIndex === -1 }">
-      <div
-        v-for="(row, idx) in rowsBefore"
-        :key="row.index"
-        :data-playback-row="row.index"
-        class="row-line"
-      >
-        <span
-          class="row-lyric"
-          :class="{ 'row-playing': playingRowIndices.has(row.index) }"
-          @click="selectRow(idx)"
-        >
-          {{ rowText(row) }}
-          <template v-if="playingMarkers[row.index]">
-            <img
-              v-if="playingMarkers[row.index].kind === 'arrow'"
-              src="/_798.png"
-              class="row-play-arrow"
-              :style="{ left: `${playingMarkers[row.index].percent}%` }"
-              alt=""
-            />
-            <img
-              v-else
-              src="/_799.png"
-              class="row-play-underline"
-              :style="{ left: `${playingMarkers[row.index].percent}%` }"
-              alt=""
-            />
-          </template>
-        </span>
-        <span
-          v-if="rowWaiting(row)"
-          class="row-waiting"
-          :title="t('editor.waitingSynthesis')"
-          inert
-        >
-          <img src="/_607.png" alt="" />
-        </span>
-        <img
-          src="/_480.png"
-          class="row-speaker"
-          :title="t('editor.playRow')"
-          alt=""
-          inert
-        />
-      </div>
-    </div>
+    <PlaybackRows id="_111" :class="{ centered: activeRowIndex === -1 }" :rows="rowsBefore" :start="0"
+      :active="playingRowIndices" :markers="markerRows" :progress="markerProgress"
+      :waiting="rowWaiting" :text="rowText" @select="selectRow" />
     <br />
 
     <div v-show="showLyricsBlock" ref="lyricsBlockRef" class="lyrics-block">
@@ -3115,54 +3044,10 @@ const markerEditorBindings = computed(() => ({
       </template>
     </div>
 
-    <div id="_248" class="rows-list rows-after">
-      <div
-        v-for="(row, idx) in rowsAfter"
-        :key="row.index"
-        :data-playback-row="row.index"
-        class="row-line"
-      >
-        <span
-          class="row-lyric"
-          :class="{ 'row-playing': playingRowIndices.has(row.index) }"
-          @click="selectRow(afterStart + idx)"
-        >
-          {{ rowText(row) }}
-          <template v-if="playingMarkers[row.index]">
-            <img
-              v-if="playingMarkers[row.index].kind === 'arrow'"
-              src="/_798.png"
-              class="row-play-arrow"
-              :style="{ left: `${playingMarkers[row.index].percent}%` }"
-              alt=""
-            />
-            <img
-              v-else
-              src="/_799.png"
-              class="row-play-underline"
-              :style="{ left: `${playingMarkers[row.index].percent}%` }"
-              alt=""
-            />
-          </template>
-        </span>
-        <span
-          v-if="rowWaiting(row)"
-          class="row-waiting"
-          :title="t('editor.waitingSynthesis')"
-          inert
-        >
-          <img src="/_607.png" alt="" />
-        </span>
-        <img
-          src="/_480.png"
-          class="row-speaker"
-          :title="t('editor.playRow')"
-          alt=""
-          inert
-        />
-      </div>
+    <PlaybackRows id="_248" class="rows-after" :rows="rowsAfter" :start="afterStart"
+      :active="playingRowIndices" :markers="markerRows" :progress="markerProgress"
+      :waiting="rowWaiting" :text="rowText" @select="selectRow" />
     </div>
-</div>
     <div v-if="isPlaying" ref="playbackBar" class="playback-bar">
       <div class="playback-lines" :style="{ '--voices': Math.max(1, karaokeRows.length) }">
         <div v-for="item in karaokeRows" :key="item.row.index" class="playback-line">

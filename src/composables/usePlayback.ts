@@ -20,7 +20,8 @@ import { downloadBlob, saveLegacyTextFile } from '../core/download';
 import { getActiveG2PEngine } from '../core/g2p/registry';
 import { getActiveSynthesisBackend, getSynthesisBackend } from '../core/backends/registry';
 import { mixInstrumentRow } from '../core/midi';
-import { nextTick, watch, type Ref } from 'vue';
+import { computed, nextTick, watch, type Ref } from 'vue';
+import { createPlaybackTimeline } from '../core/playbackTimeline';
 import { normalizeBeatData } from '../core/beatData';
 import { parseDscText } from '../core/dsc';
 import { requestBackendSynthesis, requestHealth, requestMidiSynthesis } from '../bridge/api';
@@ -34,6 +35,7 @@ export function usePlayback(deps: PlaybackDeps) {
   const activeRow = deps.activeRow as Ref<RowView | null>;
   const plan = deps.plan as Ref<BackendPlan | null>;
   const rows = deps.rows as Ref<RowView[]>;
+  const timeline = computed(() => createPlaybackTimeline(rows.value));
   const instrumentSoloSamples = deps.instrumentSoloSamples as Map<number, Float64Array>;
   const projectDocument = deps.projectDocument as Ref<Record<string, unknown> | null>;
   const mixedSamplesCache = deps.mixedSamplesCache as Ref<Int16Array | null>;
@@ -71,19 +73,12 @@ function ensureAudioContext(): AudioContext | null {
 function autoExpandIfNeeded(time: number) {
   if (!autoExpand.value || !isPlaying.value) return;
   let first = -1;
-  let last = -1;
-  for (let i = 0; i < rows.value.length; i += 1) {
-    const row = rows.value[i];
-    if (row.notes.length === 0) continue;
-    if (time >= row.startSeconds && time < row.endSeconds) {
-      if (first === -1) first = i;
-      last = i;
-    }
+  for (const i of timeline.value(time)) {
+    if (!rows.value[i].notes.length) continue;
+    if (activeRowIndex.value === i) return;
+    if (first < 0) first = i;
   }
-  if (first === -1) return;
-  if (activeRowIndex.value < first || activeRowIndex.value > last) {
-    activeRowIndex.value = first;
-  }
+  if (first >= 0) activeRowIndex.value = first;
 }
 
 function startMonitor() {
@@ -971,5 +966,5 @@ function isEnlargedSlider(target: EventTarget | null) {
 
 watch(activeRowIndex, resetSlider);
 
-  return { autoExpandIfNeeded, cancelConvert, cancelSynthesis, checkBackend, clearExport, convertAll, convertRow, downloadAutoInstrument, downloadMidi, downloadProject, downloadSimplifiedProject, downloadSongFilterImage, downloadUfdata, downloadWav, enlargedSlider, ensureAudioContext, ensureSynthesized, exportWav, enlargeSlider, isEnlargedSlider, markAllRowsConverted, markRowConverted, onPickFile, openProjectFile, onSliderTap, playAll, playRow, projectBaseName, rawRowAt, resetSlider, runAutoCompose, sliderStep, startMonitor, stopMonitor, stopPlayback, stopSource, synthesizeInstruments, toggleActiveRowPlay };
+  return { timeline, autoExpandIfNeeded, cancelConvert, cancelSynthesis, checkBackend, clearExport, convertAll, convertRow, downloadAutoInstrument, downloadMidi, downloadProject, downloadSimplifiedProject, downloadSongFilterImage, downloadUfdata, downloadWav, enlargedSlider, ensureAudioContext, ensureSynthesized, exportWav, enlargeSlider, isEnlargedSlider, markAllRowsConverted, markRowConverted, onPickFile, openProjectFile, onSliderTap, playAll, playRow, projectBaseName, rawRowAt, resetSlider, runAutoCompose, sliderStep, startMonitor, stopMonitor, stopPlayback, stopSource, synthesizeInstruments, toggleActiveRowPlay };
 }

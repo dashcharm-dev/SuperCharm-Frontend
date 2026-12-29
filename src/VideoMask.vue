@@ -13,7 +13,7 @@ const visible = ref(false);
 const width = ref(1);
 const height = ref(1);
 const canvas = document.createElement('canvas');
-const ctx = canvas.getContext('2d', { alpha: false });
+const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
 const controller = new AbortController();
 let url = '';
 let callback = 0;
@@ -88,7 +88,6 @@ function ready() {
   if (!v || !ctx || !Number.isFinite(v.duration) || !v.videoWidth) return fail();
   duration.value = v.duration;
   [canvas.width, canvas.height] = maskSize(v.videoWidth, v.videoHeight);
-  ctx.filter = 'invert(1)';
   if (!callback) nextFrame();
   sync();
 }
@@ -136,7 +135,8 @@ watch(() => props.time, sync);
   <svg width="0" height="0" class="theme-filters" aria-hidden="true">
     <defs>
       <mask id="mv-luma" maskUnits="userSpaceOnUse" x="0" y="0" :width="width" :height="height">
-        <image ref="frame" :width="width" :height="height" preserveAspectRatio="xMidYMid meet" />
+        <image ref="frame" :width="width" :height="height" preserveAspectRatio="xMidYMid meet"
+          style="filter: invert(1)" />
       </mask>
     </defs>
   </svg>

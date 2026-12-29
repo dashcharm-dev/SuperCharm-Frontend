@@ -142,6 +142,27 @@ describe('rows view model', () => {
     expect(viewYToPitchExact(y, STAFF_SCROLL_ROW_DEFAULT)).toBeCloseTo(60.5, 9);
   });
 
+  it('holds subtitle progress across silent gaps and refreshes cached text widths', () => {
+    const row = buildRowViews(parseDscText(JSON.stringify(sampleProject))).rows[0];
+    const note = row.notes[0];
+    row.startSeconds = 0;
+    row.endSeconds = 3;
+    row.summary = 'ab';
+    row.notes = [
+      { ...note, display: 'a', summaryStart: 0, summaryEnd: 1, startSeconds: 0, endSeconds: 1 },
+      { ...note, display: '', summaryStart: 1, summaryEnd: 1, startSeconds: 1, endSeconds: 2 },
+      { ...note, display: 'b', summaryStart: 1, summaryEnd: 2, startSeconds: 2, endSeconds: 3 },
+    ];
+    expect(karaokeProgress(row, 1.5)).toBeCloseTo(0.5);
+    row.summary = '字b';
+    expect(karaokeProgress(row, 1.5)).toBeCloseTo(1 / 1.55);
+    row.summary = '🍎b';
+    row.notes[0].summaryEnd = 2;
+    row.notes[2].summaryStart = 2;
+    row.notes[2].summaryEnd = 3;
+    expect(karaokeProgress(row, 2.5)).toBeCloseTo(0.75);
+  });
+
   it('advances karaoke progress across notes', () => {
     const project = parseDscText(JSON.stringify(sampleProject));
     const row = buildRowViews(project).rows[0];

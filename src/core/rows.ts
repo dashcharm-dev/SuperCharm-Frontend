@@ -396,20 +396,32 @@ export function charWeight(ch: string): number {
   return /[\u2E80-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/.test(ch) ? 1 : 0.55;
 }
 
+const lyricWidths = new WeakMap<RowView, { text: string; prefix: number[] }>();
+
+function lyricPrefix(row: RowView) {
+  const text = row.summary;
+  const cached = lyricWidths.get(row);
+  if (cached?.text === text) return cached.prefix;
+  const prefix = [0];
+  let total = 0;
+  for (const ch of text) {
+    // Note offsets use UTF-16 indices, including both units of a surrogate pair.
+    if (ch.length === 2) prefix.push(total);
+    total += charWeight(ch);
+    prefix.push(total);
+  }
+  lyricWidths.set(row, { text, prefix });
+  return prefix;
+}
+
 export function karaokeProgress(row: RowView, timeSeconds: number): number {
   if (!row.summary) return 0;
-  const weights: number[] = [];
-  let total = 0;
-  for (const ch of row.summary) {
-    const weight = charWeight(ch);
-    weights.push(weight);
-    total += weight;
-  }
+  const prefix = lyricPrefix(row);
+  const total = prefix[prefix.length - 1];
   if (total <= 0) return 0;
-  const prefix: number[] = [0];
-  for (const weight of weights) prefix.push(prefix[prefix.length - 1] + weight);
   const time = Math.max(row.startSeconds, Math.min(row.endSeconds, timeSeconds));
   if (time >= row.endSeconds) return 1;
+  let completed = 0;
   for (const note of row.notes) {
     if (!note.display) continue;
     if (time < note.startSeconds) break;
@@ -420,6 +432,7 @@ export function karaokeProgress(row: RowView, timeSeconds: number): number {
       const frac = Math.max(0, Math.min(1, (time - note.startSeconds) / duration));
       return Math.max(0, Math.min(1, (start + (end - start) * frac) / total));
     }
+    completed = prefix[note.summaryEnd] ?? completed;
   }
-  return 0;
+  return completed / total;
 }

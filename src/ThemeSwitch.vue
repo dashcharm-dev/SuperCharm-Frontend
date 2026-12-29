@@ -2,7 +2,7 @@
 import VideoMask from './VideoMask.vue';
 
 defineProps<{ playing: boolean; time: number }>();
-defineEmits<{ project: [file: File] }>();
+defineEmits<{ ready: [] }>();
 </script>
 
 <template>
@@ -18,7 +18,7 @@ defineEmits<{ project: [file: File] }>();
       </filter>
     </defs>
   </svg>
-  <VideoMask :playing="playing" :time="time" @project="$emit('project', $event)" />
+  <VideoMask :playing="playing" :time="time" @ready="$emit('ready')" />
   <button type="button" class="theme-switch" disabled title="日夜模式由视频控制" aria-label="日夜模式由视频控制">
     <svg viewBox="0 0 24 24" width="21" height="21" stroke="currentColor" stroke-width="1.8"
       stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true">

@@ -1,16 +1,16 @@
 <script setup lang="ts">
 import { computed, unref, defineAsyncComponent, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue';
-import { locale, localeOptions, setLocale, t } from './i18n';
-import type { Locale, MessageKey } from './i18n';
+import { locale, t } from './i18n';
+import type { MessageKey } from './i18n';
 import './core/plugins';
 import { playbackScrollDelta, slidePlayback } from './core/playbackScroll';
 import { audioUrl, normalizeAudio } from './core/globalAudio';
 import { requestHealth, requestMidiSynthesis } from './bridge/api';
-import { editableStages } from './core/dsc';
+import { editableStages, parseDscText } from './core/dsc';
 import { PITCH_GRID, pitchFunction, trillPhase } from './core/pitchCurve';
 import ThemeSwitch from './ThemeSwitch.vue';
 import TimbreGrab from './TimbreGrab.vue';
-import { clearTemporary, readTemporary, saveTemporary } from './core/tempProject';
+import { saveTemporary } from './core/tempProject';
 import { getEyePresets } from './core/autocompose';
 import type { EyeConfig } from './core/autocompose';
 import { DEFAULT_BEAT_CONFIG } from './core/defaultBeatConfig';
@@ -103,19 +103,7 @@ const BACKGROUND_OPTIONS: { value: string; labelKey: MessageKey }[] = [
   { value: 'contain@_17.png', labelKey: 'background.beauty4' },
 ];
 
-const MODE_OPTIONS: { value: string; labelKey: MessageKey }[] = [
-  { value: 'vocal', labelKey: 'mode.vocal' },
-  { value: 'vocal_with_import', labelKey: 'mode.vocalWithImport' },
-  { value: 'import_global_audio', labelKey: 'mode.importGlobalAudio' },
-  { value: 'instrument', labelKey: 'mode.instrument' },
-  { value: 'beat', labelKey: 'mode.beat' },
-  { value: 'modification', labelKey: 'mode.modification' },
-  { value: 'vocal_and_beat', labelKey: 'mode.vocalAndBeat' },
-  { value: 'vocal_and_modification', labelKey: 'mode.vocalAndModification' },
-  { value: 'vocal_and_instrument', labelKey: 'mode.vocalAndInstrument' },
-  { value: 'instrument_with_import', labelKey: 'mode.instrumentWithImport' },
-  { value: 'vocal_instrument_import', labelKey: 'mode.vocalInstrumentImport' },
-];
+
 
 const TECHNIQUE_ITEMS: { key: string; icon: string; labelKey: MessageKey }[] = [
   { key: 'frequency', icon: '/_806.png', labelKey: 'technique.frequency' },
@@ -224,55 +212,6 @@ const welcomeError = ref(false);
 const welcomeProgress = ref(0);
 const welcomeErrorMessage = ref('');
 const background = ref<string>(BACKGROUND_OPTIONS[0].value);
-const backgroundInput = ref<HTMLInputElement | null>(null);
-const localBackground = ref('');
-let backgroundRevision = 0;
-
-function selectBackground(event: Event) {
-  const select = event.target as HTMLSelectElement;
-  if (select.value === 'choose') {
-    // Cancelling the system picker must leave the current image selected.
-    select.value = background.value;
-    backgroundInput.value?.click();
-    return;
-  }
-  if (select.value === 'local') return;
-  backgroundRevision++;
-  background.value = select.value;
-  clearLocalBackground();
-}
-
-function clearLocalBackground() {
-  if (localBackground.value) URL.revokeObjectURL(localBackground.value);
-  localBackground.value = '';
-}
-
-async function loadLocalBackground(event: Event) {
-  const input = event.target as HTMLInputElement;
-  const file = input.files?.[0];
-  input.value = '';
-  if (!file) return;
-  const revision = ++backgroundRevision;
-  const url = URL.createObjectURL(file);
-  try {
-    const image = new Image();
-    image.src = url;
-    await image.decode();
-    if (revision !== backgroundRevision) return;
-    clearLocalBackground();
-    localBackground.value = url;
-    background.value = 'local';
-  } catch {
-    if (revision === backgroundRevision) openPanel(t('toolbar.background'), t('background.invalid'));
-  } finally {
-    if (localBackground.value !== url) URL.revokeObjectURL(url);
-  }
-}
-
-onBeforeUnmount(() => {
-  backgroundRevision++;
-  clearLocalBackground();
-});
 const songTitle = ref('');
 const fileInfoOpen = ref(false);
 const fileAuthor = ref('');
@@ -467,9 +406,9 @@ function applyLyricWithG2P(row: Record<string, unknown>, text: string, lang: str
 
 const rows = ref<RowView[]>([]);
 const activeRowIndex = ref(0);
-const mobileToolsOpen = ref(false);
 const autoExpand = ref(true);
-const followPlayback = ref(false);
+const followPlayback = ref(true);
+const videoReady = ref(false);
 const techniqueHeight = ref(100);
 const techniqueView = ref('techniques');
 const rawDataVersion = ref(0);
@@ -565,8 +504,6 @@ const {
   roleSelectValue,
   selectSuperCharmTimbre: chooseOriginal,
   selectLocalSinger: chooseLocal,
-  discoverSingers,
-  discoverDiffSettings,
   onDiffSettingChange,
 } = useLocalSingers({
   activeRow,
@@ -1559,16 +1496,6 @@ function deleteRow() {
   saveTempProject();
 }
 
-async function addSentence() {
-  finishPendingLyrics();
-  // A blank project already contains its first editable row.
-  if (!activeRow.value || activeRow.value.notes.length || activeRowLyric.value.trim()) insertRow();
-  await nextTick();
-  if (lyricInput.value === document.activeElement) onLyricFocus();
-  else focusLyric();
-  lyricInput.value?.scrollIntoView({ block: 'center', inline: 'nearest' });
-}
-
 function insertRow() {
   finishPendingLyrics();
   const rawRows = rawRowsArray();
@@ -1806,11 +1733,13 @@ async function runStartup() {
   }, 25);
   const g2pEngine = getActiveG2PEngine();
   const backend = getActiveSynthesisBackend();
-  const [healthResult, g2pResult] = await Promise.allSettled([
+  const [healthResult, g2pResult, scoreResult] = await Promise.allSettled([
     backend.health ? backend.health() : requestHealth(),
     g2pEngine.init(),
-    discoverSingers(),
-    discoverDiffSettings(),
+    fetch('/show/score.dsc').then(async response => {
+      if (!response.ok) throw new Error('找不到合并后的 Bad Apple!! 工程');
+      return parseDscText(await response.text());
+    }),
   ]);
   window.clearInterval(ticker);
   const elapsed = Date.now() - started;
@@ -1838,15 +1767,25 @@ async function runStartup() {
         : String(g2pResult.reason);
     return;
   }
-  if (backendStatus.value === 'offline' && localSingers.value.length) {
-    singerId.value = localSingers.value[0].id;
-  }
-  restoreAvatarSettings();
-  const savedTemplate = await loadTempProject();
-  if (savedTemplate) {
-    applyProjectDocument(savedTemplate, { resetHistory: true });
-  } else {
-    initializeBlankProject(true);
+  try {
+    if (scoreResult.status === 'rejected') throw scoreResult.reason;
+    const project = scoreResult.value;
+    const tone = Array.isArray(project.音色) && project.音色.find(t => t.名称 === '女生1');
+    if (!tone || !Array.isArray(project.声乐曲)) throw new Error('节目工程缺少女生1音色或声乐曲');
+    project.歌曲名称 = 'Bad Apple!!';
+    project.音色 = [tone];
+    for (const row of project.声乐曲) {
+      row.角色 = ['女生1', '', '', ''];
+      row.本行声库 = { kind: 'supercharm' };
+    }
+    singerId.value = -1;
+    showAvatar.value = false;
+    applyProjectDocument(project, { fileName: 'Bad Apple!! - Main + Harm.dsc', resetHistory: false });
+    if (!plan.value?.requests.length || plan.value.backendId !== 'supercharm') throw new Error('无法生成 SuperCharm 节目播放计划');
+  } catch (error) {
+    welcomeError.value = true;
+    welcomeErrorMessage.value = String(error);
+    return;
   }
   welcomeProgress.value = 100;
   await wait(120);
@@ -1854,7 +1793,7 @@ async function runStartup() {
 }
 
 function dismissWelcome() {
-  welcomeDismissed.value = true;
+  window.location.reload();
 }
 
 const timbreSelected = computed(() => timbrePanel.value.list[timbrePanel.value.selected] ?? null);
@@ -2108,7 +2047,6 @@ const {
   toneUpload,
   toneClipboard,
   showAvatar,
-  restoreAvatarSettings,
   saveTimbreSettings,
   openTimbrePanel,
   auditionTone,
@@ -2170,33 +2108,6 @@ const {
   openPanel,
 });
 
-const avatar = computed(() => {
-  void rawDataVersion.value;
-  if (!showAvatar.value) return '';
-  if (toolPanel.value === 'timbre') {
-    const singer = selectedSinger.value;
-    if (singerId.value !== -1) {
-      return singer?.portrait ? `/api/singers/${singer.id}/portrait` : '';
-    }
-  } else {
-    const localId = effectiveRowSingerId(currentRawRow());
-    if (localId !== null) {
-      const bank = localSingers.value.find(s => s.id === localId);
-      return bank?.portrait ? `/api/singers/${bank.id}/portrait` : '';
-    }
-  }
-  const tones = projectDocument.value?.['音色'];
-  const selected = toolPanel.value === 'timbre' ? timbreSelected.value :
-    Array.isArray(tones) ? tones.find(tone => tone.名称 === activeRow.value?.role) ?? tones[0] : null;
-  return selected?.头像 ? 'data:image/png;base64,' + selected.头像 : (selected ? '/_742/_751.png' : '');
-});
-const avatarStyle = computed(() => ({
-  opacity: timbrePanel.value.opacity,
-  filter: 'brightness(' + (1 + timbrePanel.value.whitening) + ') var(--avatar-tone, )',
-  width: (30 * Number(timbrePanel.value.avatarZoom ?? 1)) + 'vw',
-  right: (-Number(timbrePanel.value.avatarOffsetX ?? 0)) + 'vw',
-  top: (10 + Number(timbrePanel.value.avatarOffsetY ?? 0)) + 'vw',
-}));
 function openPanel(title: string, body = '') {
   if (/SUPERCHARM_(TIMIDITY|SF2)/.test(body)) body = t('tool.midiUnavailable');
   panel.value = { title, body };
@@ -2330,101 +2241,20 @@ function saveTempProject(): void {
   }
 }
 
-function clearTempProject(): void {
-  saveRevision++;
-  try {
-    clearTemporary();
-    tempFailed.value = false;
-  } catch {
-    // ignore storage failures
-  }
-}
-
-async function loadTempProject(): Promise<Record<string, unknown> | null> {
-  try {
-    const text = await readTemporary();
-    if (!text) return null;
-    const project = JSON.parse(text) as unknown;
-    if (project && typeof project === 'object' && !Array.isArray(project)) {
-      return project as Record<string, unknown>;
-    }
-  } catch {
-    // ignore broken saved template
-  }
-  return null;
-}
-
-function initializeBlankProject(resetHistory = true): void {
-  const blank = createBlankProject({ language: 'chinese', title: '', now: Date.now() });
-  applyProjectDocument(blank, { resetHistory });
-  language.value = 'chinese';
-  openFileName.value = '';
-  exportName.value = `${t('common.untitled')}.wav`;
-  statusText.value = '';
-}
-
-function newProject(): void {
-  if (busy.value || converting.value) return;
-  stopPlayback();
-  clearTempProject();
-  closePanel();
-  fileInfoOpen.value = false;
-  initializeBlankProject(true);
-  editingLyric.value = false;
-  lyricEditOrigin = null;
-}
-
-function undoProject(): void {
-  if (busy.value || converting.value) return;
-  const previous = projectHistory.undo();
-  updateHistoryButtons();
-  if (previous && typeof previous === 'object' && !Array.isArray(previous)) {
-    stopPlayback();
-    applyProjectDocument(previous as Record<string, unknown>, { resetHistory: false });
-    saveTempProject();
-  }
-}
-
-function redoProject(): void {
-  if (busy.value || converting.value) return;
-  const next = projectHistory.redo();
-  updateHistoryButtons();
-  if (next && typeof next === 'object' && !Array.isArray(next)) {
-    stopPlayback();
-    applyProjectDocument(next as Record<string, unknown>, { resetHistory: false });
-    saveTempProject();
-  }
-}
-
-function tempSaveProject(): void {
-  finishPendingLyrics();
-  ensureProjectDocument();
-  saveTempProject();
-}
-
 function closePanel() {
   panel.value = null;
 }
 
-function openHelpPanel() {
-  iframePanel.value = 'help';
-}
 
 function closeHelpPanel() {
   if (iframePanel.value === 'help') iframePanel.value = null;
 }
 
-function openGithubPanel() {
-  iframePanel.value = 'github';
-}
 
 function closeGithubPanel() {
   if (iframePanel.value === 'github') iframePanel.value = null;
 }
 
-function openFileInfo() {
-  fileInfoOpen.value = true;
-}
 
 function closeFileInfo() {
   fileInfoOpen.value = false;
@@ -2573,9 +2403,6 @@ function insertLyric(text: string) {
   focusLyric();
 }
 
-function onLocaleChange(event: Event) {
-  setLocale((event.target as HTMLSelectElement).value as Locale);
-}
 
 const playback = usePlayback({
   localSingers, rowSingers, saveTempProject,
@@ -2625,22 +2452,11 @@ const playback = usePlayback({
 playbackApi = playback;
 
 const {
-  cancelConvert,
   cancelSynthesis,
-  checkBackend,
   convertAll,
   convertRow,
-  downloadAutoInstrument,
-  downloadMidi,
-  downloadProject,
-  downloadSimplifiedProject,
-  downloadSongFilterImage,
-  downloadUfdata,
   enlargeSlider,
-  exportWav,
   isEnlargedSlider,
-  onPickFile,
-  openProjectFile,
   onSliderTap,
   playAll,
   playRow,
@@ -2854,53 +2670,12 @@ const autoComposePanelBindings = computed(() => ({
 }));
 
 const toolbarBindings = computed(() => ({
-  BACKGROUND_OPTIONS: unref(BACKGROUND_OPTIONS),
-  MODE_OPTIONS: unref(MODE_OPTIONS),
-  autoExpand: unref(autoExpand),
-  backendDetail: unref(backendDetail),
-  backendStatus: unref(backendStatus),
-  background: unref(background),
-  bindBackgroundInputRef: (el: unknown) => { backgroundInput.value = el as typeof backgroundInput.value; },
-  canRedo: unref(canRedo),
-  canUndo: unref(canUndo),
-  cancelConvert: unref(cancelConvert),
-  cancelSynthesis: unref(cancelSynthesis),
-  checkBackend: unref(checkBackend),
-  clearExport: unref(clearExport),
-  convertAll: unref(convertAll),
-  converting: unref(converting),
-  downloadAutoInstrument: unref(downloadAutoInstrument),
-  downloadMidi: unref(downloadMidi),
-  downloadProject: unref(downloadProject),
-  downloadSimplifiedProject: unref(downloadSimplifiedProject),
-  downloadSongFilterImage: unref(downloadSongFilterImage),
-  downloadUfdata: unref(downloadUfdata),
-  exportWav: unref(exportWav),
-  isPlaying: unref(isPlaying),
-  loadLocalBackground: unref(loadLocalBackground),
-  localBackground: unref(localBackground),
-  locale: unref(locale),
-  localeOptions: unref(localeOptions),
-  mobileToolsOpen: unref(mobileToolsOpen),
-  mode: unref(mode),
-  newProject: unref(newProject),
-  onLocaleChange: unref(onLocaleChange),
-  onPickFile: unref(onPickFile),
-  openFileInfo: unref(openFileInfo),
-  openGithubPanel: unref(openGithubPanel),
-  openHelpPanel: unref(openHelpPanel),
-  openToolPanel: unref(openToolPanel),
-  playAll: unref(playAll),
-  redoProject: unref(redoProject),
-  runAutoCompose: unref(runAutoCompose),
-  selectBackground: unref(selectBackground),
-  setAutoExpand: (value: unknown) => { autoExpand.value = value as typeof autoExpand.value; },
-  setMode: (value: unknown) => { mode.value = value as typeof mode.value; },
-  showDownloadMenu: unref(showDownloadMenu),
-  stopPlayback: unref(stopPlayback),
-  t: unref(t),
-  tempSaveProject: unref(tempSaveProject),
-  undoProject: unref(undoProject),
+  ready: videoReady.value && !!plan.value && welcomeDismissed.value && !welcomeError.value,
+  busy: busy.value,
+  converting: converting.value,
+  isPlaying: isPlaying.value,
+  converted: !!exportBlob.value,
+  playAll, stopPlayback, convertAll, cancelSynthesis,
 }));
 const scoreSheetBindings = computed(() => ({
   PIANO_KEYS: unref(PIANO_KEYS),
@@ -3025,13 +2800,11 @@ const markerEditorBindings = computed(() => ({
 </script>
 
 <template>
-  <ThemeSwitch :playing="isPlaying && soloRowIndex === null" :time="currentTime" @project="openProjectFile" />
+  <ThemeSwitch :playing="isPlaying && soloRowIndex === null" :time="currentTime" @ready="videoReady = true" />
   <div class="legacy-shell" :style="{ overflowAnchor: followPlayback && isPlaying ? 'none' : undefined }" :class="`locale-${locale}`">
-    <img v-if="localBackground" :key="localBackground" :src="localBackground"
-      class="local-background" alt="" draggable="false" />
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
-    <Toolbar v-model:follow="followPlayback" v-bind="toolbarBindings" />
+    <Toolbar v-model:expand="autoExpand" v-model:follow="followPlayback" v-bind="toolbarBindings" />
     <div v-if="(busy || converting) && statusText.startsWith(t('status.synthesizing'))"
       class="synthesis-progress" aria-hidden="true">
 {{ statusText }}
@@ -3039,10 +2812,10 @@ const markerEditorBindings = computed(() => ({
 
     <div class="top-spacer"></div><br />
 
+    <div inert class="show-score">
     <div class="song-title-wrap">
       <input
-        v-model="songTitle"
-        @change="commitTitle"
+        :value="songTitle" readonly
         class="song-title-input"
         :placeholder="t('editor.songTitlePlaceholder')"
       />
@@ -3098,10 +2871,6 @@ const markerEditorBindings = computed(() => ({
     </div>
     <br />
 
-    <button type="button" class="add-sentence" :disabled="busy || converting"
-      @mousedown.prevent @click="addSentence">
-＋ {{ t('tool.addSentence') }}
-</button>
     <div v-show="showLyricsBlock" ref="lyricsBlockRef" class="lyrics-block">
       <div class="section-label lyric-label" @click="focusLyric">{{ t('editor.lyricLabel') }}</div>
       <input
@@ -3334,7 +3103,7 @@ const markerEditorBindings = computed(() => ({
         />
       </div>
     </div>
-
+</div>
     <div v-if="isPlaying" ref="playbackBar" class="playback-bar">
       <div class="playback-lines" :style="{ '--voices': Math.max(1, karaokeRows.length) }">
         <div v-for="item in karaokeRows" :key="item.row.index" class="playback-line">
@@ -3352,13 +3121,11 @@ const markerEditorBindings = computed(() => ({
 
     <WelcomeOverlay v-bind="welcomeBindings" />
 
-    <img v-if="avatar && toolPanel !== 'timbre'" class="tone-avatar" :src="avatar" alt="" :style="avatarStyle" />
     <DictionEditor v-if="diction" :title="diction.title" :stages="diction.stages" @close="closeDiction" />
     <DiffDictionEditor v-if="diffDiction" :singer="diffDiction.singer" :lyric="diffDiction.lyric"
       :timing="diffDiction.timing" @close="closeDiffDiction" />
     <div v-if="toolPanel" class="tool-editor-overlay" :class="{ 'compose-overlay': toolPanel === 'autocompose', 'compose-sub': composeSubpage }">
       <img class="tool-editor-bg" :src="toolPanelBg" alt="" />
-      <img v-if="toolPanel === 'timbre' && avatar" class="tone-avatar" :src="avatar" alt="" :style="avatarStyle" />
       <div class="tool-editor-back">
         <button v-if="toolPanel === 'autocompose'" class="compose-save" type="button"
           :title="t('toolbar.tempSaveTitle')" @click="applyToolPanel(false)">

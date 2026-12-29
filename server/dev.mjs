@@ -1,15 +1,13 @@
 import http from 'node:http';
 import { createServer as createViteServer } from 'vite';
-import { handleBridge, resolveBackendConfig } from './bridge.mjs';
-import { ensureEngines } from './engines.mjs';
+import { handleShow } from './show.mjs';
 
-const port = Number(process.env.FRONTEND_PORT ?? 8694);
-const engines = await ensureEngines();
-const config = resolveBackendConfig();
+const port = 8888;
+
 const vite = await createViteServer({ server: { middlewareMode: true }, appType: 'spa' });
 
 const server = http.createServer((req, res) => {
-  handleBridge(req, res, config)
+  handleShow(req, res)
     .then((handled) => {
       if (handled) return;
       vite.middlewares(req, res, (error) => {
@@ -28,7 +26,6 @@ const server = http.createServer((req, res) => {
 });
 
 function shutdown() {
-  engines.stop();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 500).unref();
 }
@@ -37,5 +34,4 @@ process.once('SIGTERM', shutdown);
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`SuperCharm-Frontend dev server: http://127.0.0.1:${port}`);
-  console.log(`backend daemon: ${config.host}:${config.port}; client exe: ${config.exe}`);
 });

@@ -3,15 +3,13 @@ import http from 'node:http';
 import { pipeline } from 'node:stream';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { handleBridge, resolveBackendConfig } from './bridge.mjs';
-import { ensureEngines } from './engines.mjs';
+import { handleShow } from './show.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DIST_DIR = path.join(REPO_ROOT, 'dist');
-const port = Number(process.env.FRONTEND_PORT ?? 8694);
-const host = process.env.FRONTEND_HOST ?? '127.0.0.1';
-const engines = await ensureEngines();
-const config = resolveBackendConfig();
+const DIST_DIR = path.join(REPO_ROOT, 'dist-bad-apple');
+const port = 8888;
+const host = '127.0.0.1';
+
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -48,7 +46,7 @@ function resolveStaticFile(pathname) {
 }
 
 const server = http.createServer((req, res) => {
-  handleBridge(req, res, config)
+  handleShow(req, res)
     .then((handled) => {
       if (handled) return;
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -100,7 +98,6 @@ const server = http.createServer((req, res) => {
 });
 
 function shutdown() {
-  engines.stop();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 500).unref();
 }
@@ -109,5 +106,4 @@ process.once('SIGTERM', shutdown);
 
 server.listen(port, host, () => {
   console.log(`SuperCharm-Frontend server: http://${host}:${port}`);
-  console.log(`backend daemon: ${config.host}:${config.port}; client exe: ${config.exe}`);
 });

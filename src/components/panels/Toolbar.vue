@@ -1,7 +1,10 @@
 <script setup lang="ts">
-import { t } from '../../i18n';
+import { locale, localeOptions, setLocale, t, type Locale, type MessageKey } from '../../i18n';
 
 defineProps<{
+  background: string;
+  backgrounds: { value: string; labelKey: MessageKey }[];
+  selectBackground: (event: Event) => void;
   ready: boolean;
   stopping: boolean;
   expand: boolean;
@@ -141,14 +144,26 @@ defineProps<{
       </span>
 
 
-      <span class="tool-item background-select" inert>
+      <span class="tool-item background-select">
         <span>{{ t('toolbar.background') }}</span><br />
-        <select class="retro-select bg-select"><option>{{ t('background.abstract1') }}</option></select>
+        <select :value="background" class="retro-select bg-select"
+          :aria-label="t('toolbar.background')" @change="selectBackground">
+          <option v-if="background === 'local'" value="local">{{ t('background.local') }}</option>
+          <option value="choose">{{ t('background.choose') }}</option>
+          <option v-for="opt in backgrounds" :key="opt.value" :value="opt.value">
+            {{ t(opt.labelKey) }}
+          </option>
+        </select>
       </span>
 
-      <span class="tool-item language-select" inert>
+      <span class="tool-item language-select">
         <span>{{ t('toolbar.language') }}</span><br />
-        <select class="retro-select lang-select"><option>{{ t('language.label') }}</option></select>
+        <select :value="locale" class="retro-select lang-select" :aria-label="t('toolbar.language')"
+          @change="setLocale(($event.target as HTMLSelectElement).value as Locale)">
+          <option v-for="opt in localeOptions" :key="opt.code" :value="opt.code">
+            {{ opt.label }}
+          </option>
+        </select>
       </span>
 
       <span class="tool-item" inert :title="t('toolbar.helpTitle')">

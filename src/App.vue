@@ -212,6 +212,55 @@ const welcomeError = ref(false);
 const welcomeProgress = ref(0);
 const welcomeErrorMessage = ref('');
 const background = ref<string>(BACKGROUND_OPTIONS[0].value);
+const backgroundInput = ref<HTMLInputElement | null>(null);
+const localBackground = ref('');
+let backgroundRevision = 0;
+
+function selectBackground(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  if (select.value === 'choose') {
+    // Cancelling the system picker must leave the current image selected.
+    select.value = background.value;
+    backgroundInput.value?.click();
+    return;
+  }
+  if (select.value === 'local') return;
+  backgroundRevision++;
+  background.value = select.value;
+  clearLocalBackground();
+}
+
+function clearLocalBackground() {
+  if (localBackground.value) URL.revokeObjectURL(localBackground.value);
+  localBackground.value = '';
+}
+
+async function loadLocalBackground(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const revision = ++backgroundRevision;
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    if (revision !== backgroundRevision) return;
+    clearLocalBackground();
+    localBackground.value = url;
+    background.value = 'local';
+  } catch {
+    if (revision === backgroundRevision) openPanel(t('toolbar.background'), t('background.invalid'));
+  } finally {
+    if (localBackground.value !== url) URL.revokeObjectURL(url);
+  }
+}
+
+onBeforeUnmount(() => {
+  backgroundRevision++;
+  clearLocalBackground();
+});
 const songTitle = ref('');
 const fileInfoOpen = ref(false);
 const fileAuthor = ref('');
@@ -2670,6 +2719,9 @@ const autoComposePanelBindings = computed(() => ({
 }));
 
 const toolbarBindings = computed(() => ({
+  background: background.value,
+  backgrounds: BACKGROUND_OPTIONS,
+  selectBackground,
   ready: videoReady.value && !!plan.value && welcomeDismissed.value && !welcomeError.value,
   stopping: isPlaying.value || busy.value || converting.value,
   expand: autoExpand.value,
@@ -2802,6 +2854,10 @@ const markerEditorBindings = computed(() => ({
 <template>
   <ThemeSwitch :playing="isPlaying && soloRowIndex === null" :time="currentTime" @ready="videoReady = true" />
   <div class="legacy-shell" :style="{ overflowAnchor: followPlayback && isPlaying ? 'none' : undefined }" :class="`locale-${locale}`">
+    <img v-if="localBackground" :key="localBackground" :src="localBackground"
+      class="local-background" alt="" draggable="false" />
+    <input ref="backgroundInput" class="hidden-file" type="file" accept="image/*"
+      tabindex="-1" :aria-label="t('background.choose')" @change="loadLocalBackground" />
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
     <Toolbar v-bind="toolbarBindings" />

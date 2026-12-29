@@ -231,7 +231,7 @@
   }
   .convert-group { display: inline-flex; align-items: center; width: auto; gap: 3px; }
   .auto-convert { position: static; }
-  .toolbar.compact .play-item ~ .tool-item { display: none; }
+  .toolbar.compact .play-item ~ .tool-item[inert] { display: none; }
   .toolbar-wrap { position: relative; text-align: left; }
   .toolbar { display: flex; flex-wrap: wrap; gap: 6px 0; max-width: 100%; }
   .toolbar > .tool-item { min-width: 40px; }

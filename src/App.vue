@@ -1381,10 +1381,12 @@ function finishPendingLyrics() {
 function selectRow(index: number) {
   finishPendingLyrics();
   activeRowIndex.value = index;
+  autoExpand.value = true;
 }
 
 function collapseRow() {
   finishPendingLyrics();
+  autoExpand.value = false;
   activeRowIndex.value = -1;
 }
 
@@ -2453,13 +2455,11 @@ playbackApi = playback;
 
 const {
   cancelSynthesis,
-  convertAll,
   convertRow,
   enlargeSlider,
   isEnlargedSlider,
   onSliderTap,
   playAll,
-  playRow,
   resetSlider,
   stopPlayback,
   toggleActiveRowPlay,
@@ -2671,11 +2671,11 @@ const autoComposePanelBindings = computed(() => ({
 
 const toolbarBindings = computed(() => ({
   ready: videoReady.value && !!plan.value && welcomeDismissed.value && !welcomeError.value,
-  busy: busy.value,
-  converting: converting.value,
-  isPlaying: isPlaying.value,
-  converted: !!exportBlob.value,
-  playAll, stopPlayback, convertAll, cancelSynthesis,
+  stopping: isPlaying.value || busy.value || converting.value,
+  expand: autoExpand.value,
+  follow: followPlayback.value,
+  playAll,
+  stop: () => isPlaying.value ? stopPlayback() : cancelSynthesis(),
 }));
 const scoreSheetBindings = computed(() => ({
   PIANO_KEYS: unref(PIANO_KEYS),
@@ -2804,7 +2804,7 @@ const markerEditorBindings = computed(() => ({
   <div class="legacy-shell" :style="{ overflowAnchor: followPlayback && isPlaying ? 'none' : undefined }" :class="`locale-${locale}`">
     <div class="background-dim" :style="{ backgroundColor: overlayColor }"></div>
 
-    <Toolbar v-model:expand="autoExpand" v-model:follow="followPlayback" v-bind="toolbarBindings" />
+    <Toolbar v-bind="toolbarBindings" />
     <div v-if="(busy || converting) && statusText.startsWith(t('status.synthesizing'))"
       class="synthesis-progress" aria-hidden="true">
 {{ statusText }}
@@ -2812,8 +2812,8 @@ const markerEditorBindings = computed(() => ({
 
     <div class="top-spacer"></div><br />
 
-    <div inert class="show-score">
-    <div class="song-title-wrap">
+    <div class="show-score">
+    <div class="song-title-wrap" inert>
       <input
         :value="songTitle" readonly
         class="song-title-input"
@@ -2856,7 +2856,7 @@ const markerEditorBindings = computed(() => ({
           v-if="rowWaiting(row)"
           class="row-waiting"
           :title="t('editor.waitingSynthesis')"
-          @click.stop="cancelSynthesis"
+          inert
         >
           <img src="/_607.png" alt="" />
         </span>
@@ -2865,13 +2865,14 @@ const markerEditorBindings = computed(() => ({
           class="row-speaker"
           :title="t('editor.playRow')"
           alt=""
-          @click.stop="playRow(row)"
+          inert
         />
       </div>
     </div>
     <br />
 
     <div v-show="showLyricsBlock" ref="lyricsBlockRef" class="lyrics-block">
+      <div inert style="display: contents">
       <div class="section-label lyric-label" @click="focusLyric">{{ t('editor.lyricLabel') }}</div>
       <input
         ref="lyricInput"
@@ -3030,28 +3031,30 @@ const markerEditorBindings = computed(() => ({
         <RowParamsPanel v-bind="rowParamsBindings" />
 
         <AutoComposeRow v-bind="autoComposeRowBindings" />
-
+</template>
+      </div>
+      <template v-if="showScore">
         <div v-if="rows.length > 0" class="row-actions">
-          <span class="row-action" :title="t('editor.copyRowTitle')" @click="copyRow">
+          <span inert class="row-action" :title="t('editor.copyRowTitle')" @click="copyRow">
             <img src="/_26.png" alt="" /><br />
             <span>{{ t('editor.copyRow') }}</span>
           </span>
-          <span class="row-action" :title="t('editor.pasteRowTitle')" @click="pasteRow">
+          <span inert class="row-action" :title="t('editor.pasteRowTitle')" @click="pasteRow">
             <img src="/_265.png" alt="" /><br />
             <span>{{ t('editor.pasteRow') }}</span>
           </span>
-          <span class="row-action" :title="t('editor.deleteRowTitle')" @click="deleteRow">
+          <span inert class="row-action" :title="t('editor.deleteRowTitle')" @click="deleteRow">
             <img src="/_28.png" alt="" /><br />
             <span>{{ t('editor.deleteRow') }}</span>
           </span>
-          <span class="row-action" :title="t('editor.insertRowTitle')" @click="insertRow">
+          <span inert class="row-action" :title="t('editor.insertRowTitle')" @click="insertRow">
             <img src="/_258.png" alt="" /><br />
             <span>{{ t('editor.insertRow') }}</span>
           </span>
-          <span class="row-action" title="Esc" aria-keyshortcuts="Escape" @click="collapseRow">
+          <button type="button" class="row-action collapse-row" title="Esc" aria-keyshortcuts="Escape" @click="collapseRow">
             <img src="/_35.png" alt="" /><br />
             <span>{{ t('editor.collapseRow') }}</span>
-          </span>
+          </button>
         </div>
       </template>
     </div>
@@ -3090,7 +3093,7 @@ const markerEditorBindings = computed(() => ({
           v-if="rowWaiting(row)"
           class="row-waiting"
           :title="t('editor.waitingSynthesis')"
-          @click.stop="cancelSynthesis"
+          inert
         >
           <img src="/_607.png" alt="" />
         </span>
@@ -3099,7 +3102,7 @@ const markerEditorBindings = computed(() => ({
           class="row-speaker"
           :title="t('editor.playRow')"
           alt=""
-          @click.stop="playRow(row)"
+          inert
         />
       </div>
     </div>
@@ -3190,3 +3193,7 @@ const markerEditorBindings = computed(() => ({
 <style src="./styles/toolbar.css"></style>
 <style src="./styles/score.css"></style>
 <style src="./styles/overlays.css"></style>
+
+<style scoped>
+.collapse-row { border: 0; padding: 0; color: inherit; background: none; font: inherit; scroll-margin-bottom: 150px; }
+</style>

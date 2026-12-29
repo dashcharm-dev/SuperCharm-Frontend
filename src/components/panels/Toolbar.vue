@@ -1,52 +1,177 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { t } from '../../i18n';
 
 defineProps<{
   ready: boolean;
-  busy: boolean;
-  converting: boolean;
-  converted: boolean;
-  isPlaying: boolean;
+  stopping: boolean;
+  expand: boolean;
+  follow: boolean;
   playAll: () => void;
-  stopPlayback: () => void;
-  convertAll: () => void;
-  cancelSynthesis: () => void;
+  stop: () => void;
 }>();
-const expand = defineModel<boolean>('expand', { required: true });
-const follow = defineModel<boolean>('follow', { required: true });
 </script>
 
 <template>
   <div class="toolbar-wrap">
-    <div id="_52" class="toolbar show-toolbar">
-      <span class="show-title">
-        <strong>Bad Apple!!</strong>
-        <small>SuperCharm · 女生1</small>
+    <div id="_52" class="toolbar compact">
+      <span class="tool-item" inert>
+        <img src="/_291.png" alt="" /><br />
+        <span>{{ t('toolbar.upload') }}</span>
       </span>
-      <button type="button" class="tool-item play-button" :disabled="!ready || busy || converting"
-        @click="isPlaying ? stopPlayback() : playAll()">
-        <img :src="isPlaying ? '/_298.png' : '/_480.png'" alt="" /><br />
-        {{ t(isPlaying ? 'toolbar.stop' : 'toolbar.play') }}
-      </button>
-      <span class="expand-box">
-        <label>{{ t('toolbar.expand') }}<input v-model="expand" type="checkbox" /></label>
-        <label>{{ t('toolbar.follow') }}<input v-model="follow" type="checkbox" /></label>
+      <span class="tool-item download-wrap" inert>
+        <img src="/_292.png" alt="" /><br />
+        <span>{{ t('toolbar.download') }}</span>
       </span>
-      <button type="button" class="tool-item convert-button" :disabled="!ready || isPlaying || converted"
-        @click="busy || converting ? cancelSynthesis() : convertAll()">
-        <img :src="busy || converting ? '/_309.png' : '/_310.png'" alt="" /><br />
-        {{ converted ? '已合成' : t(busy || converting ? 'toolbar.cancelConvert' : 'toolbar.convertAll') }}
-      </button>
+      <span class="tool-item play-item">
+        <button class="play-button" type="button" :disabled="!ready"
+          :title="t(stopping ? 'toolbar.stopTitle' : 'toolbar.playTitle')"
+          @click="stopping ? stop() : playAll()">
+          <img :src="stopping ? '/_298.png' : '/_480.png'" alt="" /><br />
+          <span>{{ t(stopping ? 'toolbar.stop' : 'toolbar.play') }}</span>
+        </button>
+        <span class="expand-box" inert>
+          <label>{{ t('toolbar.expand') }}<input type="checkbox" :checked="expand" /></label>
+          <label>{{ t('toolbar.follow') }}<input type="checkbox" :checked="follow" /></label>
+        </span>
+      </span>
+
+      <span class="tool-item" inert :title="t('toolbar.exportTitle')">
+        <img src="/_501.png" alt="" /><br />
+        <span>{{ t('toolbar.export') }}</span>
+      </span>
+
+      <span class="tool-item" inert>
+        <img src="/_479.gif" alt="" /><br />
+        <span>{{ t('toolbar.online') }}</span>
+      </span>
+      <span class="tool-item" inert :title="t('toolbar.new')">
+        <img src="/_33.png" alt="" /><br />
+        <span>{{ t('toolbar.new') }}</span>
+      </span>
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.tempSaveTitle')"
+      >
+        <img src="/_34.png" alt="" /><br />
+        <span>{{ t('toolbar.tempSave') }}</span>
+      </span>
+      <span
+        class="tool-item disabled" inert
+        :title="t('toolbar.undoTitle')"
+      >
+        <img src="/_577.png" alt="" /><br />
+        <span>{{ t('toolbar.undo') }}</span>
+      </span>
+      <span
+        class="tool-item disabled" inert
+        :title="t('toolbar.redoTitle')"
+      >
+        <img src="/_737.png" alt="" /><br />
+        <span>{{ t('toolbar.redo') }}</span>
+      </span>
+
+      <span class="tool-item mode-item" inert>
+        <span>{{ t('toolbar.mode') }}</span><br />
+        <select class="retro-select mode-select"><option>{{ t('mode.vocal') }}</option></select>
+      </span>
+
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.autoComposeTitle')"
+      >
+        <img src="/_335.png" alt="" /><br />
+        <span>{{ t('toolbar.autoCompose') }}</span>
+      </span>
+
+      <span class="convert-group" inert>
+        <span
+          class="convert-button"
+          :title="t('toolbar.convertAllTitle')"
+        >
+          <img src="/_310.png" alt="" /><br />
+          <span>{{ t('toolbar.convertAll') }}</span>
+        </span>
+        <span class="auto-convert" :title="t('toolbar.autoConvertTitle')">
+          <span class="small-note">{{ t('toolbar.autoConvert') }}</span><br />
+          <input type="checkbox" checked />
+        </span>
+      </span>
+
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.arrangeTitle')"
+      >
+        <img src="/_332.png" alt="" /><br />
+        <span>{{ t('toolbar.arrange') }}</span>
+      </span>
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.timbreTitle')"
+      >
+        <img src="/_781.png" alt="" /><br />
+        <span>{{ t('toolbar.timbre') }}</span>
+      </span>
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.beatTitle')"
+      >
+        <img src="/_525.png" alt="" /><br />
+        <span>{{ t('toolbar.beat') }}</span>
+      </span>
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.importAudioTitle')"
+      >
+        <img src="/_490.png" alt="" /><br />
+        <span>{{ t('toolbar.importAudio') }}</span>
+      </span>
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.dictionaryTitle')"
+      >
+        <img src="/_370.png" alt="" /><br />
+        <span>{{ t('toolbar.dictionary') }}</span>
+      </span>
+      <span
+        class="tool-item" inert
+        :title="t('toolbar.fileInfoTitle')"
+      >
+        <img src="/_585.png" alt="" /><br />
+        <span>{{ t('toolbar.fileInfo') }}</span>
+      </span>
+
+
+      <span class="tool-item background-select" inert>
+        <span>{{ t('toolbar.background') }}</span><br />
+        <select class="retro-select bg-select"><option>{{ t('background.abstract1') }}</option></select>
+      </span>
+
+      <span class="tool-item language-select" inert>
+        <span>{{ t('toolbar.language') }}</span><br />
+        <select class="retro-select lang-select"><option>{{ t('language.label') }}</option></select>
+      </span>
+
+      <span class="tool-item" inert :title="t('toolbar.helpTitle')">
+        <img src="/_506.png" alt="" /><br />
+        <span>{{ t('toolbar.help') }}</span>
+      </span>
+      <span class="tool-item" inert :title="t('toolbar.github')">
+        <img src="/github.svg" alt="" /><br />
+        <span>{{ t('toolbar.github') }}</span>
+      </span>
     </div>
   </div>
 </template>
 
 <style scoped>
-.show-toolbar { display: inline-flex; align-items: center; gap: 12px; padding: 5px 14px; }
-.show-title { display: grid; text-align: left; gap: 3px; padding-right: 10px; border-right: 1px solid #28456344; }
-.show-title strong { font: italic bold 20px Georgia, serif; }
-.show-title small { color: #25415c; }
-.show-toolbar button { border: 0; background: none; padding: 0; font: inherit; line-height: 1.2; margin: 0; }
-.show-toolbar button:disabled { opacity: 0.62; cursor: default; }
-@media (max-width: 410px) { .show-title { display: none; } }
+.play-button {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.play-button:disabled { opacity: .55; cursor: wait; }
+.toolbar { cursor: default; }
 </style>

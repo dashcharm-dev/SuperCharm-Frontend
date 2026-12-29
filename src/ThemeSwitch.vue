@@ -20,9 +20,11 @@ defineEmits<{ ready: [] }>();
   </svg>
   <VideoMask :playing="playing" :time="time" @ready="$emit('ready')" />
   <button type="button" class="theme-switch" disabled title="日夜模式由视频控制" aria-label="日夜模式由视频控制">
-    <svg viewBox="0 0 24 24" width="21" height="21" stroke="currentColor" stroke-width="1.8"
-      stroke-linecap="round" stroke-linejoin="round" fill="none" aria-hidden="true">
-      <path d="M20.8 14.1A9 9 0 0 1 9.9 3.2a9 9 0 1 0 10.9 10.9Z" />
+    <svg viewBox="0 0 32 32" width="27" height="27" fill="currentColor" aria-hidden="true">
+      <path d="M16 10C7 5 2 12 5 21c2 6 5 10 9 8q2-1 4 0c4 2 7-2 9-8 3-9-2-16-11-11Z" />
+      <path d="M16 11Q16 6 12 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      <path d="M17 8Q17 2 25 2Q24 8 17 8Z" />
+      <path d="M9 17q0-3 3-4" fill="none" stroke="white" stroke-width="1.7" stroke-linecap="round" />
     </svg>
   </button>
 </template>

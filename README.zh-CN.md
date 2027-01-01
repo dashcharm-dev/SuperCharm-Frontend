@@ -10,7 +10,7 @@
 
 ## 本地传统声库与 DiffSinger
 
-传统 UTAU 和 DiffSinger 的实现已迁入独立的 `SuperCharm-Engines` 仓库。将两个仓库放在同一父目录下，使用 Python 3.11 安装依赖。只使用原生 SuperCharm 时可以跳过此节，无需 Python。
+传统 UTAU 和 DiffSinger 的实现已迁入独立的 [SuperCharm-Engines](https://github.com/dashcharm-dev/SuperCharm-Engines) 仓库。将两个仓库放在同一父目录下，使用 Python 3.11 安装依赖。只使用原生 SuperCharm 时可以跳过此节，无需 Python。
 
 ~~~powershell
 python -m pip install -r ../SuperCharm-Engines/server/requirements.txt

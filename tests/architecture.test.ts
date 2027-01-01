@@ -194,6 +194,29 @@ describe('pluggable G2P and synthesis backends', () => {
     }
   });
 
+  it('rejects incompatible engines and keeps headerless catalogs usable', async () => {
+    const config = { ...createBridgeConfig([]), engines: { classic: 'http://localhost:8691' } };
+    const get = async (url: string) => {
+      const result = createResponse();
+      await handleBridge({ method: 'GET', url, headers: { host: 'localhost' } }, result.res, config);
+      return result.captured;
+    };
+    try {
+      for (const [protocol, engine, accepted] of [
+        ['1', 'classic', true], ['2', 'classic', false], ['1', 'diffsinger', false], ['', '', true],
+      ] as const) {
+        const headers = new Headers();
+        if (protocol) headers.set('SuperCharm-Protocol', protocol);
+        if (engine) headers.set('SuperCharm-Engine', engine);
+        vi.stubGlobal('fetch', async () => new Response('[{"id":0,"kind":"classic"}]', { headers }));
+        expect(JSON.parse((await get('/api/singers')).body)).toHaveLength(accepted ? 1 : 0);
+        expect((await get('/api/engines/classic/capabilities')).statusCode).toBe(accepted ? 200 : 502);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('loads local catalogs only on demand and shares concurrent lookups', async () => {
     const config = { ...createBridgeConfig([createFakeAdapter('native')]),
       engines: { classic: 'http://localhost:8691', diffsinger: 'http://localhost:8692' } };

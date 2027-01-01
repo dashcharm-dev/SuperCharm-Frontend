@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { engineEntry } from './engine_paths.mjs';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 
@@ -24,8 +26,14 @@ function waitFor(host, port, child, timeout) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     let exited = false;
+    child.once('error', error => {
+      exited = true;
+      clearInterval(timer);
+      reject(error);
+    });
     child.once('exit', (code) => {
       exited = true;
+      clearInterval(timer);
       reject(new Error(`engine exited with code ${code}`));
     });
     const timer = setInterval(async () => {
@@ -49,6 +57,7 @@ export async function ensureEngines({
 } = {}) {
   const children = [];
   await Promise.all(engines.map(async ({ port, engine }) => {
+    if (process.env[engine.toUpperCase() + '_URL'] || !existsSync(engineEntry)) return;
     if (await healthy(host, port)) return;
     const child = spawn(process.execPath, [SERVICE_SCRIPT, '--port', String(port), '--engine', engine, '--host', host], {
       stdio: ['ignore', 'pipe', 'pipe'],

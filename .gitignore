@@ -8,3 +8,4 @@ Thumbs.db
 
 /config.yaml
 __pycache__/
+/dist-bad-apple/

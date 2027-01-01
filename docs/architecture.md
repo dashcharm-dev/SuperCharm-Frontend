@@ -79,6 +79,19 @@ Typical adapter responsibilities:
 
 ### Local bridge backend registry (`server/bridge.mjs`)
 
+Classic and DiffSinger run as independent HTTP services supplied by the optional
+`SuperCharm-Engines` repository. The editor owns process startup, URL overrides,
+catalog aggregation and its WAV cache. The engine repository owns the Python
+workers, device settings, voicebank discovery and the v1 protocol specification.
+The native SuperCharm client keeps its own request format.
+
+The local bridge exposes `GET /api/engines/{classic|diffsinger}/{health|capabilities}`
+even when the catalog is empty. It checks the engine identity and protocol major
+version on catalog responses, accepts legacy services without headers and excludes
+incompatible catalogs. Each engine release version participates in the WAV cache key.
+Run `node server/check_engines.mjs` with both kinds of singers installed to exercise
+automatic startup and the bridge on temporary loopback ports.
+
 `createBackendRegistry(config)` returns a map of adapters. Each adapter provides:
 
 ```js

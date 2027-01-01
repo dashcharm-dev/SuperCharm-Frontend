@@ -10,14 +10,14 @@
 
 ## 本地传统声库与 DiffSinger
 
-本机已安装 Python 3.11 时，可按下面的方式启用。无需安装或启动 OpenUtau。未创建配置时仍按原方式使用 SuperCharm，无需 Python。
+传统 UTAU 和 DiffSinger 的实现已迁入独立的 `SuperCharm-Engines` 仓库。将两个仓库放在同一父目录下，使用 Python 3.11 安装依赖。只使用原生 SuperCharm 时可以跳过此节，无需 Python。
 
 ~~~powershell
-python -m pip install -r server/requirements.txt
+python -m pip install -r ../SuperCharm-Engines/server/requirements.txt
 if (!(Test-Path config.yaml)) { Copy-Item config.example.yaml config.yaml }
 ~~~
 
-在项目根目录编辑 config.yaml。Windows 路径请用单引号，列表可填写多个目录。示例如下。
+在前端根目录编辑 config.yaml。Windows 路径请用单引号，列表可填写多个目录。示例如下。
 
 ~~~yaml
 singers:
@@ -31,7 +31,16 @@ vocoder_root: 'D:\Banks\Dependencies'
 - 传统声库读取 oto.ini、prefix.map、prefix/*.map 和常用 subbanks 音域，使用 WORLD 处理音高、辅音和时长。优先匹配歌词别名，其次尝试普通话拼音。⚠ 表示有条目无法使用，悬停可看数量。缺失别名会终止该次转换。
 - DiffSinger 使用 dsconfig.yaml 指定的声学模型、音素表及 ONNX 声码器。优先使用库内 dsvocoder，否则在 vocoder_root 下按名称查找，默认使用 Singers 的同级 Dependencies。支持本机测试的中文音素表、speedup 和 steps 输入。空闲 60 秒后释放模型。
 - 当前为独立实现，使用谱面时长和音高，支持连音。自动识别配套的 linguistic 和 dur 模型进行音素时长预测，缺失时使用规则分配。识别配套的 pitch 和 variance 模型，按谱面校正音高，并在声学模型支持时预测能量和气声。暂未实现多说话人嵌入、完整多语种音素器、VCV/跨音符拼接规则和全部技巧。单行最长 900 秒，单音节最长 60 秒。传统声库及模型覆盖范围取决于具体素材。
-- 运行 `python -B server/test_singers.py` 测试解析和合成。设置环境变量 SINGER_TEST_CONFIG 为 config.yaml 后还会逐库合成短音并检查采样率、时长和非静音。
+- 运行 `npm --prefix ../SuperCharm-Engines test` 测试协议、解析和合成。两类声库均已配置且首个声库支持 a 时，可在前端运行 `node server/check_engines.mjs`，通过临时端口验证两类引擎的合成。
+
+### 引擎位置与启动
+
+`npm run dev` 和 `npm run serve` 自动查找同级引擎仓库，复用已有服务，退出时只停止自己创建的进程。也可分别执行 `npm run engine:classic` 和 `npm run engine:diffsinger`。默认端口为 8691 和 8692。
+
+- `SUPERCHARM_ENGINES_DIR` 可指定引擎仓库根目录。
+- `CLASSIC_URL`、`DIFFSINGER_URL` 可分别指向已运行的服务。设置后跳过对应引擎的自动启动。
+- 前端启动引擎时，优先使用 `SINGER_CONFIG`、`SINGER_RUNTIME` 指定的路径，其次使用前端已有的 `config.yaml`、`.runtime.local`，最后回退到引擎仓库。单独从引擎仓库启动时默认读取引擎仓库的文件。已有用户无需移动声库或复制配置。
+- 通过 `/api/engines/classic/health` 或 `/api/engines/diffsinger/capabilities` 检查版本和能力。协议说明见引擎仓库的 `README.md`。
 
 ### 本地 GPU 推理
 

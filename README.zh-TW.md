@@ -10,6 +10,8 @@
 
 ## 與後端的關係
 
+傳統 UTAU 和 DiffSinger 服務已移至獨立的 `SuperCharm-Engines` 儲存庫。將兩個儲存庫放在同一父目錄，或設定 `SUPERCHARM_ENGINES_DIR`。使用 Python 3.11 執行 `python -m pip install -r ../SuperCharm-Engines/server/requirements.txt`，再依前端的範例設定 `config.yaml`。開發與正式伺服器會自動啟動引擎，也可設定 `CLASSIC_URL` 或 `DIFFSINGER_URL` 連接現有服務。
+
 - 後端倉庫：[SuperCharm](https://github.com/dashcharm-dev/SuperCharm)
 - 後端 daemon 預設監聽 `127.0.0.1:8693`，接收 `supercharm-synthesis-request-v1` 標準請求並回傳人聲 WAV。
 - 本前端預設在 `http://127.0.0.1:8694` 提供本地編輯器頁面。

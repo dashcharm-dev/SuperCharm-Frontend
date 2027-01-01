@@ -73,6 +73,14 @@ function engineBase(config, service) {
   return String(base).replace(/\/+$/, '');
 }
 
+function checkEngine(response, service) {
+  const protocol = response.headers.get('SuperCharm-Protocol');
+  const engine = response.headers.get('SuperCharm-Engine');
+  // Older services predate protocol headers.
+  if (protocol !== null && protocol !== '1') throw new Error('Unsupported engine protocol: ' + protocol);
+  if (engine !== null && engine !== service) throw new Error('Unexpected engine: ' + engine);
+}
+
 async function loadEngineCatalog(config) {
   if (!config.engines) return [];
   const engineEntries = Object.entries(config.engines);
@@ -81,8 +89,10 @@ async function loadEngineCatalog(config) {
     try {
       const response = await fetch(root + '/singers', { signal: AbortSignal.timeout(2000) });
       if (!response.ok) return [];
+      checkEngine(response, service);
+      const engineVersion = response.headers.get('SuperCharm-Version');
       const list = await response.json();
-      return Array.isArray(list) ? list.map(item => ({ ...item, service, base: root, remoteId: item.id })) : [];
+      return Array.isArray(list) ? list.map(item => ({ ...item, engineVersion, service, base: root, remoteId: item.id })) : [];
     } catch {
       return [];
     }
@@ -395,6 +405,25 @@ export async function handleBridge(req, res, config) {
     return true;
   }
 
+  const discovery = /^\/api\/engines\/(classic|diffsinger)\/(health|capabilities)$/.exec(url.pathname);
+  if (discovery) {
+    if (!localHost || !sameOrigin) sendJson(res, 403, { error: 'local requests only' });
+    else if (req.method !== 'GET') sendJson(res, 405, { error: 'GET only' });
+    else {
+      const [, service, endpoint] = discovery;
+      try {
+        const response = await fetch(engineBase(resolvedConfig, service) + '/' + endpoint,
+          { signal: AbortSignal.timeout(2000) });
+        checkEngine(response, service);
+        if (!response.ok) sendJson(res, response.status, { error: 'Engine discovery failed' });
+        else sendJson(res, 200, await response.json());
+      } catch (error) {
+        sendJson(res, 502, { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return true;
+  }
+
   if (url.pathname === '/api/config/onnx') {
     if (!localHost || !sameOrigin) {
       sendJson(res, 403, { error: 'local requests only' });
@@ -416,6 +445,7 @@ export async function handleBridge(req, res, config) {
         body,
         signal: AbortSignal.timeout(20000),
       });
+      checkEngine(upstream, 'diffsinger');
       const text = await upstream.text();
       if (req.method === 'POST' && upstream.ok) BRIDGE_CACHES.get(resolvedConfig)?.wav.clear();
       res.writeHead(upstream.status, {
@@ -475,6 +505,7 @@ export async function handleBridge(req, res, config) {
       const cache = bridgeCache(resolvedConfig).wav;
       const cacheKey = SynthesisCache.key(
         'local-native-v6',
+        bank.engineVersion ?? '',
         bank.service ?? '',
         bank.base ?? '',
         bank.remoteId ?? '',
@@ -490,6 +521,7 @@ export async function handleBridge(req, res, config) {
             body: JSON.stringify({ ...parsed.value, singer: bank.remoteId }),
             signal: AbortSignal.timeout(330000),
           });
+          checkEngine(upstream, bank.service);
           if (!upstream.ok) {
             let detail = `engine HTTP ${upstream.status}`;
             try {

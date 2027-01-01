@@ -13,7 +13,8 @@ import { buildRowViews } from '../core/rows';
 import { buildSimplifiedProject } from '../core/simpleExport';
 import { buildUfdata } from '../core/ufdata';
 import { crossfadeVoice, echoLength, localDynamics } from '../core/localEffects';
-import { decodeGlobalAudio, mixGlobalAudio } from '../core/globalAudio';
+import { upsample, upsampleSinger } from '../core/upsample';
+import { AUDIO_RATE, decodeGlobalAudio, mixGlobalAudio } from '../core/globalAudio';
 import { decodeWavPcm16, encodeWavPcm16, type DecodedWav } from '../core/wav';
 import { SynthesisCache } from '../core/synthesisCache';
 import { downloadBlob, saveLegacyTextFile } from '../core/download';
@@ -38,7 +39,7 @@ export function usePlayback(deps: PlaybackDeps) {
   const timeline = computed(() => createPlaybackTimeline(rows.value));
   const instrumentSoloSamples = deps.instrumentSoloSamples as Map<number, Float64Array>;
   const projectDocument = deps.projectDocument as Ref<Record<string, unknown> | null>;
-  const mixedSamplesCache = deps.mixedSamplesCache as Ref<Int16Array | null>;
+  const mixedSamplesCache = deps.mixedSamplesCache as Ref<{ samples: Int16Array; sampleRate: number } | null>;
   let monitorHandle: number | null = null;
   let synthRun = 0;
   let audioContext: AudioContext | null = null;
@@ -315,7 +316,7 @@ function createMix(
   beat?: Float64Array,
   solo = false,
 ) {
-  let length = solo ? 0 : Math.max(currentPlan.totalSamples, 0);
+  let length = solo ? 0 : Math.round(currentPlan.totalSamples * sampleRate / AUDIO_RATE);
   for (const instrument of instruments) {
     const start = solo ? 0 : Math.round(instrument.row.start_seconds * sampleRate);
     length = Math.max(length, start + instrument.samples.length);
@@ -343,14 +344,14 @@ function createMix(
     const row = rowUsesLocalSinger(rawRowAt(lane.row_index))
       ? rowsByIndex.get(lane.row_index)
       : undefined;
-    const rowSamples = new Float64Array(row ? echoLength(frameCount, sampleRate, lane.techniques) : frameCount);
+    const rowSamples = new Float64Array(row ? echoLength(frameCount, wav.sampleRate, lane.techniques) : frameCount);
     for (let index = 0; index < frameCount; index += 1) {
       rowSamples[index] = (wav.samples[index * channels] / 32767) * lane.volume;
     }
     if (row) localDynamics(rowSamples, wav.sampleRate, row);
     const withAmplitude = applyAmplitudeEnvelope(rowSamples, lane.techniques, wav.sampleRate);
-    const withEcho = applyEcho(withAmplitude, lane.techniques, wav.sampleRate);
-    const start = solo ? 0 : Math.round(lane.start_seconds * wav.sampleRate);
+    const withEcho = upsample(applyEcho(withAmplitude, lane.techniques, wav.sampleRate), wav.sampleRate, sampleRate);
+    const start = solo ? 0 : Math.round(lane.start_seconds * sampleRate);
     if (start + withEcho.length > length) {
       length = start + withEcho.length;
       const extended = new Float64Array(length);
@@ -480,11 +481,16 @@ async function renderPlan(onlyRow?: RowView) {
       const id = Number(slot);
       const other = alternatives.get(id) ?? await renderBank(id);
       alternatives.set(id, other);
+      const rate = Math.max(voice.sampleRate, other.sampleRate);
+      if (voice.sampleRate < rate) {
+        voice = upsampleSinger(voice, rate);
+        cloned = true;
+      }
       if (!cloned) {
         voice = { ...sourceVoice, samples: sourceVoice.samples.slice() };
         cloned = true;
       }
-      crossfadeVoice(voice.samples, other.samples, voice.sampleRate, event);
+      crossfadeVoice(voice.samples, upsampleSinger(other, rate).samples, rate, event);
     }
     return voice;
   };
@@ -520,34 +526,55 @@ async function renderPlan(onlyRow?: RowView) {
     await Promise.all(Array.from({ length: Math.min(6, count) }, worker));
     return voices;
   }
-  const [voices, instrumentLanes, imported, beat] = await Promise.all([
+  const [voices, instrumentLanes, beat] = await Promise.all([
     renderInitialVoices(),
     synthesizeInstruments(selectedInstruments, valid, taskReady),
-    withImport && !partial ? decodeGlobalAudio(asDict(projectDocument.value?.全局音频)) : undefined,
     beatMode.value && !partial ? renderBeats(projectDocument.value?.声乐曲,normalizeBeatData(projectDocument.value?.打节拍),currentPlan.totalSamples) : undefined,
   ]).catch(error => {
     failed = true;
     throw error;
   });
   if (!valid()) return;
-  if (!beat && !imported && !order.length && !instrumentLanes.length) throw new Error(t('panel.emptyLanes'));
   if (!partial) instrumentSoloSamples.clear();
   for (const lane of instrumentLanes) instrumentSoloSamples.set(lane.row.row_index, lane.samples);
-  const sampleRate = voices[0]?.sampleRate ?? 16000;
-  const mix = createMix(sampleRate, instrumentLanes, currentPlan, rowsByIndex, imported, beat, !!partial);
+  let imported: GlobalLane | undefined;
+  async function startMix(rate: number) {
+    imported = withImport && !partial ? await decodeGlobalAudio(asDict(projectDocument.value?.全局音频), rate) : undefined;
+    if (!beat && !imported && !order.length && !instrumentLanes.length) throw new Error(t('panel.emptyLanes'));
+    const instruments = instrumentLanes.map(lane => ({
+      ...lane, samples: upsample(lane.samples, AUDIO_RATE, rate),
+    }));
+    return createMix(rate, instruments, currentPlan!, rowsByIndex, imported,
+      beat && upsample(beat, AUDIO_RATE, rate), !!partial);
+  }
+  let sampleRate = voices.length ? Math.max(...voices.map(v => v.sampleRate)) : AUDIO_RATE;
+  if (instrumentLanes.length || beat) sampleRate = Math.max(sampleRate, AUDIO_RATE);
+  let mix = await startMix(sampleRate);
+  function addVoice(index: number, voice: DecodedWav) {
+    for (const lane of lanesByRequest.get(index) ?? []) {
+      if (partial && lane.row_index !== partial.index) continue;
+      mix.add(lane, voice);
+      markRowConverted(lane.row_index);
+    }
+  }
   for (const [pos, item] of order.entries()) {
     if (!valid()) return;
     const voice = voices[pos] ?? await renderVoice(item.index);
     if (!voices[pos]) taskReady();
     if (!valid()) return;
-    for (const lane of lanesByRequest.get(item.index) ?? []) {
-      if (partial && lane.row_index !== partial.index) continue;
-      mix.add(lane, voice);
-      markRowConverted(lane.row_index);
+    // Streaming reveals rates one phrase at a time. Rebuild from original
+    // PCM when the rate increases so the export never resamples a limited mix.
+    if (voice.sampleRate > sampleRate) {
+      sampleRate = voice.sampleRate;
+      mix = await startMix(sampleRate);
+      if (!valid()) return;
+      for (let i = 0; i < pos; i++) addVoice(order[i].index, voices[i]);
     }
+    voices[pos] = voice;
+    addVoice(item.index, voice);
     if (progressive) {
       const next = order[pos + 1];
-      const samples = mix.seal(next?.start);
+      const samples = mix.seal(next && Math.round(next.start * sampleRate / AUDIO_RATE));
       preview = { samples, rate: sampleRate };
       player?.append(samples, sampleRate, !next);
     }
@@ -555,7 +582,7 @@ async function renderPlan(onlyRow?: RowView) {
   const mixed = mix.seal();
   if (timingsChanged) deps.saveTempProject();
   if (partial) return { mixed, sampleRate };
-  mixedSamplesCache.value = mixed;
+  mixedSamplesCache.value = { samples: mixed, sampleRate };
   waveformVersion.value += 1;
   const wav = encodeWavPcm16(mixed, sampleRate);
   const blob = new Blob([wav.buffer as ArrayBuffer], { type: 'audio/wav' });

@@ -474,7 +474,7 @@ export async function handleBridge(req, res, config) {
       if (!parsed.ok) return true;
       const cache = bridgeCache(resolvedConfig).wav;
       const cacheKey = SynthesisCache.key(
-        bank.service === 'diffsinger' ? 'diffsinger-v5' : 'local',
+        'local-native-v6',
         bank.service ?? '',
         bank.base ?? '',
         bank.remoteId ?? '',

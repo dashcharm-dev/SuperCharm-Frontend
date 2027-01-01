@@ -132,7 +132,7 @@ def phrase_key(bank, config, words, f0, performed, samples, edits=None):
     feed = {'f0': f0}
     if performed is not None:
         feed['performed'] = performed
-    return _cache_key(bank['model'], ['phrase-pcm16k-v3', repr(meta)], feed)
+    return _cache_key(bank['model'], ['phrase-native-v4', repr(meta)], feed)
 
 
 def load_phrase(key, samples, with_durations=False):

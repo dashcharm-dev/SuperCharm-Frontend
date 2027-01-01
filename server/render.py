@@ -17,8 +17,6 @@ from voicebanks import load, ONSET_TYPES
 from ds_variance import DEFAULTS
 from tensor_cache import load_phrase, phrase_key, run_cached, save_phrase
 
-RATE = 16000
-
 
 def syllable(text):
     if not text.strip():
@@ -106,11 +104,12 @@ def apply_curve(f0, times, curve):
     return np.where(f0 > 0, hz(midi), 0).astype(f0.dtype)
 
 
-def classic(bank, notes, pitches, length, curve=None):
+def classic(bank, notes, pitches, duration, curve=None):
     import pyworld as world
-    output = np.zeros(length)
-    for start, end, midi, text in notes:
-        path, timing = select_sample(bank, text, midi)
+    sources = [select_sample(bank, text, midi) for _, _, midi, text in notes]
+    output_rate = max(sf.info(path).samplerate for path in {path for path, _ in sources})
+    output = np.zeros(math.ceil(duration * output_rate))
+    for (start, end, midi, _), (path, timing) in zip(notes, sources):
         offset, consonant, cutoff, pre, overlap = np.array(timing) / 1000
         samples, rate = sf.read(path, always_2d=True)
         stop = len(samples) - round(cutoff * rate) if cutoff >= 0 else round((offset - cutoff) * rate)
@@ -134,15 +133,15 @@ def classic(bank, notes, pitches, length, curve=None):
         target = apply_curve(target, origin + t, curve)
         target[f0[idx] == 0] = 0
         wave = world.synthesize(target, spec[idx], noise[idx], rate)
-        wave = resample_poly(wave, RATE, rate)[:round(span * RATE)]
-        fade = min(len(wave) // 2, round(RATE * max(.008, min(overlap, lead))))
+        wave = resample_poly(wave, output_rate, rate)[:round(span * output_rate)]
+        fade = min(len(wave) // 2, round(output_rate * max(.008, min(overlap, lead))))
         if fade:
             wave[:fade] *= np.linspace(0, 1, fade)
             wave[-fade:] *= np.linspace(1, 0, fade)
-        a = round(origin * RATE)
+        a = round(origin * output_rate)
         dest = output[a:a + len(wave)]
         dest += wave[:len(dest)]
-    return output
+    return output, output_rate
 
 
 def options():
@@ -817,8 +816,8 @@ def synthesize_groups(bank, notes, pitches, length, curve, get_models, config=No
         times = origin + np.arange(cursor + 8) * frame
         f0 = pitch_curve(pitches, times).astype(np.float32)[None, :]
         performed = apply_curve(f0, times, curve) if curve is not None else None
-        a = round(group[0][0] * RATE)
-        b = round(group[-1][1] * RATE)
+        a = round(group[0][0] * rate)
+        b = round(group[-1][1] * rate)
         edits = config.get('_phone_edits', {})
         signature = [(idx, edits[key]) for idx, key in note_words.items() if key in edits]
         key = phrase_key(bank, config, words, f0, performed, b - a, signature or None)
@@ -874,10 +873,9 @@ def synthesize_groups(bank, notes, pitches, length, curve, get_models, config=No
             {i.name: inputs[i.name] for i in specs}, validate=finite_tensor)[0]
         wave = run_cached(vocoder, bank['vocoder'], None, {'mel': mel, 'f0': f0},
             validate=lambda outputs: valid_waveform(outputs, rate))[0].reshape(-1)
-        audio = resample_poly(wave, RATE, rate)
-        trim = round(8 * frame * RATE)
-        clip = audio[trim:trim + b - a]
-        fade = min(80, len(clip) // 2)
+        trim = 8 * int(settings['hop_size'])
+        clip = wave[trim:trim + b - a].copy()
+        fade = min(round(.005 * rate), len(clip) // 2)
         if fade:
             clip[:fade] *= np.linspace(0, 1, fade)
             clip[-fade:] *= np.linspace(1, 0, fade)
@@ -920,7 +918,7 @@ def render(root, deps, request):
     if report and summary['kind'] != 'diffsinger':
         raise ValueError('Expected a DiffSinger voicebank')
     if summary['kind'] == 'classic':
-        wave = classic(bank, notes, pitches, math.ceil(duration * RATE), curve)
+        wave, rate = classic(bank, notes, pitches, duration, curve)
     else:
         config = dict(options())
         config['_language'] = request.get('language') or 'chinese'
@@ -938,12 +936,13 @@ def render(root, deps, request):
             config.update(_inspect=inspect, _phone_results={}, _note_ids=ids,
                           _phone_edits={key: n['phone_edit'] for key, n in zip(ids, ordered)
                                         if isinstance(n.get('phone_edit'), dict)})
-        wave = diffuse(bank, notes, pitches, math.ceil(duration * RATE), curve, config)
+        rate = int(bank['settings']['sample_rate'])
+        wave = diffuse(bank, notes, pitches, math.ceil(duration * rate), curve, config)
     peak = np.max(np.abs(wave))
     if not inspect and (not np.isfinite(peak) or peak < 1e-7):
         raise ValueError('Empty or invalid audio')
     buf = io.BytesIO()
-    sf.write(buf, wave[:0] if inspect else wave * (.82 / peak), RATE, subtype='PCM_16', format='WAV')
+    sf.write(buf, wave[:0] if inspect else wave * (.82 / peak), rate, subtype='PCM_16', format='WAV')
     wav = buf.getvalue()
     if report:
         # A private RIFF chunk keeps alignment and PCM together through both caches.

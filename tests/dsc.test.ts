@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createPhonemizerData } from '../src/core/phonemizer';
 import { editableStages, interpretProject, parseDscText } from '../src/core/dsc';
+import { addDefaultTone, importTips } from '../src/core/importTips';
 import type { G2pTable, PhonemizerData } from '../src/core/types';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,6 +30,52 @@ interface GoldenPlan {
 }
 
 describe('dsc standard-request conversion', () => {
+  it('groups missing timbres without changing imported rows or unrelated warnings', () => {
+    const data = loadData();
+    const rows = Array.from({ length: 125 }, () => ({ 音符: [] }));
+    const project = { 声乐曲: rows, 自定义: 'keep' };
+    const before = JSON.stringify(project);
+    const { warnings } = interpretProject(project, data);
+    const tips = importTips([...warnings, 'other'], project, () => false);
+    expect(tips.other).toEqual(['other']);
+    expect(tips.missing.size).toBe(125);
+    expect(tips.canAdd).toBe(true);
+    expect(importTips(warnings, project, () => true).canAdd).toBe(false);
+    expect(JSON.stringify(project)).toBe(before);
+  });
+
+  it('only fills blank native roles on request and preserves legacy fields', () => {
+    const data = loadData();
+    const project = parseDscText(JSON.stringify({
+      文件签名: 'dscm', 主版本号: 1, 副版本号: 2, 音色: [], 自定义: 42,
+      声乐曲: [
+        { 角色: ['', '和声'], 音符: [] }, { 角色: ['原角色'], 音符: [] },
+        { 音符: [], 外部: true }, { 纯音乐: true, 音符: [] },
+      ],
+    }));
+    const { warnings } = interpretProject(project, data);
+    const tips = importTips(warnings, project, row => !!row.外部);
+    expect([...tips.missing]).toEqual([0, 1]);
+    expect(addDefaultTone(project, tips.missing)).toBe(true);
+    expect(project.声乐曲).toEqual([
+      { 角色: ['女生1', '和声', '', '', ''], 音符: [] }, { 角色: ['原角色'], 音符: [] },
+      { 音符: [], 外部: true }, { 纯音乐: true, 音符: [] },
+    ]);
+    expect(project).toMatchObject({ 文件签名: 'dscm', 主版本号: 1, 副版本号: 2, 自定义: 42 });
+    expect(addDefaultTone(project, tips.missing)).toBe(false);
+    expect(interpretProject(parseDscText(JSON.stringify(project)), data).warnings).toEqual([]);
+  });
+
+  it('reports missing curves separately without replacing a custom tone', () => {
+    const project = { 音色: [{ 名称: 'Custom' }], 声乐曲: [{ 音符: [] }] };
+    const { warnings } = interpretProject(project, loadData());
+    const tips = importTips(warnings, project, () => false);
+    expect(tips.incomplete.size).toBe(1);
+    expect(tips.canAdd).toBe(false);
+    expect(tips.other).toEqual([]);
+    expect(importTips(warnings, project, () => true).incomplete.size).toBe(0);
+  });
+
   it.each([
     ['日', 'ʐ', 'ʅ', 1000],
     ['人', 'ʐ', 'ɤ', 735],

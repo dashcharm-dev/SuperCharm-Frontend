@@ -85,6 +85,20 @@
   white-space: pre-wrap;
 }
 
+.message-overlay .welcome-message {
+  max-width: 32em;
+  margin: 0.8em auto;
+  font-size: clamp(16px, 2vw, 21px);
+  line-height: 1.55;
+}
+
+.import-tone-actions {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
 .welcome-copyright {
   position: fixed;
   left: 0;

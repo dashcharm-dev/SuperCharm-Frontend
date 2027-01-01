@@ -24,6 +24,7 @@ import { mixInstrumentRow } from '../core/midi';
 import { nextTick, watch, type Ref } from 'vue';
 import { normalizeBeatData } from '../core/beatData';
 import { parseDscText } from '../core/dsc';
+import { importTips } from '../core/importTips';
 import { requestBackendSynthesis, requestHealth, requestMidiSynthesis } from '../bridge/api';
 import { samplePitch } from '../core/pitchCurve';
 
@@ -239,7 +240,14 @@ async function onPickFile(event: Event) {
     if (!result) throw new Error(t('panel.playHint'));
     exportName.value = `${file.name.replace(/\.dsc$/i, '')}.wav`;
     statusText.value = `${t('status.loaded')} ${file.name}: ${result.requests.length} ${t('status.lane')} / ${result.stats.notes} ${t('status.note')} / ${result.totalSeconds.toFixed(2)} ${t('status.second')}`;
-    if (result.warnings.length > 0) openPanel(t('panel.importTips'), result.warnings.join('\n'));
+    if (result.warnings.length > 0) {
+      const tips = importTips(result.warnings, projectDocument.value ?? project, rowUsesLocalSinger);
+      const messages = [];
+      if (tips.missing.size) messages.push(t('panel.missingTone').replace('{count}', String(tips.missing.size)));
+      if (tips.incomplete.size) messages.push(t('panel.incompleteTone').replace('{count}', String(tips.incomplete.size)));
+      messages.push(...tips.other);
+      if (messages.length) openPanel(t('panel.importTips'), messages.join('\n'), tips.canAdd ? tips.missing : undefined);
+    }
   } catch (error) {
     statusText.value = '';
     openPanel(t('panel.openFailed'), error instanceof Error ? error.message : String(error));

@@ -7,6 +7,7 @@ import { playbackScrollDelta, slidePlayback } from './core/playbackScroll';
 import { audioUrl, normalizeAudio } from './core/globalAudio';
 import { requestHealth, requestMidiSynthesis } from './bridge/api';
 import { editableStages } from './core/dsc';
+import { addDefaultTone } from './core/importTips';
 import { PITCH_GRID, pitchFunction, trillPhase } from './core/pitchCurve';
 import ThemeSwitch from './ThemeSwitch.vue';
 import TimbreGrab from './TimbreGrab.vue';
@@ -75,6 +76,7 @@ import MarkerEditor from './components/panels/MarkerEditor.vue';
 interface PanelState {
   title: string;
   body: string;
+  missingToneRows?: ReadonlySet<number>;
 }
 
 type ToolPanelKind = 'arrange' | 'timbre' | 'beat' | 'importAudio' | 'dictionary' | 'autocompose';
@@ -2197,9 +2199,23 @@ const avatarStyle = computed(() => ({
   right: (-Number(timbrePanel.value.avatarOffsetX ?? 0)) + 'vw',
   top: (10 + Number(timbrePanel.value.avatarOffsetY ?? 0)) + 'vw',
 }));
-function openPanel(title: string, body = '') {
+function openPanel(title: string, body = '', missingToneRows?: ReadonlySet<number>) {
   if (/SUPERCHARM_(TIMIDITY|SF2)/.test(body)) body = t('tool.midiUnavailable');
-  panel.value = { title, body };
+  panel.value = { title, body, missingToneRows };
+}
+
+function fillImportedTone() {
+  const project = projectDocument.value;
+  const indices = panel.value?.missingToneRows;
+  if (project && indices && addDefaultTone(project, indices)) {
+    rows.value = buildRowViews(project).rows;
+    rawDataVersion.value++;
+    refreshProjectPlan(project);
+    clearExport();
+    pushProjectHistory();
+    saveTempProject();
+  }
+  closePanel();
 }
 
 function updateHistoryButtons() {
@@ -3411,7 +3427,11 @@ const markerEditorBindings = computed(() => ({
         <span class="welcome-card">
           <div class="welcome-title">{{ panel.title }}</div>
           <div class="welcome-message">{{ panel.body }}</div>
-          <input type="button" :value="t('welcome.confirm')" @click="closePanel" />
+          <div v-if="panel.missingToneRows" class="import-tone-actions">
+            <input type="button" :value="t('panel.keepProject')" @click="closePanel" />
+            <input type="button" :value="t('panel.addDefaultTone')" @click="fillImportedTone" />
+          </div>
+          <input v-else type="button" :value="t('welcome.confirm')" @click="closePanel" />
         </span>
       </div>
     </div>

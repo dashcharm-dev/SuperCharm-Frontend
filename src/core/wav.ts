@@ -1,4 +1,7 @@
+import type { PhoneTiming } from './diffTiming';
+
 export interface DecodedWav {
+  timings?: Record<string, PhoneTiming>;
   sampleRate: number;
   channels: number;
   samples: Int16Array;
@@ -46,6 +49,7 @@ export function decodeWavPcm16(buffer: ArrayBuffer): DecodedWav {
   let audioFormat = 0;
   let dataOffset = -1;
   let dataSize = 0;
+  let timings: DecodedWav['timings'];
   let offset = 12;
   while (offset + 8 <= buffer.byteLength) {
     const id = readAscii(offset, 4);
@@ -55,6 +59,8 @@ export function decodeWavPcm16(buffer: ArrayBuffer): DecodedWav {
       channels = view.getUint16(offset + 10, true);
       sampleRate = view.getUint32(offset + 12, true);
       bitsPerSample = view.getUint16(offset + 22, true);
+    } else if (id === 'dsph' && offset + 8 + size <= buffer.byteLength) {
+      timings = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, offset + 8, size)));
     } else if (id === 'data') {
       dataOffset = offset + 8;
       dataSize = Math.min(size, buffer.byteLength - dataOffset);
@@ -73,7 +79,7 @@ export function decodeWavPcm16(buffer: ArrayBuffer): DecodedWav {
   for (let frame = 0; frame < totalFrames; frame += 1) {
     samples[frame] = view.getInt16(dataOffset + frame * channels * 2, true);
   }
-  return { sampleRate, channels, samples };
+  return { sampleRate, channels, samples, timings };
 }
 
 export function mixPcm16(lanes: Int16Array[]): Int16Array {

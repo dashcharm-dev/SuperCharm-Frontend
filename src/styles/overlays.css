@@ -1,0 +1,269 @@
+.welcome-overlay {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 15000000;
+}
+
+.message-overlay {
+  z-index: 20000000;
+}
+
+.welcome-bg {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+  opacity: 0.6;
+}
+
+.welcome-center {
+  position: fixed;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+}
+
+.welcome-card {
+  display: inline-block;
+  border-style: outset;
+  background-color: rgb(200 200 200 / 0.35);
+  border-width: 2px;
+  padding: 40px;
+}
+
+.welcome-title {
+  font-size: xx-large;
+}
+
+.welcome-progress {
+  display: inline-block;
+  position: relative;
+  width: 400px;
+  height: 30px;
+}
+
+.welcome-progress-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 400px;
+  height: 30px;
+  border-style: inset;
+  border-width: 2px;
+  box-sizing: border-box;
+}
+
+.welcome-progress-track {
+  position: absolute;
+  inset: 3px;
+}
+
+.welcome-progress-fill {
+  display: flex;
+  height: 100%;
+  overflow: hidden;
+}
+
+.welcome-progress-fill img {
+  width: 10px;
+  min-width: 0;
+  height: 100%;
+}
+
+.welcome-progress-fill img:nth-child(2) {
+  flex: 1 1 0;
+}
+
+.welcome-message {
+  font-size: xx-large;
+  white-space: pre-wrap;
+}
+
+.welcome-copyright {
+  position: fixed;
+  left: 0;
+  bottom: 10px;
+  width: 100%;
+  text-align: right;
+  padding-right: 20px;
+  box-sizing: border-box;
+}
+
+.file-info-overlay {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 10000006;
+  overflow: auto;
+}
+
+.file-info-bg {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -1;
+}
+
+.file-info-top {
+  width: 100%;
+  text-align: right;
+}
+
+.file-info-back {
+  display: inline-block;
+  cursor: pointer;
+  text-align: center;
+  position: fixed;
+  top: 0;
+  right: 48px;
+  z-index: 2;
+}
+
+.file-info-back img {
+  width: 32px;
+  height: 32px;
+}
+
+.file-info-content {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 1;
+  width: 100%;
+}
+
+.file-info-title {
+  font-size: xx-large;
+  text-align: center;
+}
+
+.file-info-content input {
+  background-color: rgb(0 0 0 / 0);
+  border-style: inset;
+  border-width: 1px;
+  font-size: large;
+  width: 400px;
+}
+
+.file-info-content input::placeholder,
+.file-info-textarea::placeholder {
+  color: inherit;
+  opacity: 1;
+}
+
+.file-info-textarea-wrap {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  border: 0 solid rgba(0, 0, 0, 0);
+  border-top-width: 201px;
+  z-index: 0;
+}
+
+.file-info-textarea {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  background-color: rgb(0 0 0 / 0);
+  border-style: inset;
+  border-width: 1px;
+  font-size: x-large;
+  resize: none;
+  z-index: 1000;
+}
+
+@media (max-width: 1200px) {
+  .toolbar {
+    white-space: normal;
+    max-width: calc(100vw - 8px);
+  }
+}
+
+.mobile-tools { display: none; }
+.add-sentence {
+  float: right;
+  cursor: pointer;
+  font: inherit;
+  min-height: 32px;
+  margin-bottom: 4px;
+}
+
+.lyric-input, .rows-after { clear: both; display: block; }
+.retro-range { touch-action: manipulation; }
+.row-params-col { max-width: 100%; }
+.volume-line, .param-line { max-width: 100%; flex-wrap: wrap; }
+.volume-line { justify-content: center; }
+.welcome-center { max-width: calc(100vw - 16px); }
+.welcome-card {
+  max-width: 100%;
+  box-sizing: border-box;
+  max-height: 90dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .mobile-tools {
+    display: block;
+    order: 1;
+    margin-left: auto;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+    border: 0;
+    min-height: 44px;
+  }
+  .convert-group { display: inline-flex; align-items: center; width: auto; gap: 3px; }
+  .auto-convert { position: static; }
+  .toolbar.compact .play-item ~ .tool-item { display: none; }
+  .toolbar-wrap { position: relative; text-align: left; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px 0; max-width: 100%; }
+  .toolbar > .tool-item { min-width: 40px; }
+  .top-spacer, .top-spacer + br { display: none; }
+  .song-title-wrap { margin-top: 12px; }
+  .add-sentence { min-height: 44px; padding: 0 12px; }
+  .lyric-label { line-height: 44px; }
+  .lyric-input { min-height: 40px; background: rgb(255 255 255 / 40%); }
+  .row-line { line-height: 2; overflow-wrap: anywhere; }
+  .score-head { overflow-x: auto; }
+  .technique-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px 5px;
+    overflow: visible;
+    white-space: normal;
+  }
+  .tech-mode-group { display: flex; flex-wrap: wrap; flex-basis: 100%; gap: 8px; }
+  .technique-item { max-width: 94px; overflow-wrap: anywhere; }
+  .technique-item .tech-timbre-select { display: block; margin: 0 auto; }
+  .tech-timbre-select + br { display: none; }
+  .row-actions { flex-wrap: wrap; justify-content: center; }
+  .row-params { justify-content: center; }
+  .row-params-col { flex-wrap: wrap; }
+  .volume-line { display: grid; grid-template-columns: auto minmax(0, 1fr); white-space: normal; }
+  .retro-range { max-width: 100%; height: 32px; }
+  .volumes-col { align-items: stretch; }
+  .welcome-center { width: calc(100vw - 16px); }
+  .welcome-card { padding: 16px; }
+  .welcome-title { font-size: 22px; }
+  .welcome-message { font-size: 18px; }
+  .welcome-progress, .welcome-progress-bg { width: 100%; }
+  .welcome-center .welcome-card { width: 100%; }
+}

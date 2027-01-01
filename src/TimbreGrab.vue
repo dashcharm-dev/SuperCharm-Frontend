@@ -167,9 +167,9 @@ onUnmounted(() => { moving = null; });
       <small>{{ t('tool.grabHint') }}</small>
       <input ref="fileInput" type="file" accept="audio/*" hidden @change="choose" />
       <button type="button" :disabled="busy" @click="fileInput?.click()"><img src="/_742/_752.png" alt="" />{{ t('tool.importAudio') }}</button>
-      <label><input v-model.number="wave" type="range" min="0" max="1" step=".01" />{{ t('tool.waveAlpha') }}</label>
-      <label><input v-model.number="alpha" type="range" min="0" max="1" step=".01" />{{ t('tool.specAlpha') }}</label>
-      <label><input v-model.number="gain" type="range" min="0" max="1" step=".01" />{{ t('tool.specGain') }}</label>
+      <label><input v-model.number="wave" type="range" min="0" max="1" step=".01" data-default=".5" />{{ t('tool.waveAlpha') }}</label>
+      <label><input v-model.number="alpha" type="range" min="0" max="1" step=".01" data-default=".8" />{{ t('tool.specAlpha') }}</label>
+      <label><input v-model.number="gain" type="range" min="0" max="1" step=".01" data-default=".6" />{{ t('tool.specGain') }}</label>
       <button type="button" draggable="true" :disabled="!pcm.length" @dragstart="$event.dataTransfer?.setData('text/plain','new-band')" @click="add()">
         <img src="/_742/_753.png" draggable="false" alt="" />{{ t('tool.harmonic') }}
       </button>

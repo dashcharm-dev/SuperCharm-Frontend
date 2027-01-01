@@ -11,6 +11,8 @@
     "dev": "node server/dev.mjs",
     "build": "vue-tsc --noEmit && vite build",
     "serve": "node server/serve.mjs",
+    "engine:diffsinger": "node server/engine_service.mjs --port 8692 --engine diffsinger",
+    "engine:classic": "node server/engine_service.mjs --port 8691 --engine classic",
     "typecheck": "vue-tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run --passWithNoTests"

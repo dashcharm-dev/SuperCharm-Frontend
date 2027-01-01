@@ -5,7 +5,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { createPhonemizerData } from '../src/core/phonemizer';
-import { interpretProject, parseDscText } from '../src/core/dsc';
+import { editableStages, interpretProject, parseDscText } from '../src/core/dsc';
 import type { G2pTable, PhonemizerData } from '../src/core/types';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -29,6 +29,81 @@ interface GoldenPlan {
 }
 
 describe('dsc standard-request conversion', () => {
+  it.each([
+    ['日', 'ʐ', 'ʅ', 1000],
+    ['人', 'ʐ', 'ɤ', 735],
+    ['妈', 'm', 'a', 420],
+  ] as const)('sustains a lone voiced consonant in %s (%s)', (lyric, key, vowel, duration) => {
+    const stage: Record<string, unknown> = {
+      类型: '浊辅音', 开始音标: key, 结束音标: key, 持续时间: duration, 继续: true,
+    };
+    const syllable = { 核心元音: vowel, 发音详细参数: { 核心发音小段数组: [stage] } };
+    const row = { 音符: [
+      { 歌词: '好', 时长: 1, 音高: 60 },
+      { 歌词: lyric, 时长: 1, 音高: 59, 音节发音: syllable },
+      { 歌词: '子', 时长: 1, 音高: 60 },
+    ] };
+    const data = loadData();
+    const request = interpretProject({ 声乐曲: [row] }, data).requests[0];
+    expect(request.phoneme_specs.n1).toEqual([expect.objectContaining({ role: 'N', sym: key })]);
+    expect(request.baked_stages.n1.core).toMatchObject([{ start_key: key, duration, continues: true }]);
+    expect(editableStages(lyric, syllable, data)).toEqual([stage]);
+    expect(request.phoneme_specs.n2[0].role).toBe('O');
+
+    // A separate vowel gives the onset its own timing again.
+    syllable.发音详细参数.核心发音小段数组.push({
+      ...stage, 类型: '普通声带音', 开始音标: vowel, 结束音标: vowel,
+    });
+    const separate = interpretProject({ 声乐曲: [row] }, data).requests[0];
+    expect(separate.phoneme_specs.n1[0].role).toBe('O');
+    expect(separate.phoneme_specs.n1.some(spec => spec.role === 'N')).toBe(true);
+  });
+
+  it('normalizes legacy plosive transitions without rewriting edited stages', () => {
+    const stages = [
+      { 类型: '爆破声带音', 开始音标: '釟', 结束音标: '夿', 持续时间: 97 },
+      { 类型: '_9546', 开始音标: '夿', 结束音标: 'a', 持续时间: 159, 继续: true, 待续: true },
+      { 类型: '普通声带音', 开始音标: 'a', 结束音标: 'i', 持续时间: 744 },
+    ];
+    const note = { 时长: 1, 音高: 64, 歌词: '白', 音节发音: {
+      发音详细参数: { 核心发音小段数组: stages },
+    } };
+    const plan = interpretProject({ 声乐曲: [{ 音符: [note] }] }, loadData());
+    expect(plan.requests[0].baked_stages.n0.core[1]).toMatchObject({
+      type: 'voiced_plosive_to_vowel', start_key: '夿', end_key: 'a', duration: 159,
+      continues: true, to_continue: true,
+    });
+    expect(stages[1].类型).toBe('_9546');
+  });
+
+  it('fills empty pronunciation details from templates while preserving transitions', () => {
+    const data = loadData();
+    data.stageTemplates = JSON.parse(fs.readFileSync(
+      path.join(ROOT, 'public/data/mandarin-stage-templates.json'), 'utf8')).templates;
+    const syllable = { 原生表音法的音节: 'gong1', 发音详细参数: {
+      核心发音小段数组: [],
+      后面的音节过度发音小段: { 用于过度时使能: true, 持续时间: 180, 开始音标: 'u', 结束音标: 'i' },
+    } };
+    const note = { 时长: 1, 音高: 64, 歌词: '公', 音节发音: syllable };
+    const plan = interpretProject({ 声乐曲: [{ 音符: [note] }] }, data);
+    expect(plan.requests[0].baked_stages.n0.core).toHaveLength(3);
+    expect(plan.requests[0].following_transitions.n0).toMatchObject({ enabled: true, duration: 180 });
+    expect(syllable.发音详细参数.核心发音小段数组).toEqual([]);
+  });
+
+  it('round-trips edited stage geometry and keeps the source template intact', () => {
+    const data = loadData();
+    data.stageTemplates = JSON.parse(fs.readFileSync(
+      path.join(ROOT, 'public/data/mandarin-stage-templates.json'), 'utf8')).templates;
+    const stages = editableStages('公', { 原生表音法的音节: 'gong1' }, data);
+    expect(stages).toHaveLength(3);
+    expect(stages[0].音量包络).toHaveProperty('中间位置x');
+    stages[2].开始控制点时间 = .42;
+    const syllable = JSON.parse(JSON.stringify({ 发音详细参数: { 核心发音小段数组: stages } }));
+    expect(editableStages('公', syllable, data)[2].开始控制点时间).toBe(.42);
+    expect(data.stageTemplates?.gong.stages[2].sct).toBe(.3);
+  });
+
   it('matches the Python dsc_interpreter golden plan', () => {
     const data = loadData();
     const projectText = fs.readFileSync(

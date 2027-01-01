@@ -72,7 +72,7 @@ function distribute() {
         <meter :value="line.notes.length" :max="longest" /> {{ line.notes.length }}
       </div>
       <label v-else-if="step === 'mapping'">
-        <input v-model.number="line.auto.句子在整体势的时间点" type="range" min="0" max="1" step="0.001" />
+        <input v-model.number="line.auto.句子在整体势的时间点" type="range" min="0" max="1" step="0.001" data-default="0" />
         {{ Math.round(line.auto.句子在整体势的时间点 * 1000) / 10 }}%
       </label>
       <div v-else-if="step === 'pauses' || step === 'middle'">

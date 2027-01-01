@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import http from 'node:http';
+import { pipeline } from 'node:stream';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleBridge, resolveBackendConfig } from './bridge.mjs';
+import { ensureEngines } from './engines.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_DIR = path.join(REPO_ROOT, 'dist');
 const port = Number(process.env.FRONTEND_PORT ?? 8694);
 const host = process.env.FRONTEND_HOST ?? '127.0.0.1';
+const engines = await ensureEngines();
 const config = resolveBackendConfig();
 
 const MIME_TYPES = {
@@ -24,6 +27,7 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml',
   '.gz': 'application/gzip',
   '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
 };
 
 function resolveStaticFile(pathname) {
@@ -36,9 +40,11 @@ function resolveStaticFile(pathname) {
   const safePath = path.normalize(decoded).replace(/^([/\\])+/, '');
   const target = path.resolve(DIST_DIR, safePath);
   if (target !== DIST_DIR && !target.startsWith(DIST_DIR + path.sep)) return null;
-  if (fs.existsSync(target) && fs.statSync(target).isFile()) return target;
+  const stat = fs.statSync(target, { throwIfNoEntry: false });
+  if (stat?.isFile()) return { file: target, stat };
   const index = path.join(DIST_DIR, 'index.html');
-  return fs.existsSync(index) ? index : null;
+  const indexStat = fs.statSync(index, { throwIfNoEntry: false });
+  return indexStat?.isFile() ? { file: index, stat: indexStat } : null;
 }
 
 const server = http.createServer((req, res) => {
@@ -51,22 +57,39 @@ const server = http.createServer((req, res) => {
         return;
       }
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-      const file = resolveStaticFile(url.pathname);
-      if (!file) {
+      const resolved = resolveStaticFile(url.pathname);
+      if (!resolved) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('not found. Run "npm run build" first.');
         return;
       }
+      const { file, stat } = resolved;
       const ext = path.extname(file).toLowerCase();
+      const hashed = path.dirname(file) === path.join(DIST_DIR, 'assets') &&
+        /-[A-Za-z0-9_-]{8}\.(js|css)$/.test(file);
+      const html = ext === '.html' || ext === '.htm';
+      const tag = `W/"${stat.size}-${stat.mtimeMs}"`;
+      const cacheHeaders = html ? { 'Cache-Control': 'no-store' } : {
+        'Cache-Control': hashed ? 'public, max-age=31536000, immutable' : 'private, no-cache',
+        ETag: tag,
+      };
+      if (!html && req.headers['if-none-match']?.split(/,\s*/).includes(tag)) {
+        res.writeHead(304, cacheHeaders);
+        res.end();
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': MIME_TYPES[ext] ?? 'application/octet-stream',
-        'Cache-Control': 'no-store',
+        'Content-Length': stat.size,
+        ...cacheHeaders,
       });
       if (req.method === 'HEAD') {
         res.end();
         return;
       }
-      fs.createReadStream(file).pipe(res);
+      // Closing a tab or rebuilding dist during a transfer should only end
+      // that response, not leave a file stream with an unhandled error.
+      pipeline(fs.createReadStream(file), res, () => {});
     })
     .catch((error) => {
       if (!res.headersSent) {
@@ -75,6 +98,14 @@ const server = http.createServer((req, res) => {
       }
     });
 });
+
+function shutdown() {
+  engines.stop();
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 500).unref();
+}
+process.once('SIGINT', shutdown);
+process.once('SIGTERM', shutdown);
 
 server.listen(port, host, () => {
   console.log(`SuperCharm-Frontend server: http://${host}:${port}`);

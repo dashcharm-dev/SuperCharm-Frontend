@@ -1,6 +1,30 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { scheduleBeats } from '../src/core/beatAudio';
-import { normalizeAudio, mixGlobalAudio } from '../src/core/globalAudio';
+import { decodeGlobalAudio, normalizeAudio, mixGlobalAudio } from '../src/core/globalAudio';
+
+it('shares decoded audio across volume and offset edits without reusing old mix settings', async () => {
+  const decode = vi.fn(async (bytes: ArrayBuffer) => ({
+    numberOfChannels: 1, length: 1,
+    getChannelData: () => Float32Array.of(new Uint8Array(bytes)[0] / 4),
+  }));
+  vi.stubGlobal('OfflineAudioContext', class { decodeAudioData = decode });
+  try {
+    const [original, moved] = await Promise.all([
+      decodeGlobalAudio({ 原始数据: 'AQ==' }),
+      decodeGlobalAudio({ 原始数据: 'data:audio/wav;base64,AQ==', 平移: 0.5, 音量: 0.5 }),
+    ]);
+    expect(decode).toHaveBeenCalledTimes(1);
+    expect(moved?.samples).toBe(original?.samples);
+    expect(original).toMatchObject({ offset: 0, volume: 1 });
+    const sum = new Float64Array(8001);
+    mixGlobalAudio(sum, moved!);
+    expect(sum[8000]).toBe(0.125);
+    expect((await decodeGlobalAudio({ 原始数据: 'Ag==' }))?.samples[0]).toBe(0.5);
+    expect(decode).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 const config = {
   打节拍: [{

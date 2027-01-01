@@ -2,6 +2,7 @@ const key = 'supercharm.tempProject.v1';
 const external = 'indexedDB';
 let revision = 0;
 let connection: Promise<IDBDatabase> | undefined;
+let writingExternal = false;
 
 function openStore() {
   return connection ??= new Promise<IDBDatabase>((resolve, reject) => {
@@ -30,24 +31,36 @@ async function access(action: 'put' | 'get' | 'delete', text?: string) {
 
 export async function saveTemporary(text: string) {
   const current = ++revision;
-  const wasExternal = localStorage.getItem(key) === external;
+  const previous = localStorage.getItem(key);
   try {
-    localStorage.setItem(key, text);
-    if (wasExternal || connection) void access('delete').catch(() => {});
+    if (previous !== text) localStorage.setItem(key, text);
+    if (previous === external || writingExternal) clearExternal();
     return;
   } catch (error) {
     if (!(error instanceof DOMException && error.name === 'QuotaExceededError')) throw error;
   }
-  // Publish the pointer only after the larger snapshot is durable.
-  await access('put', text);
-  if (current === revision) localStorage.setItem(key, external);
+  writingExternal = true;
+  try {
+    // Skip obsolete snapshots queued while IndexedDB was opening.
+    await openStore();
+    if (current !== revision) return;
+    await access('put', text);
+    if (current === revision) localStorage.setItem(key, external);
+  } finally {
+    if (current === revision) writingExternal = false;
+  }
+}
+
+function clearExternal() {
+  writingExternal = false;
+  void access('delete').catch(() => {});
 }
 
 export function clearTemporary() {
   ++revision;
   const wasExternal = localStorage.getItem(key) === external;
   localStorage.removeItem(key);
-  if (wasExternal || connection) void access('delete').catch(() => {});
+  if (wasExternal || writingExternal) clearExternal();
 }
 
 export async function readTemporary() {

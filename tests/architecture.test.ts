@@ -1,5 +1,5 @@
 import { Readable } from 'node:stream';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import '../src/core/plugins';
 import {
   getActiveG2PEngine,
@@ -132,7 +132,7 @@ function createResponse(): {
   }, captured };
 }
 
-function createJsonRequest(method: string, url: string, payload: unknown): unknown {
+function createJsonRequest(method: string, url: string, payload: unknown) {
   const req = Readable.from([Buffer.from(JSON.stringify(payload))]);
   return Object.assign(req, { method, url });
 }
@@ -174,6 +174,160 @@ describe('pluggable G2P and synthesis backends', () => {
     expect(plan.backendId).toBe('supercharm');
     expect(plan.requests).toEqual([]);
     expect(plan.stats).toEqual({ lanes: 0, notes: 0 });
+  });
+
+  it('limits singer discovery and rendering to the local editor', async () => {
+    const config = createBridgeConfig([]);
+    const summary = { id: 0, name: 'Demo', kind: 'classic' as const };
+    config.singers = [{ summary, synthesize: createFakeAdapter('demo').synthesize }];
+    const host = '127.0.0.1:8694';
+    for (const origin of ['http://' + host, 'https://other.test']) {
+      const headers = { host, origin };
+      const list = createResponse();
+      await handleBridge({ method: 'GET', url: '/api/singers', headers }, list.res, config);
+      const allowed = origin === 'http://' + host;
+      expect(JSON.parse(list.captured.body)).toEqual(allowed ? [summary] : []);
+      const req = createJsonRequest('POST', '/api/backends/singer-0/synthesize', { notes: [] });
+      const audio = createResponse();
+      await handleBridge(Object.assign(req, { headers }), audio.res, config);
+      expect(audio.captured.statusCode).toBe(allowed ? 200 : 404);
+    }
+  });
+
+  it('rejects incompatible engines and keeps headerless catalogs usable', async () => {
+    const config = { ...createBridgeConfig([]), engines: { classic: 'http://localhost:8691' } };
+    const get = async (url: string) => {
+      const result = createResponse();
+      await handleBridge({ method: 'GET', url, headers: { host: 'localhost' } }, result.res, config);
+      return result.captured;
+    };
+    try {
+      for (const [protocol, engine, accepted] of [
+        ['1', 'classic', true], ['2', 'classic', false], ['1', 'diffsinger', false], ['', '', true],
+      ] as const) {
+        const headers = new Headers();
+        if (protocol) headers.set('SuperCharm-Protocol', protocol);
+        if (engine) headers.set('SuperCharm-Engine', engine);
+        vi.stubGlobal('fetch', async () => new Response('[{"id":0,"kind":"classic"}]', { headers }));
+        expect(JSON.parse((await get('/api/singers')).body)).toHaveLength(accepted ? 1 : 0);
+        expect((await get('/api/engines/classic/capabilities')).statusCode).toBe(accepted ? 200 : 502);
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('loads local catalogs only on demand and shares concurrent lookups', async () => {
+    const config = { ...createBridgeConfig([createFakeAdapter('native')]),
+      engines: { classic: 'http://localhost:8691', diffsinger: 'http://localhost:8692' } };
+    const fetchCatalog = vi.fn(async () => new Response('[]'));
+    vi.stubGlobal('fetch', fetchCatalog);
+    const run = (url: string, method = 'GET', host = 'localhost') => handleBridge(
+      Object.assign(createJsonRequest(method, url, {}), { headers: { host } }), createResponse().res, config);
+    try {
+      expect(await run('/assets/app.js')).toBe(false);
+      await run('/api/backends/native/synthesize', 'POST');
+      await run('/api/singers', 'GET', 'other.invalid');
+      expect(fetchCatalog).not.toHaveBeenCalled();
+      await Promise.all([run('/api/singers'), run('/api/singers/0/portrait')]);
+      expect(fetchCatalog).toHaveBeenCalledTimes(2);
+      await run('/api/singers');
+      expect(fetchCatalog).toHaveBeenCalledTimes(4);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('bounds native workers across both routes, shares queued jobs and releases failed slots', async () => {
+    const fake = createFakeAdapter('supercharm');
+    const starts: number[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    fake.synthesize = async request => {
+      const id = (request as { id: number }).id;
+      starts.push(id);
+      await gate;
+      if (id === 0) throw new Error('failed');
+      return { wav: Buffer.from('ok') };
+    };
+    const config = createBridgeConfig([fake]);
+    const post = async (id: number) => {
+      const response = createResponse();
+      const route = id % 2 ? '/api/synthesize' : '/api/backends/supercharm/synthesize';
+      await handleBridge(createJsonRequest('POST', route, { id }), response.res, config);
+      return response.captured.statusCode;
+    };
+    const jobs = Array.from({ length: 41 }, (_, id) => post(id));
+    const duplicate = post(12);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(starts).toHaveLength(8);
+    release();
+    const statuses = await Promise.all(jobs);
+    expect(statuses[0]).toBe(502);
+    expect(statuses[40]).toBe(503);
+    expect(await duplicate).toBe(200);
+    expect(starts).toEqual(Array.from({ length: 40 }, (_, i) => i));
+    expect(await post(40)).toBe(200);
+  });
+
+  it('coalesces simultaneous bridge requests and retries after a shared failure', async () => {
+    const fake = createFakeAdapter('parallel');
+    let calls = 0;
+    fake.synthesize = async () => {
+      calls++;
+      await new Promise(resolve => setImmediate(resolve));
+      if (calls === 1) throw new Error('temporary failure');
+      return { wav: Buffer.from('ok') };
+    };
+    const config = createBridgeConfig([fake]);
+    const post = async () => {
+      const response = createResponse();
+      await handleBridge(createJsonRequest('POST', '/api/backends/parallel/synthesize', { notes: [60] }),
+        response.res, config);
+      return response.captured.statusCode;
+    };
+    expect(await Promise.all([post(), post()])).toEqual([502, 502]);
+    expect(await Promise.all([post(), post()])).toEqual([200, 200]);
+    expect(await post()).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  it('caches unchanged synthesis requests for every bridge engine', async () => {
+    const fake = createFakeAdapter('cached');
+    let adapterCalls = 0;
+    const synthesizeAdapter = fake.synthesize;
+    fake.synthesize = async (request) => {
+      adapterCalls += 1;
+      return synthesizeAdapter(request);
+    };
+    const config = createBridgeConfig([fake]);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = createResponse();
+      await handleBridge(
+        createJsonRequest('POST', '/api/backends/cached/synthesize', { notes: [60] }),
+        response.res,
+        config,
+      );
+      expect(response.captured.statusCode).toBe(200);
+    }
+    expect(adapterCalls).toBe(1);
+
+    let localCalls = 0;
+    config.singers = [{
+      summary: { id: 0, name: 'Local', kind: 'classic' },
+      synthesize: async () => {
+        localCalls += 1;
+        return { wav: Buffer.from('local-wav') };
+      },
+    }];
+    const headers = { host: '127.0.0.1:8694', origin: 'http://127.0.0.1:8694' };
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = createResponse();
+      const request = createJsonRequest('POST', '/api/backends/singer-0/synthesize', { notes: [61] });
+      await handleBridge(Object.assign(request, { headers }), response.res, config);
+      expect(response.captured.statusCode).toBe(200);
+    }
+    expect(localCalls).toBe(1);
   });
 
   it('routes generic backend health and synthesis endpoints in the local bridge', async () => {

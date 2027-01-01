@@ -12502,6 +12502,7 @@ function __attachToRow(row) {
   }
 }
 global.LegacyPronunciation = {
+  displaySymbol: key => _2167._5866(key)?._1665 || key,
   generate: __generate,
   attachToRow: __attachToRow,
 };

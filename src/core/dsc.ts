@@ -54,7 +54,8 @@ export const STAGE_TYPE_NAMES: Record<string, string> = {
   附属独立浊辅音_然后过度: 'attached_voiced_consonant_then_transition',
   附属独立浊辅音_后跟浊辅音1_然后过度:
     'attached_voiced_consonant_then_voiced_consonant_1_then_transition',
-  _9546: 'legacy_9546',
+  // Older DSC files encode the voiced plosive-to-vowel transition as _9546.
+  _9546: 'voiced_plosive_to_vowel',
   _9547: 'legacy_9547',
   _9548: 'legacy_9548',
   _9549: 'legacy_9549',
@@ -315,6 +316,33 @@ function templateBakedSegment(stage: StageTemplateStage): BakedStageSegment {
   return segment;
 }
 
+export function editableStages(lyric: string, syllable: Dict, data: PhonemizerData): Dict[] {
+  const detail = syllable['发音详细参数'];
+  const stored = isDict(detail) ? detail['核心发音小段数组'] : null;
+  if (Array.isArray(stored) && stored.some(isDict)) return stored.filter(isDict);
+  const template = templateForNote(lyric, syllable, data);
+  if (!template?.stages.length) {
+    const symbol = textOrEmpty(syllable['核心元音']) || lyric;
+    return [{ 类型: '普通声带音', 开始音标: symbol, 结束音标: symbol, 持续时间: 1000 }];
+  }
+  return template.stages.map(stage => {
+    const [a, b, c] = templateBakedSegment(stage).volume_envelope ?? [];
+    return {
+      类型: stage.stageType, 开始音标: stage.startKey, 结束音标: stage.endKey,
+      持续时间: stage.geo, 继续: !!stage.cfl, 待续: !!stage.ctr,
+      清擦音实际长度: num(stage.cfGeo), 浊辅音前声带音实际长度: num(stage.preVoicedGeo),
+      开始控制点时间: num(stage.sct), 开始控制点频率: num(stage.scf),
+      结束控制点时间: num(stage.ect), 结束控制点频率: num(stage.ecf),
+      音量包络: a && b && c ? {
+        开始位置x: a.x, 开始位置y: a.y, 开始方向相对x: a.right_dx, 开始方向相对y: a.right_dy,
+        中间位置x: b.x, 中间位置y: b.y, 中间左方向相对x: b.left_dx, 中间左方向相对y: b.left_dy,
+        中间右方向相对x: b.right_dx, 中间右方向相对y: b.right_dy,
+        结束位置x: c.x, 结束位置y: c.y, 结束方向相对x: c.left_dx, 结束方向相对y: c.left_dy,
+      } : undefined,
+    };
+  });
+}
+
 function templateForNote(
   lyric: string,
   syllable: Dict,
@@ -464,24 +492,14 @@ function rowNotes(
       left_aux: textOrEmpty(syllable['左附属辅音']),
       right_aux: textOrEmpty(syllable['右附属辅音']),
     };
-    phonemeSpecs[noteId] = phonemeSpecsForNote(lyric, fields, frontendData);
+    const specs = phonemeSpecsForNote(lyric, fields, frontendData);
     const detail = syllable['发音详细参数'];
     if (isDict(detail)) {
       const segments = detail['核心发音小段数组'];
-      let core: Dict | null = null;
-      if (Array.isArray(segments) && segments.length > 0) {
-        for (const segment of segments) {
-          if (isDict(segment) && segment['类型'] === '普通声带音') {
-            core = segment;
-            break;
-          }
-        }
-        if (core === null && isDict(segments[0])) core = segments[0];
-        bakedStages[noteId] = {
-          core: segments.filter(isDict).map(bakedSegment),
-        };
-      }
-      if (core !== null) {
+      const stored = Array.isArray(segments) ? segments.filter(isDict) : [];
+      if (stored.length) {
+        const core = stored.find(segment => segment['类型'] === '普通声带音') ?? stored[0];
+        bakedStages[noteId] = { core: stored.map(bakedSegment) };
         coreContinuations[noteId] = {
           from_left: truthy(core['继续']),
           to_right: truthy(core['待续']),
@@ -498,7 +516,9 @@ function rowNotes(
           end_key: textOrEmpty(transition['结束音标']),
         };
       }
-    } else if (frontendData.stageTemplates) {
+    }
+    // An empty detail block may still carry a user-edited following transition.
+    if (!bakedStages[noteId] && frontendData.stageTemplates) {
       const template = templateForNote(lyric, syllable, frontendData);
       if (template && template.stages.length > 0) {
         bakedStages[noteId] = {
@@ -510,6 +530,21 @@ function rowNotes(
         bakedStages[noteId] = { core: [fallback] };
         coreContinuations[noteId] = { from_left: true, to_right: false };
       }
+    }
+
+    // A lone voiced consonant is syllabic. Pair it with one sustained span;
+    // an onset span would move the only voiced stage into the preceding note.
+    const stages = bakedStages[noteId]?.core;
+    const only = stages?.length === 1 ? stages[0] : undefined;
+    if (only?.type === 'voiced_consonant' && only.start_key &&
+        (specs.length !== 1 || specs[0].role !== 'N')) {
+      const nucleus = specs.find(spec => spec.role === 'N');
+      phonemeSpecs[noteId] = [{
+        sym: only.start_key, role: 'N',
+        natural: nucleus?.natural ?? 0.1, stretch: nucleus?.stretch ?? 1,
+      }];
+    } else {
+      phonemeSpecs[noteId] = specs;
     }
   }
   return { notes: notesOut, pitchNotes, hasTies, following, coreContinuations, bakedStages, phonemeSpecs };

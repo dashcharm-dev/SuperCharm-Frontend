@@ -79,6 +79,19 @@ Typical adapter responsibilities:
 
 ### Local bridge backend registry (`server/bridge.mjs`)
 
+Classic and DiffSinger run as independent HTTP services supplied by the optional
+`SuperCharm-Engines` repository. The editor owns process startup, URL overrides,
+catalog aggregation and its WAV cache. The engine repository owns the Python
+workers, device settings, voicebank discovery and the v1 protocol specification.
+The native SuperCharm client keeps its own request format.
+
+The local bridge exposes `GET /api/engines/{classic|diffsinger}/{health|capabilities}`
+even when the catalog is empty. It checks the engine identity and protocol major
+version on catalog responses, accepts legacy services without headers and excludes
+incompatible catalogs. Each engine release version participates in the WAV cache key.
+Run `node server/check_engines.mjs` with both kinds of singers installed to exercise
+automatic startup and the bridge on temporary loopback ports.
+
 `createBackendRegistry(config)` returns a map of adapters. Each adapter provides:
 
 ```js
@@ -100,7 +113,11 @@ The built-in `supercharm` adapter wraps `SuperCharm.exe --client`. Additional ad
 | `/api/synthesize` | POST | Legacy alias for the built-in SuperCharm synthesize |
 | `/api/midi-synthesize` | POST | Instrument-row MIDI rendering through TiMidity++ |
 
-Unknown backend ids return `404`; adapters isolate their own process/transport errors behind `502` responses.
+Unknown backend IDs return `404`. Adapter process and transport failures return `502`.
+
+The bridge shares identical in-flight renders across requests using the same configuration. Cache hits and duplicate requests consume no extra worker slots. Both SuperCharm routes share eight active slots. MIDI has two separate slots. Each queue admits up to 32 waiting jobs with a combined JSON body size of at most 64 MiB. Excess requests return `503` and can be retried later. Failed renders leave the cache immediately.
+
+The browser caches decoded vocal, MIDI and imported audio separately. Estimated budgets for PCM and serialized keys are 96, 32 and 64 MiB respectively. These limits exclude active renders, mixing buffers and JavaScript object overhead.
 
 ## Repository layout
 

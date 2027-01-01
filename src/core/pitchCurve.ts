@@ -10,43 +10,54 @@ export function trillPhase(event: RowTechniqueView, beat: number, seconds: numbe
   return (event.rate + .5 * event.rateGradient * progress) * seconds * 8.8 + event.phase;
 }
 
+function lastAtOrBefore(sorted: number[], position: number): number {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] <= position) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo - 1;
+}
+
 export function pitchFunction(row: RowView) {
   if (!row.notes.length) return () => 60;
   const notes = row.notes;
   const midiToFrequency = (midi: number): number => 440 * Math.pow(2, (midi - 69) / 12);
   const frequencyToMidi = (frequency: number): number => 69 + 12 * Math.log2(frequency / 440);
+  // Snapshot reactive note fields once per curve, not once per pixel or sample.
+  const starts = notes.map(note => note.startBeats);
+  const pitches = notes.map(note => Math.round(note.midi));
+  const techniques = row.techniques.slice();
+  const transitions = notes.slice(1).map((next, i) => ({
+    start: Math.round(notes[i].endBeats * PITCH_GRID - Math.max(0, notes[i].transitionRightSeconds) * PITCH_GRID),
+    end: Math.round(next.startBeats * PITCH_GRID + Math.max(0, next.transitionLeftSeconds) * PITCH_GRID),
+    from: midiToFrequency(pitches[i]),
+    to: midiToFrequency(pitches[i + 1]),
+  }));
+  // Handles can extend across several notes. Bound the search without assuming
+  // that the transition endpoints themselves are sorted.
+  const earliest = transitions.map(t => t.start);
+  for (let i = earliest.length - 2; i >= 0; i--) earliest[i] = Math.min(earliest[i], earliest[i + 1]);
+  const latest = transitions.map(t => t.end);
+  for (let i = 1; i < latest.length; i++) latest[i] = Math.max(latest[i], latest[i - 1]);
+
   const baseMidiAt = (beat: number): number => {
-    let idx = 0;
-    for (let i = 0; i < notes.length; i += 1) {
-      if (beat >= notes[i].startBeats) idx = i;
-    }
     const x = beat * PITCH_GRID;
-    let transitionMidi: number | null = null;
-    for (let i = 0; i < notes.length - 1; i += 1) {
-      const noteA = notes[i];
-      const noteB = notes[i + 1];
-      const rightBeats = Math.max(0, noteA.transitionRightSeconds);
-      const leftBeats = Math.max(0, noteB.transitionLeftSeconds);
-      const transitionStartPx = Math.round(
-        noteA.endBeats * PITCH_GRID - rightBeats * PITCH_GRID,
-      );
-      const transitionEndPx = Math.round(
-        noteB.startBeats * PITCH_GRID + leftBeats * PITCH_GRID,
-      );
-      if (x < transitionStartPx || x > transitionEndPx) continue;
-      const angle =
-        ((transitionStartPx - x + 1) / (transitionEndPx - transitionStartPx + 2)) * Math.PI;
+    // The original forward scan used the last matching transition on overlap.
+    for (let i = lastAtOrBefore(earliest, x); i >= 0 && latest[i] >= x; i--) {
+      const { start, end, from, to } = transitions[i];
+      if (x < start || x > end) continue;
+      const angle = ((start - x + 1) / (end - start + 2)) * Math.PI;
       const factor = (1 - Math.cos(angle)) / 2;
-      const freqA = midiToFrequency(Math.round(noteA.midi));
-      const freqB = midiToFrequency(Math.round(noteB.midi));
-      transitionMidi = frequencyToMidi(freqA + (freqB - freqA) * factor);
+      return frequencyToMidi(from + (to - from) * factor);
     }
-    if (transitionMidi !== null) return transitionMidi;
-    return Math.round(notes[idx].midi);
+    return pitches[Math.max(0, lastAtOrBefore(starts, beat))];
   };
   const midiAt = (beat: number): number => {
     let midi = baseMidiAt(beat);
-    for (const technique of row.techniques) {
+    for (const technique of techniques) {
       if (beat < technique.start || beat >= technique.end) continue;
       if (technique.type === 'frequency' || technique.type === 'articulation_freq') {
         const semis = technique.peak * 4 * (technique.increase ? 1 : -1);

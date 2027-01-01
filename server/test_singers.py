@@ -133,6 +133,24 @@ class SingerTests(unittest.TestCase):
             (self.base / (key + '.npz')).write_bytes(b'invalid')
             self.assertIsNone(tensor_cache.load_phrase(key, len(clip)))
 
+    def test_native_vocoder_rate(self):
+        for rate in (44100, 48000):
+            bank = dict(model='acoustic', vocoder='vocoder', pitch=None, variance=None, cfg={}, vocab={'SP': 0, 'a': 1},
+                        settings={'sample_rate': rate, 'hop_size': rate // 100})
+            tone = np.sin(2 * np.pi * 12000 * np.arange(rate) / rate)
+            with self.subTest(rate=rate), patch('render.cached_bank', return_value=({'kind': 'diffsinger'}, bank)), \
+                    patch('render.models') as models, patch('render.phrase_key', return_value=None), \
+                    patch('render.run_cached', side_effect=[[None], [tone]]):
+                models.return_value = (models, models)
+                models.get_inputs.return_value = []
+                result = render(self.bank, self.base, dict(total_seconds=.5, notes=[
+                    dict(lyric='a', start_seconds=.1, end_seconds=.4, midi=60)]))
+                wave, actual = sf.read(io.BytesIO(result))
+                self.assertEqual((len(wave), actual), (rate // 2, rate))
+                self.assertFalse(wave[:rate // 10].any())
+                self.assertFalse(wave[4 * rate // 10:].any())
+                self.assertEqual(np.argmax(abs(np.fft.rfft(wave))) * 2, 12000)
+
     def test_diffusion_metadata(self):
         root = self.bank
         (root / 'character.yaml').write_text('name: Test\n')
@@ -167,7 +185,9 @@ class SingerTests(unittest.TestCase):
                 result = render(root, deps, dict(total_seconds=.6, notes=[
                     dict(lyric=lyric, start_seconds=.05, end_seconds=.54, midi=60)]))
                 wave, rate = sf.read(io.BytesIO(result))
-                self.assertEqual((len(wave), rate), (9600, 16000))
+                self.assertEqual(len(wave), int(np.ceil(.6 * rate)))
+                if 'settings' in data:
+                    self.assertEqual(rate, int(data['settings']['sample_rate']))
                 self.assertGreater(np.std(wave), .001)
 
 

@@ -37,7 +37,7 @@ export interface GlobalLane {
 
 const decodedAudio = new SynthesisCache<Float32Array>(16, 64 * 1024 * 1024, samples => samples.byteLength);
 
-async function decodeSamples(encoded: string) {
+async function decodeSamples(encoded: string, rate: number) {
   // Older browsers lack Uint8Array.fromBase64. Avoid creating an intermediate
   // array of individual characters for large imported files.
   const native = (Uint8Array as typeof Uint8Array & {
@@ -51,7 +51,7 @@ async function decodeSamples(encoded: string) {
     bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   }
-  const decoder = new OfflineAudioContext(1,1,AUDIO_RATE);
+  const decoder = new OfflineAudioContext(1,1,rate);
   const decoded = await decoder.decodeAudioData(bytes.buffer);
   const samples = new Float32Array(decoded.length);
   for (let i=0; i<decoded.numberOfChannels; i++) {
@@ -61,13 +61,13 @@ async function decodeSamples(encoded: string) {
   return samples;
 }
 
-export async function decodeGlobalAudio(data: Data): Promise<GlobalLane | undefined> {
+export async function decodeGlobalAudio(data: Data, rate = AUDIO_RATE): Promise<GlobalLane | undefined> {
   const audio = normalizeAudio(data);
   const encoded = audio.原始数据;
   if (!encoded) return;
   // The mixer reads shared PCM and applies the latest offset and gain separately.
-  const samples = await decodedAudio.getOrCreate(encoded, () => decodeSamples(encoded));
-  return {samples, offset: audio.平移, volume: audio.音量};
+  const samples = await decodedAudio.getOrCreate(rate + ":" + encoded, () => decodeSamples(encoded, rate));
+  return {samples, offset: Math.round(audio.平移 * rate / AUDIO_RATE), volume: audio.音量};
 }
 
 export function mixGlobalAudio(sum: Float64Array, lane: GlobalLane) {

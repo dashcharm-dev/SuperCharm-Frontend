@@ -39,7 +39,8 @@ function setup(starts = [16000, 0], singerId: number | null = 1) {
   const pending: Array<(blob: Blob) => void> = [];
   const request = vi.mocked(requestBackendSynthesis);
   request.mockImplementation(() => new Promise(resolve => pending.push(resolve)));
-  const finish = () => pending.shift()!(new Blob([encodeWavPcm16(new Int16Array(16000).fill(1000), 16000).buffer as ArrayBuffer]));
+  const finish = (rate = 16000, samples = new Int16Array(rate).fill(1000)) =>
+    pending.shift()!(new Blob([encodeWavPcm16(samples, rate).buffer as ArrayBuffer]));
   const plan = ref({
     backendId: 'test', totalSamples: 32000, totalSeconds: 2, instruments: [],
     requests: starts.map((_, i) => ({ total_seconds: 1, notes: [{ midi: 60 + i }] })),
@@ -176,6 +177,33 @@ it('plays a finished prefix in timeline order before the final WAV exists', asyn
   expect(wav.samples.length).toBe(32000);
   expect(x.buffers[1][0]).toBe(wav.samples[16000] / 32768);
 });
+
+it.each([[44100, 44100], [16000, 48000], [48000, 16000], [44100, 48000]])(
+  'preserves high frequencies and timing across %i and %i Hz phrases', async (first, second) => {
+    const x = setup();
+    const run = x.playback.playAll();
+    const tone = (rate: number) => Int16Array.from({ length: rate }, (_, i) =>
+      Math.round(4000 * Math.sin(2 * Math.PI * (rate === 16000 ? 1000 : 12000) * i / rate)));
+    x.finish(first, tone(first));
+    await vi.waitFor(() => expect(x.startsAt).toEqual([0]));
+    x.finish(second, tone(second));
+    await run;
+    const wav = decodeWavPcm16(await x.exportBlob.value!.arrayBuffer());
+    const rate = Math.max(first, second);
+    expect(wav.sampleRate).toBe(rate);
+    expect(wav.samples).toHaveLength(2 * rate);
+    expect(x.startsAt).toEqual([0, 1]);
+    expect(x.buffers.map(b => b.length)).toEqual([first, rate]);
+    for (const [pos, source] of [first, second].entries()) {
+      const frequency = source === 16000 ? 1000 : 12000;
+      let correlation = 0;
+      for (let i = 0; i < rate; i++) {
+        correlation += wav.samples[pos * rate + i] * Math.sin(2 * Math.PI * frequency * i / rate);
+      }
+      expect(2 * correlation / rate).toBeGreaterThan(3500);
+    }
+  },
+);
 
 it('waits for overlapping voices and lets play join a conversion', async () => {
   const x = setup([0, 0, 16000]);

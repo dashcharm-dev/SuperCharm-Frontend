@@ -25,8 +25,12 @@ export class PhrasePlayer {
 
   append(samples: Int16Array, rate: number, last: boolean) {
     this.finished = last;
-    if (samples.length > this.frames) {
+    // A later phrase can raise the mix rate. Queued buffers keep their own rate.
+    if (rate !== this.rate) {
+      this.frames = Math.round(this.frames * rate / this.rate);
       this.rate = rate;
+    }
+    if (samples.length > this.frames) {
       const buffer = this.context.createBuffer(1, samples.length - this.frames, rate);
       const channel = buffer.getChannelData(0);
       for (let i = 0; i < channel.length; i++) channel[i] = samples[this.frames + i] / 32768;

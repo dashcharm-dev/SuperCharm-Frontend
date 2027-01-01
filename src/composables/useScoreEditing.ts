@@ -16,18 +16,20 @@ const cancelNoteDrag = deps.cancelNoteDrag as Ref<(() => void) | undefined>;
 let markerEditorInitial = '';
 let markerEditorAnchorCenterX = 0;
 const projectDocument = deps.projectDocument as Ref<Record<string, unknown> | null>;
-const mixedSamplesCache = deps.mixedSamplesCache as Ref<Int16Array | null>;
+const mixedSamplesCache = deps.mixedSamplesCache as Ref<{ samples: Int16Array; sampleRate: number } | null>;
 
-function rowWaveformSamples(row: RowView): { samples: Int16Array | Float64Array; scale: number } | null {
+function rowWaveformSamples(row: RowView): { samples: Int16Array | Float64Array; rate: number; scale: number } | null {
   if (row.pureMusic) {
     const solo = instrumentSoloSamples.get(row.index);
-    if (solo && solo.length > 1) return { samples: solo, scale: 1 };
+    if (solo && solo.length > 1) return { samples: solo, rate: 16000, scale: 1 };
   }
-  if (!mixedSamplesCache.value || mixedSamplesCache.value.length <= 1) return null;
-  const start = Math.max(0, Math.round(row.startSeconds * 16000));
-  const end = Math.min(mixedSamplesCache.value.length, Math.round(row.endSeconds * 16000));
+  const mix = mixedSamplesCache.value;
+  if (!mix || mix.samples.length <= 1) return null;
+  const { samples, sampleRate: rate } = mix;
+  const start = Math.max(0, Math.round(row.startSeconds * rate));
+  const end = Math.min(samples.length, Math.round(row.endSeconds * rate));
   if (end - start <= 1) return null;
-  return { samples: mixedSamplesCache.value.subarray(start, end), scale: 1 / 32767 };
+  return { samples: samples.subarray(start, end), rate, scale: 1 / 32767 };
 }
 
 const techniqueWaveformPath = computed(() => {
@@ -39,7 +41,7 @@ const techniqueWaveformPath = computed(() => {
   if (!wave) return '';
   const height = techniqueHeight.value;
   const total = wave.samples.length;
-  const width = Math.max(1, Math.round((total / 16000 / row.beatSeconds) * beatWidth.value));
+  const width = Math.max(1, Math.round((total / wave.rate / row.beatSeconds) * beatWidth.value));
   const center = height / 2;
   const half = (height - 2) / 2;
   const yAt = (value: number): string =>

@@ -10,6 +10,8 @@ The editor keeps the classic Dashichang look on the surface while using a modern
 
 ## Relationship to the backend
 
+Optional UTAU and DiffSinger services live in the separate [SuperCharm-Engines](https://github.com/dashcharm-dev/SuperCharm-Engines) repository. Place it next to this checkout or set `SUPERCHARM_ENGINES_DIR`. Install its Python 3.11 dependencies with `python -m pip install -r ../SuperCharm-Engines/server/requirements.txt` and configure `config.yaml` from the example here. Dev and production servers start the engines automatically. Set `CLASSIC_URL` or `DIFFSINGER_URL` to use an existing service instead.
+
 - Backend repository: [SuperCharm](https://github.com/dashcharm-dev/SuperCharm)
 - Backend daemon listens on `127.0.0.1:8693` by default and accepts `supercharm-synthesis-request-v1` requests, returning human vocal WAV audio.
 - This frontend serves the local editor page on `http://127.0.0.1:8694` by default.

@@ -1,6 +1,5 @@
 node_modules/
 dist/
-dist-bad-apple/
 coverage/
 .vite/
 *.local
@@ -9,3 +8,4 @@ Thumbs.db
 
 /config.yaml
 __pycache__/
+/dist-bad-apple/

@@ -16,13 +16,14 @@ export interface BridgeConfig {
   port: number;
   exe: string;
   cacheDir?: string;
+  engines?: Partial<Record<"classic" | "diffsinger", string>>;
   singers?: Array<Pick<BridgeBackendAdapter, 'synthesize'> & {
     summary: { id: number; name: string; kind: 'classic' | 'diffsinger' };
   }>;
   backends?: Map<string, BridgeBackendAdapter> | Record<string, BridgeBackendAdapter>;
 }
 
-export function resolveBackendConfig(overrides?: Partial<BridgeConfig>): BridgeConfig;
+export function resolveBackendConfig(overrides?: Partial<BridgeConfig> & { classicUrl?: string; diffsingerUrl?: string }): BridgeConfig;
 export function createBackendRegistry(config?: BridgeConfig): Map<string, BridgeBackendAdapter>;
 export function handleBridge(
   req: unknown,
